@@ -3,12 +3,13 @@ import SwiftUI
 
 struct ContentView: View {
     private let pageCount = 6
+    @State private var zoomPercent = 100
 
     var body: some View {
         VStack(spacing: 0) {
             documentHeader
             Divider()
-            ReaderToolbar(pageCount: pageCount)
+            ReaderToolbar(pageCount: pageCount, zoomPercent: $zoomPercent)
             Divider()
             HStack(spacing: 0) {
                 ThumbnailSidebar(pageCount: pageCount)
@@ -42,16 +43,17 @@ struct ContentView: View {
 
     private var documentCanvas: some View {
         GeometryReader { geometry in
-            let pageWidth = min(680, max(0, geometry.size.width - 64))
+            let fitWidth = min(680, max(0, geometry.size.width - 64))
+            let pageWidth = fitWidth * CGFloat(zoomPercent) / 100
 
-            ScrollView {
+            ScrollView([.horizontal, .vertical]) {
                 SamplePage(width: pageWidth)
                     .overlay { Rectangle().strokeBorder(.black.opacity(0.08)) }
                     .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Page 1, sample invoice")
-                    .padding(.vertical, 32)
-                    .frame(maxWidth: .infinity)
+                    .padding(32)
+                    .frame(minWidth: geometry.size.width)
             }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
@@ -101,6 +103,8 @@ private struct ReaderWindowToolbar: ToolbarContent {
 
 private struct ReaderToolbar: View {
     let pageCount: Int
+    @Binding var zoomPercent: Int
+    private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -138,10 +142,11 @@ private struct ReaderToolbar: View {
 
             ReaderButton("Search", symbol: "magnifyingglass")
             separator
-            ReaderButton("Zoom Out", symbol: "minus.circle")
-            ReaderButton("Zoom In", symbol: "plus.circle")
-            value("100%", hasMenu: true)
-                .accessibilityLabel("Zoom 100 percent")
+            ReaderButton("Zoom Out", symbol: "minus.circle",
+                         action: zoomAction(to: zoomLevels.last { $0 < zoomPercent }))
+            ReaderButton("Zoom In", symbol: "plus.circle",
+                         action: zoomAction(to: zoomLevels.first { $0 > zoomPercent }))
+            zoomMenu
         }
         .font(.system(size: 13))
     }
@@ -152,23 +157,45 @@ private struct ReaderToolbar: View {
             .padding(.horizontal, 4)
     }
 
-    private func value(_ text: String, hasMenu: Bool = false) -> some View {
-        HStack(spacing: 5) {
-            Text(text)
-                .monospacedDigit()
-            if hasMenu {
+    private var zoomMenu: some View {
+        Menu {
+            Picker("Zoom", selection: $zoomPercent) {
+                ForEach(zoomLevels, id: \.self) { level in
+                    Text("\(level)%").tag(level)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 5) {
+                Text("\(zoomPercent)%")
+                    .monospacedDigit()
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 7)
-        .frame(height: 26)
-        .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 4))
-        .overlay {
-            RoundedRectangle(cornerRadius: 4)
-                .strokeBorder(.quaternary)
-        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Zoom")
+        .accessibilityValue("\(zoomPercent)%")
+    }
+
+    private func zoomAction(to level: Int?) -> (() -> Void)? {
+        guard let level else { return nil }
+        return { zoomPercent = level }
+    }
+
+    private func value(_ text: String) -> some View {
+        Text(text)
+            .monospacedDigit()
+            .padding(.horizontal, 7)
+            .frame(height: 26)
+            .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 4))
+            .overlay {
+                RoundedRectangle(cornerRadius: 4)
+                    .strokeBorder(.quaternary)
+            }
     }
 }
 
@@ -177,16 +204,21 @@ private struct ReaderButton: View {
     let symbol: String
     var showsTitle: Bool
     var hasMenu: Bool
+    var action: (() -> Void)?
 
-    init(_ title: String, symbol: String, showsTitle: Bool = false, hasMenu: Bool = false) {
+    init(_ title: String, symbol: String, showsTitle: Bool = false, hasMenu: Bool = false,
+         action: (() -> Void)? = nil) {
         self.title = title
         self.symbol = symbol
         self.showsTitle = showsTitle
         self.hasMenu = hasMenu
+        self.action = action
     }
 
     var body: some View {
-        Button(action: {}) {
+        Button {
+            action?()
+        } label: {
             HStack(spacing: 5) {
                 Image(systemName: symbol)
                     .font(.system(size: 14))
@@ -204,9 +236,9 @@ private struct ReaderButton: View {
             .fixedSize()
         }
         .buttonStyle(ReaderPlaceholderButtonStyle())
-        .foregroundStyle(.secondary)
+        .foregroundStyle(action == nil ? .secondary : .primary)
         .accessibilityLabel(title)
-        .disabled(true)
+        .disabled(action == nil)
     }
 }
 
