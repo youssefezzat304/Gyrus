@@ -145,7 +145,8 @@ struct PDFCanvas: NSViewRepresentable {
     let displayMode: PDFDisplayMode
     let editRevision: Int
     let pageJump: PDFPageJump?
-    let highlightedMatch: PDFSearchMatch?
+    let searchMatches: [PDFSearchMatch]
+    let selectedMatchID: PDFSearchMatch.ID?
     @Binding var currentPage: Int
 
     func makeNSView(context: Context) -> DocumentView {
@@ -197,7 +198,7 @@ struct PDFCanvas: NSViewRepresentable {
         } else if let destination {
             view.goKeepingZoom(to: destination)
         }
-        view.highlight(highlightedMatch)
+        view.highlight(searchMatches, selectedMatchID: selectedMatchID)
     }
 
     final class DocumentView: PDFView {
@@ -259,21 +260,19 @@ struct PDFCanvas: NSViewRepresentable {
             go(to: target)
         }
 
-        func highlight(_ match: PDFSearchMatch?) {
-            if searchHighlight.match != match {
-                searchHighlight.match = match
-                searchHighlight.needsDisplay = true
-            }
-            if match != nil {
+        func highlight(_ matches: [PDFSearchMatch], selectedMatchID: PDFSearchMatch.ID?) {
+            searchHighlight.matches = matches
+            searchHighlight.selectedMatchID = selectedMatchID
+            if matches.isEmpty {
+                searchHighlight.removeFromSuperview()
+                observeScrollPosition(nil)
+            } else {
                 if searchHighlight.superview == nil {
                     searchHighlight.frame = bounds
                     addSubview(searchHighlight, positioned: .above, relativeTo: nil)
                 }
                 observeScrollPosition(documentView?.enclosingScrollView?.contentView)
                 searchHighlight.needsDisplay = true
-            } else {
-                searchHighlight.removeFromSuperview()
-                observeScrollPosition(nil)
             }
         }
 
@@ -296,6 +295,7 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         @objc private func pageDidChange() {
+            searchHighlight.needsDisplay = true
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.window != nil, let document = self.document,
                       let page = self.currentPage else { return }
@@ -309,7 +309,8 @@ struct PDFCanvas: NSViewRepresentable {
 
     private final class SearchHighlightView: NSView {
         private weak var pdfView: PDFView?
-        var match: PDFSearchMatch?
+        var matches: [PDFSearchMatch] = []
+        var selectedMatchID: PDFSearchMatch.ID?
 
         init(pdfView: PDFView) {
             self.pdfView = pdfView
@@ -321,14 +322,44 @@ struct PDFCanvas: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func draw(_ dirtyRect: NSRect) {
-            guard let match, let pdfView, let page = pdfView.document?.page(at: match.pageIndex),
-                  pdfView.visiblePages.contains(page) else { return }
+            guard let pdfView, let document = pdfView.document else { return }
 
-            NSColor.systemYellow.withAlphaComponent(0.40).setFill()
-            for bounds in match.bounds {
-                let rect = convert(pdfView.convert(bounds, from: page), from: pdfView)
-                NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
+            let otherMatches = NSBezierPath()
+            let selectedMatch = NSBezierPath()
+            for page in pdfView.visiblePages {
+                let pageIndex = document.index(for: page)
+                guard (0..<document.pageCount).contains(pageIndex) else { continue }
+                let start = firstMatchIndex(onOrAfter: pageIndex)
+                let end = firstMatchIndex(onOrAfter: pageIndex + 1)
+                for match in matches[start..<end] {
+                    let path = match.id == selectedMatchID ? selectedMatch : otherMatches
+                    for bounds in match.bounds {
+                        let rect = convert(pdfView.convert(bounds, from: page), from: pdfView)
+                        if rect.intersects(dirtyRect) {
+                            path.appendRoundedRect(rect, xRadius: 2, yRadius: 2)
+                        }
+                    }
+                }
             }
+            NSColor.systemYellow.withAlphaComponent(0.40).setFill()
+            otherMatches.fill()
+            NSColor.systemTeal.withAlphaComponent(0.45).setFill()
+            selectedMatch.fill()
+        }
+
+        private func firstMatchIndex(onOrAfter pageIndex: Int) -> Int {
+            // The search index returns matches in page order.
+            var start = matches.startIndex
+            var end = matches.endIndex
+            while start < end {
+                let middle = start + (end - start) / 2
+                if matches[middle].pageIndex < pageIndex {
+                    start = middle + 1
+                } else {
+                    end = middle
+                }
+            }
+            return start
         }
     }
 }

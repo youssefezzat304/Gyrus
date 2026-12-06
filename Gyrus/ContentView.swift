@@ -374,9 +374,11 @@ private struct DocumentReader: View {
                         }
                         .transition(.offset(x: -12).combined(with: .opacity))
                     }
+                    let searchIsVisible = showsSearch && isActive
                     PDFCanvas(document: tab.document, zoomPercent: zoomPercent, displayMode: displayMode,
                               editRevision: tab.editRevision, pageJump: pageJump,
-                              highlightedMatch: showsSearch && isActive ? search.selectedMatch : nil,
+                              searchMatches: searchIsVisible ? search.matches : [],
+                              selectedMatchID: searchIsVisible ? search.selectedMatch?.id : nil,
                               currentPage: $currentPage)
                     if showsSearch {
                         HStack(spacing: 0) {
@@ -719,16 +721,19 @@ struct ReaderButton: View {
 
 struct ReaderButtonStyle: ButtonStyle {
     let isSelected: Bool
+    var selectionColor: Color = .primary
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .modifier(ReaderButtonBackground(isSelected: isSelected, isPressed: configuration.isPressed))
+            .modifier(ReaderButtonBackground(isSelected: isSelected, isPressed: configuration.isPressed,
+                                             selectionColor: selectionColor))
     }
 }
 
 private struct ReaderButtonBackground: ViewModifier {
     var isSelected = false
     var isPressed = false
+    var selectionColor: Color = .primary
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
 
@@ -736,7 +741,7 @@ private struct ReaderButtonBackground: ViewModifier {
         content
             .background {
                 RoundedRectangle(cornerRadius: 5)
-                    .fill(.primary.opacity(backgroundOpacity))
+                    .fill((isSelected ? selectionColor : .primary).opacity(backgroundOpacity))
             }
             .contentShape(Rectangle())
             .onHover { isHovered = $0 }

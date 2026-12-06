@@ -174,7 +174,7 @@ struct DocumentSearchResults: View {
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(ReaderButtonStyle(isSelected: isSelected))
+        .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: Color(nsColor: .systemTeal)))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
