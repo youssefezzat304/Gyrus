@@ -311,6 +311,7 @@ private struct DocumentTabButton: View {
 private struct DocumentReader: View {
     let tab: OpenedPDF
     let isActive: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var zoomPercent = 100
     @State private var currentPage = 1
     @State private var pageJump: PDFPageJump?
@@ -325,6 +326,7 @@ private struct DocumentReader: View {
     private var pageCount: Int { tab.document.pageCount }
     private var query: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var activeQuery: String? { isActive && showsSearch ? query : nil }
+    private var sidebarAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
 
     private var displayMode: PDFDisplayMode {
         switch (showsTwoPages, scrollsContinuously) {
@@ -349,33 +351,46 @@ private struct DocumentReader: View {
             GeometryReader { geometry in
                 let sidebarWidth = geometry.size.width * 0.2
                 HStack(spacing: 0) {
-                    SidebarRail(selection: $sidebarPanel)
-                    Divider()
+                    HStack(spacing: 0) {
+                        SidebarRail(selection: $sidebarPanel)
+                        Divider()
+                    }
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .zIndex(1)
                     if let sidebarPanel {
-                        Group {
-                            switch sidebarPanel {
-                            case .thumbnails:
-                                ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
-                            case .outline:
-                                OutlineSidebar(document: tab.document, disclosure: $outlineDisclosure) {
-                                    pageJump = PDFPageJump(target: .destination($0))
+                        HStack(spacing: 0) {
+                            Group {
+                                switch sidebarPanel {
+                                case .thumbnails:
+                                    ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
+                                case .outline:
+                                    OutlineSidebar(document: tab.document, disclosure: $outlineDisclosure) {
+                                        pageJump = PDFPageJump(target: .destination($0))
+                                    }
                                 }
                             }
+                            .frame(width: max(0, sidebarWidth - SidebarRail.width - 1))
+                            Divider()
                         }
-                        .frame(width: max(0, sidebarWidth - SidebarRail.width - 1))
-                        Divider()
+                        .transition(.offset(x: -12).combined(with: .opacity))
                     }
                     PDFCanvas(document: tab.document, zoomPercent: zoomPercent, displayMode: displayMode,
                               editRevision: tab.editRevision, pageJump: pageJump,
                               highlightedMatch: showsSearch && isActive ? search.selectedMatch : nil,
                               currentPage: $currentPage)
                     if showsSearch {
-                        Divider()
-                        DocumentSearchResults(query: query, search: search, pageCount: pageCount,
-                                              select: jumpToMatch)
-                            .frame(width: sidebarWidth)
+                        HStack(spacing: 0) {
+                            Divider()
+                            DocumentSearchResults(query: query, search: search, pageCount: pageCount,
+                                                  select: jumpToMatch)
+                                .frame(width: sidebarWidth)
+                        }
+                        .transition(.offset(x: 12).combined(with: .opacity))
                     }
                 }
+                .clipped()
+                .animation(sidebarAnimation, value: sidebarPanel != nil)
+                .animation(sidebarAnimation, value: showsSearch)
             }
         }
         .task(id: activeQuery) {
