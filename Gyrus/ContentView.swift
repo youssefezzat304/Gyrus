@@ -11,7 +11,7 @@ struct ContentView: View {
     @State private var openError: String?
     @State private var saveError: String?
     @State private var showsHome = true
-    @State private var confirmsClose = false
+    @State private var tabToClose: OpenedPDF?
     @AppStorage("recentPDFs") private var recentPDFData = Data()
 
     private var selectedTab: OpenedPDF? {
@@ -86,7 +86,10 @@ struct ContentView: View {
         } message: {
             Text(saveError ?? "")
         }
-        .alert("Save changes before closing?", isPresented: $confirmsClose, presenting: selectedTab) { tab in
+        .alert("Save changes before closing?", isPresented: Binding(
+            get: { tabToClose != nil },
+            set: { if !$0 { tabToClose = nil } }
+        ), presenting: tabToClose) { tab in
             Button("Save") {
                 if save(tab) { closeTab(tab) }
             }
@@ -115,8 +118,12 @@ struct ContentView: View {
             ScrollView(.horizontal) {
                 HStack(spacing: 8) {
                     ForEach(tabs) { tab in
-                        documentTab(tab)
-                            .id(tab.id)
+                        DocumentTabButton(
+                            tab: tab, isSelected: tab.id == selectedTabID && !isHome,
+                            hasMultipleTabs: tabs.count > 1, select: { selectTab(tab) },
+                            close: { requestClose(tab) }
+                        )
+                        .id(tab.id)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -130,55 +137,18 @@ struct ContentView: View {
         }
     }
 
-    private func documentTab(_ tab: OpenedPDF) -> some View {
-        let isSelected = tab.id == selectedTabID && !isHome
+    private func selectTab(_ tab: OpenedPDF) {
+        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        selectedTabIndex = index
+        showsHome = false
+    }
 
-        return HStack(spacing: 8) {
-            if isSelected {
-                ReaderButton("Close Document", symbol: "xmark") {
-                    if tab.hasChanges {
-                        confirmsClose = true
-                    } else {
-                        closeTab(tab)
-                    }
-                }
-            }
-
-            Button {
-                if let index = tabs.firstIndex(where: { $0.id == tab.id }) {
-                    selectedTabIndex = index
-                    showsHome = false
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text(tab.filename)
-                        .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if tab.hasChanges {
-                        Circle()
-                            .fill(.secondary)
-                            .frame(width: 6, height: 6)
-                    }
-                }
-                .frame(maxWidth: tabs.count > 1 ? 236 : 620, alignment: .leading)
-                .padding(.horizontal, isSelected ? 0 : 10)
-                .frame(height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
-            .accessibilityValue(tab.hasChanges ? "Unsaved changes" : "")
-            .help(tab.filename)
-
-            if isSelected {
-                ReaderButton("Rename Document", symbol: "pencil")
-            }
+    private func requestClose(_ tab: OpenedPDF) {
+        if tab.hasChanges {
+            tabToClose = tab
+        } else {
+            closeTab(tab)
         }
-        .background(
-            isSelected && tabs.count > 1 ? Color.accentColor.opacity(0.16) : .clear,
-            in: RoundedRectangle(cornerRadius: 6)
-        )
     }
 
     private func reopenPDF(_ recent: RecentPDF) {
@@ -282,9 +252,59 @@ struct ContentView: View {
         if tabs.isEmpty {
             selectedTabIndex = 0
             showsHome = true
-        } else if index <= selectedTabIndex {
+        } else if index < selectedTabIndex {
+            selectedTabIndex -= 1
+        } else if index == selectedTabIndex {
             selectedTabIndex = min(index, tabs.count - 1)
         }
+    }
+}
+
+private struct DocumentTabButton: View {
+    let tab: OpenedPDF
+    let isSelected: Bool
+    let hasMultipleTabs: Bool
+    let select: () -> Void
+    let close: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        let showsClose = isSelected || isHovered
+
+        HStack(spacing: 4) {
+            ReaderButton("Close \(tab.filename)", symbol: "xmark", action: close)
+                .opacity(showsClose ? 1 : 0)
+                .allowsHitTesting(showsClose)
+                .accessibilityHidden(!showsClose)
+
+            Button(action: select) {
+                HStack(spacing: 5) {
+                    Text(tab.filename)
+                        .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if tab.hasChanges {
+                        Circle()
+                            .fill(.secondary)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                .frame(maxWidth: hasMultipleTabs ? 236 : 620, alignment: .leading)
+                .padding(.trailing, 10)
+                .frame(height: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityValue(tab.hasChanges ? "Unsaved changes" : "")
+            .accessibilityAction(named: Text("Close Tab"), close)
+            .help(tab.filename)
+        }
+        .padding(.leading, 3)
+        .background(isSelected && hasMultipleTabs ? Color.primary.opacity(0.12) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -295,38 +315,53 @@ private struct DocumentReader: View {
     @State private var pageJump: PDFPageJump?
     @State private var sidebarPanel: SidebarPanel? = .thumbnails
     @State private var outlineDisclosure: [IndexPath: Bool] = [:]
+    @State private var showsTwoPages = false
+    @State private var scrollsContinuously = true
 
     private var pageCount: Int { tab.document.pageCount }
+
+    private var displayMode: PDFDisplayMode {
+        switch (showsTwoPages, scrollsContinuously) {
+        case (false, false): .singlePage
+        case (false, true): .singlePageContinuous
+        case (true, false): .twoUp
+        case (true, true): .twoUpContinuous
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent,
+                          showsTwoPages: $showsTwoPages, scrollsContinuously: $scrollsContinuously,
                           jumpToPage: { pageJump = PDFPageJump(target: .page($0)) },
                           rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90))
             Divider()
-            HStack(spacing: 0) {
-                SidebarRail(selection: $sidebarPanel)
-                Divider()
-                if let sidebarPanel {
-                    Group {
-                        switch sidebarPanel {
-                        case .thumbnails:
-                            ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
-                        case .outline:
-                            OutlineSidebar(document: tab.document, disclosure: $outlineDisclosure) {
-                                pageJump = PDFPageJump(target: .destination($0))
+            GeometryReader { geometry in
+                let sidebarWidth = geometry.size.width * 0.2
+                HStack(spacing: 0) {
+                    SidebarRail(selection: $sidebarPanel)
+                    Divider()
+                    if let sidebarPanel {
+                        Group {
+                            switch sidebarPanel {
+                            case .thumbnails:
+                                ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
+                            case .outline:
+                                OutlineSidebar(document: tab.document, disclosure: $outlineDisclosure) {
+                                    pageJump = PDFPageJump(target: .destination($0))
+                                }
                             }
                         }
+                        .frame(width: max(0, sidebarWidth - SidebarRail.width - 1))
+                        Divider()
                     }
-                    .frame(width: 192)
+                    PDFCanvas(document: tab.document, zoomPercent: zoomPercent, displayMode: displayMode,
+                              editRevision: tab.editRevision, pageJump: pageJump, currentPage: $currentPage)
                     Divider()
+                    Color(nsColor: .controlBackgroundColor)
+                        .frame(width: sidebarWidth)
+                        .accessibilityHidden(true)
                 }
-                PDFCanvas(document: tab.document, zoomPercent: zoomPercent, editRevision: tab.editRevision,
-                          pageJump: pageJump, currentPage: $currentPage)
-                Divider()
-                Color(nsColor: .controlBackgroundColor)
-                    .frame(width: 232)
-                    .accessibilityHidden(true)
             }
         }
     }
@@ -417,6 +452,8 @@ private struct ReaderToolbar: View {
     let pageCount: Int
     let currentPage: Int
     @Binding var zoomPercent: Int
+    @Binding var showsTwoPages: Bool
+    @Binding var scrollsContinuously: Bool
     let jumpToPage: (Int) -> Void
     let rotateLeft: (() -> Void)?
     let rotateRight: (() -> Void)?
@@ -437,6 +474,20 @@ private struct ReaderToolbar: View {
             ReaderButton("Rotate Right", symbol: "rotate.right", action: rotateRight)
 
             Spacer(minLength: 12)
+
+            ReaderButton("Single Page", symbol: "doc.text", isSelected: !showsTwoPages) {
+                showsTwoPages = false
+            }
+            .help("Single Page")
+            ReaderButton("Two Pages", symbol: "rectangle.split.2x1", isSelected: showsTwoPages) {
+                showsTwoPages = true
+            }
+            .help("Two Pages")
+            ReaderButton("Continuous Scrolling", symbol: "rectangle.split.1x2", isSelected: scrollsContinuously) {
+                scrollsContinuously.toggle()
+            }
+            .help(scrollsContinuously ? "Turn off continuous scrolling" : "Turn on continuous scrolling")
+            separator
 
             ReaderButton("Search", symbol: "magnifyingglass")
             separator
@@ -481,6 +532,8 @@ private struct ReaderToolbar: View {
         } label: {
             Image(systemName: "chevron.down")
                 .font(.system(size: 10, weight: .semibold))
+                .frame(width: 24, height: 28)
+                .modifier(ReaderButtonBackground())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -545,11 +598,13 @@ private struct ReaderNumberField: View {
 private struct ReaderButton: View {
     let title: String
     let symbol: String
-    var action: (() -> Void)?
+    let isSelected: Bool
+    let action: (() -> Void)?
 
-    init(_ title: String, symbol: String, action: (() -> Void)? = nil) {
+    init(_ title: String, symbol: String, isSelected: Bool = false, action: (() -> Void)? = nil) {
         self.title = title
         self.symbol = symbol
+        self.isSelected = isSelected
         self.action = action
     }
 
@@ -563,16 +618,44 @@ private struct ReaderButton: View {
                 .frame(minWidth: 28, minHeight: 28)
                 .fixedSize()
         }
-        .buttonStyle(ReaderPlaceholderButtonStyle())
+        .buttonStyle(ReaderButtonStyle(isSelected: isSelected))
         .foregroundStyle(action == nil ? .secondary : .primary)
         .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .disabled(action == nil)
     }
 }
 
-private struct ReaderPlaceholderButtonStyle: ButtonStyle {
+private struct ReaderButtonStyle: ButtonStyle {
+    let isSelected: Bool
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .modifier(ReaderButtonBackground(isSelected: isSelected, isPressed: configuration.isPressed))
+    }
+}
+
+private struct ReaderButtonBackground: ViewModifier {
+    var isSelected = false
+    var isPressed = false
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(.primary.opacity(backgroundOpacity))
+            }
+            .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
+    }
+
+    private var backgroundOpacity: Double {
+        if isEnabled && (isHovered || isPressed) {
+            return isSelected || isPressed ? 0.22 : 0.10
+        }
+        return isSelected ? 0.15 : 0
     }
 }
 
@@ -589,6 +672,7 @@ private enum SidebarPanel: String, CaseIterable {
 }
 
 private struct SidebarRail: View {
+    static let width: CGFloat = 46
     @Binding var selection: SidebarPanel?
 
     var body: some View {
@@ -614,7 +698,7 @@ private struct SidebarRail: View {
             Spacer(minLength: 0)
         }
         .padding(.top, 8)
-        .frame(width: 46)
+        .frame(width: Self.width)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Sidebar views")
     }

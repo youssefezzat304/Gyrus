@@ -133,6 +133,7 @@ struct PDFPageJump {
 struct PDFCanvas: NSViewRepresentable {
     let document: PDFDocument
     let zoomPercent: Int
+    let displayMode: PDFDisplayMode
     let editRevision: Int
     let pageJump: PDFPageJump?
     @Binding var currentPage: Int
@@ -140,7 +141,7 @@ struct PDFCanvas: NSViewRepresentable {
     func makeNSView(context: Context) -> DocumentView {
         let view = DocumentView()
         view.backgroundColor = .underPageBackgroundColor
-        view.displayMode = .singlePageContinuous
+        view.displaysAsBook = false
         view.autoScales = false
         view.minScaleFactor = 0.001
         view.maxScaleFactor = 100
@@ -154,12 +155,15 @@ struct PDFCanvas: NSViewRepresentable {
         }
         let currentPage = $currentPage
         view.onPageChange = { currentPage.wrappedValue = $0 }
-        if view.editRevision != editRevision {
-            let destination = view.currentDestination
+        let modeChanged = view.displayMode != displayMode
+        let documentEdited = view.editRevision != editRevision
+        let destination = modeChanged || documentEdited ? view.currentDestination : nil
+        if modeChanged {
+            view.displayMode = displayMode
+        }
+        if documentEdited {
             view.editRevision = editRevision
             view.layoutDocumentView()
-            view.updateScale()
-            if let destination { view.go(to: destination) }
         }
         view.updateScale()
         if let pageJump, view.handledJump != pageJump.id {
@@ -167,12 +171,11 @@ struct PDFCanvas: NSViewRepresentable {
             switch pageJump.target {
             case .page(let number):
                 if let page = document.page(at: number - 1) { view.go(to: page) }
-            case .destination(let destination):
-                if let target = destination.copy() as? PDFDestination {
-                    target.zoom = view.scaleFactor
-                    view.go(to: target)
-                }
+            case .destination(let target):
+                view.goKeepingZoom(to: target)
             }
+        } else if let destination {
+            view.goKeepingZoom(to: destination)
         }
     }
 
@@ -199,15 +202,29 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         func updateScale() {
-            guard let pageWidth = document?.page(at: 0)?.bounds(for: .cropBox).width,
-                  pageWidth > 0, bounds.width > 64 else { return }
+            guard let document, let firstPage = document.page(at: 0), bounds.width > 64 else { return }
 
-            let fitWidth = min(680, bounds.width - 64)
-            let targetScale = fitWidth / pageWidth * CGFloat(zoomPercent) / 100
+            var pagesWidth = firstPage.bounds(for: .cropBox).width
+            var maximumWidth: CGFloat = 680
+            let showsSpread = displayMode == .twoUp || displayMode == .twoUpContinuous
+            if showsSpread, document.pageCount > 1, let secondPage = document.page(at: 1) {
+                pagesWidth += secondPage.bounds(for: .cropBox).width
+                maximumWidth *= 2
+            }
+            guard pagesWidth > 0 else { return }
+
+            let fitWidth = min(maximumWidth, bounds.width - 64)
+            let targetScale = fitWidth / pagesWidth * CGFloat(zoomPercent) / 100
             let scale = min(maxScaleFactor, max(minScaleFactor, targetScale))
             if abs(scaleFactor - scale) > 0.001 {
                 scaleFactor = scale
             }
+        }
+
+        func goKeepingZoom(to destination: PDFDestination) {
+            guard let target = destination.copy() as? PDFDestination else { return }
+            target.zoom = scaleFactor
+            go(to: target)
         }
 
         @objc private func pageDidChange() {
