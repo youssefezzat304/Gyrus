@@ -120,10 +120,16 @@ final class OpenedPDF: Identifiable {
     }
 }
 
+struct PDFPageJump {
+    let id = UUID()
+    let pageNumber: Int
+}
+
 struct PDFCanvas: NSViewRepresentable {
     let document: PDFDocument
     let zoomPercent: Int
     let editRevision: Int
+    let pageJump: PDFPageJump?
     @Binding var currentPage: Int
 
     func makeNSView(context: Context) -> DocumentView {
@@ -151,11 +157,17 @@ struct PDFCanvas: NSViewRepresentable {
             if let destination { view.go(to: destination) }
         }
         view.updateScale()
+        if let pageJump, view.handledJump != pageJump.id,
+           let page = document.page(at: pageJump.pageNumber - 1) {
+            view.handledJump = pageJump.id
+            view.go(to: page)
+        }
     }
 
     final class DocumentView: PDFView {
         var zoomPercent = 100
         var editRevision = 0
+        var handledJump: UUID?
         var onPageChange: ((Int) -> Void)?
 
         override init(frame: NSRect) {
@@ -187,12 +199,13 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         @objc private func pageDidChange() {
-            guard let document, let currentPage else { return }
-            let index = document.index(for: currentPage)
-            guard (0..<document.pageCount).contains(index) else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.window != nil, self.document === document else { return }
-                self.onPageChange?(index + 1)
+                guard let self, self.window != nil, let document = self.document,
+                      let page = self.currentPage else { return }
+                let index = document.index(for: page)
+                if (0..<document.pageCount).contains(index) {
+                    self.onPageChange?(index + 1)
+                }
             }
         }
     }

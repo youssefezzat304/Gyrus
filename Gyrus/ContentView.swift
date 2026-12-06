@@ -292,6 +292,7 @@ private struct DocumentReader: View {
     let tab: OpenedPDF
     @State private var zoomPercent = 100
     @State private var currentPage = 1
+    @State private var pageJump: PDFPageJump?
     @State private var sidebarPanel: SidebarPanel? = .thumbnails
 
     private var pageCount: Int { tab.document.pageCount }
@@ -299,6 +300,7 @@ private struct DocumentReader: View {
     var body: some View {
         VStack(spacing: 0) {
             ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent,
+                          jumpToPage: { pageJump = PDFPageJump(pageNumber: $0) },
                           rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90))
             Divider()
             HStack(spacing: 0) {
@@ -317,7 +319,7 @@ private struct DocumentReader: View {
                     Divider()
                 }
                 PDFCanvas(document: tab.document, zoomPercent: zoomPercent, editRevision: tab.editRevision,
-                          currentPage: $currentPage)
+                          pageJump: pageJump, currentPage: $currentPage)
                 Divider()
                 Color(nsColor: .controlBackgroundColor)
                     .frame(width: 232)
@@ -412,6 +414,7 @@ private struct ReaderToolbar: View {
     let pageCount: Int
     let currentPage: Int
     @Binding var zoomPercent: Int
+    let jumpToPage: (Int) -> Void
     let rotateLeft: (() -> Void)?
     let rotateRight: (() -> Void)?
     private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
@@ -429,11 +432,11 @@ private struct ReaderToolbar: View {
         HStack(spacing: 6) {
             HStack(spacing: 6) {
                 Text("Page")
-                value("\(currentPage)")
+                ReaderNumberField(label: "Page number", value: currentPage, range: 1...pageCount,
+                                  width: max(26, CGFloat(String(pageCount).count) * 9 + 12),
+                                  apply: jumpToPage)
                 Text("of \(pageCount)")
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Page \(currentPage) of \(pageCount)")
 
             separator
             ReaderButton("Rotate Left", symbol: "rotate.left", action: rotateLeft)
@@ -456,7 +459,15 @@ private struct ReaderToolbar: View {
                          action: zoomAction(to: zoomLevels.last { $0 < zoomPercent }))
             ReaderButton("Zoom In", symbol: "plus.circle",
                          action: zoomAction(to: zoomLevels.first { $0 > zoomPercent }))
-            zoomMenu
+            HStack(spacing: 3) {
+                zoomMenu
+                ReaderNumberField(label: "Zoom percentage", value: zoomPercent, range: 50...400,
+                                  width: 40, acceptsPercentSign: true,
+                                  apply: { zoomPercent = $0 })
+                Text("%")
+                    .accessibilityHidden(true)
+            }
+            .fixedSize()
         }
         .font(.system(size: 13))
     }
@@ -469,26 +480,25 @@ private struct ReaderToolbar: View {
 
     private var zoomMenu: some View {
         Menu {
-            Picker("Zoom", selection: $zoomPercent) {
-                ForEach(zoomLevels, id: \.self) { level in
-                    Text("\(level)%").tag(level)
+            ForEach(zoomLevels, id: \.self) { level in
+                Button {
+                    zoomPercent = level
+                } label: {
+                    if level == zoomPercent {
+                        Label("\(level)%", systemImage: "checkmark")
+                    } else {
+                        Text("\(level)%")
+                    }
                 }
             }
-            .pickerStyle(.inline)
         } label: {
-            HStack(spacing: 5) {
-                Text("\(zoomPercent)%")
-                    .monospacedDigit()
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .accessibilityHidden(true)
-            }
+            Image(systemName: "chevron.down")
+                .font(.system(size: 10, weight: .semibold))
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .accessibilityLabel("Zoom")
-        .accessibilityValue("\(zoomPercent)%")
+        .accessibilityLabel("Zoom presets")
     }
 
     private func zoomAction(to level: Int?) -> (() -> Void)? {
@@ -496,15 +506,51 @@ private struct ReaderToolbar: View {
         return { zoomPercent = level }
     }
 
-    private func value(_ text: String) -> some View {
-        Text(text)
+}
+
+private struct ReaderNumberField: View {
+    let label: String
+    let value: Int
+    let range: ClosedRange<Int>
+    let width: CGFloat
+    var acceptsPercentSign = false
+    let apply: (Int) -> Void
+    @State private var draft = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField(label, text: $draft)
+            .textFieldStyle(.plain)
             .monospacedDigit()
-            .padding(.horizontal, 7)
+            .multilineTextAlignment(.center)
+            .focused($isFocused)
+            .frame(width: width)
             .frame(height: 26)
             .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 4))
             .overlay {
                 RoundedRectangle(cornerRadius: 4)
                     .strokeBorder(.quaternary)
+            }
+            .onChange(of: value, initial: true) { _, value in
+                if !isFocused { draft = String(value) }
+            }
+            .onChange(of: isFocused) { _, focused in
+                if !focused { draft = String(value) }
+            }
+            .onSubmit {
+                var input = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if acceptsPercentSign && input.hasSuffix("%") {
+                    input = String(input.dropLast()).trimmingCharacters(in: .whitespaces)
+                }
+                if let number = Int(input) {
+                    apply(min(max(number, range.lowerBound), range.upperBound))
+                }
+                draft = String(value)
+                isFocused = false
+            }
+            .onExitCommand {
+                draft = String(value)
+                isFocused = false
             }
     }
 }
