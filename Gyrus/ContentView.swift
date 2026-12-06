@@ -4,24 +4,45 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @State private var tabs = [DocumentTab(pdf: nil)]
+    @State private var tabs: [OpenedPDF] = []
     @State private var selectedTabIndex = 0
     @State private var lockedPDF: OpenedPDF?
     @State private var showsFilePicker = false
     @State private var openError: String?
+    @AppStorage("recentPDFs") private var recentPDFData = Data()
 
-    private var selectedTabID: UUID { tabs[selectedTabIndex].id }
+    private var selectedTabID: UUID? {
+        tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex].id : nil
+    }
+
+    private var recentFiles: [RecentPDF] {
+        (try? JSONDecoder().decode([RecentPDF].self, from: recentPDFData)) ?? []
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            documentBar
-            Divider()
-            documentReaders
+        Group {
+            if tabs.isEmpty {
+                HomeView(recentFiles: recentFiles, openFile: { showsFilePicker = true }, openRecent: reopenPDF)
+            } else {
+                VStack(spacing: 0) {
+                    documentBar
+                    Divider()
+                    documentReaders
+                }
+            }
         }
         .background(Color(nsColor: .controlBackgroundColor))
         .frame(minWidth: 960, minHeight: 600)
         .toolbar {
-            ReaderWindowToolbar(openPDF: { showsFilePicker = true })
+            if tabs.isEmpty {
+                ToolbarItem(placement: .principal) {
+                    Text("Gyrus")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ReaderWindowToolbar(openPDF: { showsFilePicker = true })
+            }
         }
         .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: [.pdf], onCompletion: openPDF)
         .sheet(item: $lockedPDF) { pdf in
@@ -70,18 +91,17 @@ struct ContentView: View {
             .scrollIndicators(.hidden)
             .accessibilityLabel("Document tabs")
             .onChange(of: selectedTabID, initial: true) { _, selectedID in
-                proxy.scrollTo(selectedID)
+                if let selectedID { proxy.scrollTo(selectedID) }
             }
         }
     }
 
-    private func documentTab(_ tab: DocumentTab) -> some View {
+    private func documentTab(_ tab: OpenedPDF) -> some View {
         let isSelected = tab.id == selectedTabID
-        let close: (() -> Void)? = tabs.count > 1 ? { closeSelectedTab() } : nil
 
         return HStack(spacing: 8) {
             if isSelected {
-                ReaderButton("Close Document", symbol: "xmark", action: close)
+                ReaderButton("Close Document", symbol: "xmark", action: closeSelectedTab)
             }
 
             Button {
@@ -112,6 +132,14 @@ struct ContentView: View {
         )
     }
 
+    private func reopenPDF(_ recent: RecentPDF) {
+        do {
+            openPDF(.success(try recent.resolveURL()))
+        } catch {
+            openError = "“\(recent.filename)” is no longer available. Find it again with Open File."
+        }
+    }
+
     private func openPDF(_ result: Result<URL, Error>) {
         do {
             let url = try result.get()
@@ -124,7 +152,7 @@ struct ContentView: View {
                 return
             }
 
-            let pdf = OpenedPDF(filename: url.lastPathComponent, document: document)
+            let pdf = OpenedPDF(recentFile: RecentPDF(url: url), document: document)
             if document.isLocked {
                 lockedPDF = pdf
             } else {
@@ -140,41 +168,39 @@ struct ContentView: View {
             openError = "“\(pdf.filename)” has no pages to display."
             return
         }
-        let nextIndex = selectedTabIndex + 1
-        tabs.insert(DocumentTab(pdf: pdf), at: nextIndex)
+        let nextIndex = min(selectedTabIndex + 1, tabs.count)
+        tabs.insert(pdf, at: nextIndex)
         selectedTabIndex = nextIndex
+
+        let newRecentFiles = [pdf.recentFile] + recentFiles.filter { $0.id != pdf.recentFile.id }
+        if let data = try? JSONEncoder().encode(Array(newRecentFiles.prefix(30))) {
+            recentPDFData = data
+        }
     }
 
     private func closeSelectedTab() {
-        guard tabs.count > 1 else { return }
+        guard tabs.indices.contains(selectedTabIndex) else { return }
         tabs.remove(at: selectedTabIndex)
-        selectedTabIndex = min(selectedTabIndex, tabs.count - 1)
+        selectedTabIndex = max(0, min(selectedTabIndex, tabs.count - 1))
     }
 }
 
-private struct DocumentTab: Identifiable {
-    let id = UUID()
-    let pdf: OpenedPDF?
-
-    var filename: String { pdf?.filename ?? "Sample Document.pdf" }
-}
-
 private struct DocumentReader: View {
-    let tab: DocumentTab
+    let tab: OpenedPDF
     @State private var zoomPercent = 100
     @State private var currentPage = 1
 
-    private var pageCount: Int { tab.pdf?.document.pageCount ?? 6 }
+    private var pageCount: Int { tab.document.pageCount }
 
     var body: some View {
         VStack(spacing: 0) {
             ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent)
             Divider()
             HStack(spacing: 0) {
-                ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.pdf?.document)
+                ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
                     .frame(width: 192)
                 Divider()
-                documentCanvas
+                PDFCanvas(document: tab.document, zoomPercent: zoomPercent, currentPage: $currentPage)
                 Divider()
                 Color(nsColor: .controlBackgroundColor)
                     .frame(width: 232)
@@ -183,31 +209,6 @@ private struct DocumentReader: View {
         }
     }
 
-    @ViewBuilder private var documentCanvas: some View {
-        if let pdf = tab.pdf {
-            PDFCanvas(document: pdf.document, zoomPercent: zoomPercent, currentPage: $currentPage)
-        } else {
-            sampleCanvas
-        }
-    }
-
-    private var sampleCanvas: some View {
-        GeometryReader { geometry in
-            let fitWidth = min(680, max(0, geometry.size.width - 64))
-            let pageWidth = fitWidth * CGFloat(zoomPercent) / 100
-
-            ScrollView([.horizontal, .vertical]) {
-                SamplePage(width: pageWidth)
-                    .overlay { Rectangle().strokeBorder(.black.opacity(0.08)) }
-                    .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Page 1, sample invoice")
-                    .padding(32)
-                    .frame(minWidth: geometry.size.width)
-            }
-        }
-        .background(Color(nsColor: .underPageBackgroundColor))
-    }
 }
 
 private struct ReaderWindowToolbar: ToolbarContent {
@@ -408,7 +409,7 @@ private struct ReaderPlaceholderButtonStyle: ButtonStyle {
 private struct ThumbnailSidebar: View {
     let pageCount: Int
     let currentPage: Int
-    let document: PDFDocument?
+    let document: PDFDocument
     private let selectionColor = Color(nsColor: .systemTeal)
 
     var body: some View {
@@ -427,8 +428,8 @@ private struct ThumbnailSidebar: View {
 
             ScrollView {
                 LazyVStack(spacing: 16) {
-                    ForEach(1...pageCount, id: \.self) { page in
-                        thumbnail(page)
+                    ForEach(0..<pageCount, id: \.self) { index in
+                        thumbnail(index + 1)
                     }
                 }
                 .padding(.vertical, 16)
@@ -464,16 +465,14 @@ private struct ThumbnailSidebar: View {
 
         return VStack(spacing: 5) {
             Group {
-                if let document, let pdfPage = document.page(at: page - 1) {
+                if let pdfPage = document.page(at: page - 1) {
                     Image(nsImage: pdfPage.thumbnail(of: CGSize(width: 192, height: 248), for: .cropBox))
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 96, height: 96 * SamplePage.aspectHeight)
-                } else if page == 1 {
-                    SamplePage(width: 96)
+                        .frame(width: 96, height: 124)
                 } else {
-                    SampleThumbnail(page: page)
-                        .frame(width: 96, height: 96 * SamplePage.aspectHeight)
+                    Image(systemName: "doc")
+                        .frame(width: 96, height: 124)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 5))

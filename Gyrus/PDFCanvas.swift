@@ -3,8 +3,10 @@ import SwiftUI
 
 struct OpenedPDF: Identifiable {
     let id = UUID()
-    let filename: String
+    let recentFile: RecentPDF
     let document: PDFDocument
+
+    var filename: String { recentFile.filename }
 }
 
 struct PDFCanvas: NSViewRepresentable {
