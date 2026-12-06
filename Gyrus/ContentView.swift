@@ -1,18 +1,165 @@
 import AppKit
+import PDFKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
-    private let pageCount = 6
+    @State private var tabs = [DocumentTab(pdf: nil)]
+    @State private var selectedTabIndex = 0
+    @State private var lockedPDF: OpenedPDF?
+    @State private var showsFilePicker = false
+    @State private var openError: String?
+
+    private var selectedTabID: UUID { tabs[selectedTabIndex].id }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if tabs.count > 1 {
+                tabBar
+                Divider()
+            }
+            documentReaders
+        }
+        .background(Color(nsColor: .controlBackgroundColor))
+        .frame(minWidth: 960, minHeight: 600)
+        .toolbar {
+            ReaderWindowToolbar(openPDF: { showsFilePicker = true })
+        }
+        .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: [.pdf], onCompletion: openPDF)
+        .sheet(item: $lockedPDF) { pdf in
+            PDFPasswordSheet(filename: pdf.filename) { password in
+                guard pdf.document.unlock(withPassword: password) else { return false }
+                lockedPDF = nil
+                showPDF(pdf)
+                return true
+            }
+        }
+        .alert("Couldn’t Open PDF", isPresented: Binding(
+            get: { openError != nil },
+            set: { if !$0 { openError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(openError ?? "")
+        }
+    }
+
+    private var documentReaders: some View {
+        ZStack {
+            ForEach(tabs) { tab in
+                let isSelected = tab.id == selectedTabID
+                let close: (() -> Void)? = tabs.count > 1 && isSelected ? { closeSelectedTab() } : nil
+                DocumentReader(tab: tab, close: close)
+                    .opacity(isSelected ? 1 : 0)
+                    .allowsHitTesting(isSelected)
+                    .accessibilityHidden(!isSelected)
+                    .disabled(!isSelected)
+            }
+        }
+    }
+
+    private var tabBar: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 4) {
+                    ForEach(tabs) { tab in
+                        let isSelected = tab.id == selectedTabID
+                        Button {
+                            if let index = tabs.firstIndex(where: { $0.id == tab.id }) {
+                                selectedTabIndex = index
+                            }
+                        } label: {
+                            Label(tab.filename, systemImage: "doc")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.horizontal, 12)
+                                .frame(width: 184, height: 28, alignment: .leading)
+                                .background(
+                                    isSelected ? Color.accentColor.opacity(0.16) : .clear,
+                                    in: RoundedRectangle(cornerRadius: 5)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .help(tab.filename)
+                        .id(tab.id)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            }
+            .frame(height: 36)
+            .scrollIndicators(.hidden)
+            .accessibilityLabel("Document tabs")
+            .onChange(of: selectedTabID, initial: true) { _, selectedID in
+                proxy.scrollTo(selectedID)
+            }
+        }
+    }
+
+    private func openPDF(_ result: Result<URL, Error>) {
+        do {
+            let url = try result.get()
+            let hasAccess = url.startAccessingSecurityScopedResource()
+            defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
+
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            guard let document = PDFDocument(data: data) else {
+                openError = "“\(url.lastPathComponent)” could not be read as a PDF."
+                return
+            }
+
+            let pdf = OpenedPDF(filename: url.lastPathComponent, document: document)
+            if document.isLocked {
+                lockedPDF = pdf
+            } else {
+                showPDF(pdf)
+            }
+        } catch {
+            openError = error.localizedDescription
+        }
+    }
+
+    private func showPDF(_ pdf: OpenedPDF) {
+        guard pdf.document.pageCount > 0 else {
+            openError = "“\(pdf.filename)” has no pages to display."
+            return
+        }
+        let nextIndex = selectedTabIndex + 1
+        tabs.insert(DocumentTab(pdf: pdf), at: nextIndex)
+        selectedTabIndex = nextIndex
+    }
+
+    private func closeSelectedTab() {
+        guard tabs.count > 1 else { return }
+        tabs.remove(at: selectedTabIndex)
+        selectedTabIndex = min(selectedTabIndex, tabs.count - 1)
+    }
+}
+
+private struct DocumentTab: Identifiable {
+    let id = UUID()
+    let pdf: OpenedPDF?
+
+    var filename: String { pdf?.filename ?? "Sample Document.pdf" }
+}
+
+private struct DocumentReader: View {
+    let tab: DocumentTab
+    let close: (() -> Void)?
     @State private var zoomPercent = 100
+    @State private var currentPage = 1
+
+    private var pageCount: Int { tab.pdf?.document.pageCount ?? 6 }
 
     var body: some View {
         VStack(spacing: 0) {
             documentHeader
             Divider()
-            ReaderToolbar(pageCount: pageCount, zoomPercent: $zoomPercent)
+            ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent)
             Divider()
             HStack(spacing: 0) {
-                ThumbnailSidebar(pageCount: pageCount)
+                ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.pdf?.document)
                     .frame(width: 192)
                 Divider()
                 documentCanvas
@@ -22,18 +169,15 @@ struct ContentView: View {
                     .accessibilityHidden(true)
             }
         }
-        .background(Color(nsColor: .controlBackgroundColor))
-        .frame(minWidth: 960, minHeight: 600)
-        .toolbar {
-            ReaderWindowToolbar()
-        }
     }
 
     private var documentHeader: some View {
         HStack(spacing: 8) {
-            ReaderButton("Close Document", symbol: "xmark")
-            Text("Sample Document.pdf")
+            ReaderButton("Close Document", symbol: "xmark", action: close)
+            Text(tab.filename)
                 .font(.system(size: 15, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
             ReaderButton("Rename Document", symbol: "pencil")
             Spacer()
         }
@@ -41,7 +185,15 @@ struct ContentView: View {
         .frame(height: 52)
     }
 
-    private var documentCanvas: some View {
+    @ViewBuilder private var documentCanvas: some View {
+        if let pdf = tab.pdf {
+            PDFCanvas(document: pdf.document, zoomPercent: zoomPercent, currentPage: $currentPage)
+        } else {
+            sampleCanvas
+        }
+    }
+
+    private var sampleCanvas: some View {
         GeometryReader { geometry in
             let fitWidth = min(680, max(0, geometry.size.width - 64))
             let pageWidth = fitWidth * CGFloat(zoomPercent) / 100
@@ -61,6 +213,8 @@ struct ContentView: View {
 }
 
 private struct ReaderWindowToolbar: ToolbarContent {
+    let openPDF: () -> Void
+
     var body: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
             HStack(spacing: 4) {
@@ -95,7 +249,11 @@ private struct ReaderWindowToolbar: ToolbarContent {
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .primaryAction) {
-            ReaderButton("Show All Tabs", symbol: "square.on.square")
+            HStack(spacing: 4) {
+                ReaderButton("Open PDF", symbol: "plus", action: openPDF)
+                    .help("Open PDF")
+                ReaderButton("Show All Tabs", symbol: "square.on.square")
+            }
         }
         .sharedBackgroundVisibility(.hidden)
     }
@@ -103,6 +261,7 @@ private struct ReaderWindowToolbar: ToolbarContent {
 
 private struct ReaderToolbar: View {
     let pageCount: Int
+    let currentPage: Int
     @Binding var zoomPercent: Int
     private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
 
@@ -119,11 +278,11 @@ private struct ReaderToolbar: View {
         HStack(spacing: 6) {
             HStack(spacing: 6) {
                 Text("Page")
-                value("1")
+                value("\(currentPage)")
                 Text("of \(pageCount)")
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Page 1 of \(pageCount)")
+            .accessibilityLabel("Page \(currentPage) of \(pageCount)")
 
             separator
             ReaderButton("Rotate Left", symbol: "rotate.left")
@@ -250,6 +409,8 @@ private struct ReaderPlaceholderButtonStyle: ButtonStyle {
 
 private struct ThumbnailSidebar: View {
     let pageCount: Int
+    let currentPage: Int
+    let document: PDFDocument?
     private let selectionColor = Color(nsColor: .systemTeal)
 
     var body: some View {
@@ -267,7 +428,7 @@ private struct ThumbnailSidebar: View {
             Divider()
 
             ScrollView {
-                VStack(spacing: 16) {
+                LazyVStack(spacing: 16) {
                     ForEach(1...pageCount, id: \.self) { page in
                         thumbnail(page)
                     }
@@ -301,11 +462,16 @@ private struct ThumbnailSidebar: View {
     }
 
     private func thumbnail(_ page: Int) -> some View {
-        let isSelected = page == 1
+        let isSelected = page == currentPage
 
         return VStack(spacing: 5) {
             Group {
-                if isSelected {
+                if let document, let pdfPage = document.page(at: page - 1) {
+                    Image(nsImage: pdfPage.thumbnail(of: CGSize(width: 192, height: 248), for: .cropBox))
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 96, height: 96 * SamplePage.aspectHeight)
+                } else if page == 1 {
                     SamplePage(width: 96)
                 } else {
                     SampleThumbnail(page: page)
