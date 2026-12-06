@@ -1,24 +1,266 @@
-//
-//  ContentView.swift
-//  superpdf
-//
-//  Created by Youssef Abdelrahim on 23.11.26.
-//
-
+import AppKit
 import SwiftUI
 
 struct ContentView: View {
+    private let pageCount = 6
+
     var body: some View {
-        VStack {
-            Image(systemName: "globe")
-                .imageScale(.large)
-                .foregroundStyle(.tint)
-            Text("Hello, world!")
+        VStack(spacing: 0) {
+            documentHeader
+            Divider()
+            ReaderToolbar(pageCount: pageCount)
+            Divider()
+            HStack(spacing: 0) {
+                ThumbnailSidebar(pageCount: pageCount)
+                    .frame(width: 192)
+                Divider()
+                documentCanvas
+                Divider()
+                Color(nsColor: .controlBackgroundColor)
+                    .frame(width: 232)
+                    .accessibilityHidden(true)
+            }
         }
-        .padding()
+        .background(Color(nsColor: .controlBackgroundColor))
+        .frame(minWidth: 960, minHeight: 600)
+    }
+
+    private var documentHeader: some View {
+        HStack(spacing: 8) {
+            ReaderButton("Close Document", symbol: "xmark")
+            Text("Sample Document.pdf")
+                .font(.system(size: 15, weight: .semibold))
+            ReaderButton("Rename Document", symbol: "pencil")
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 52)
+    }
+
+    private var documentCanvas: some View {
+        GeometryReader { geometry in
+            let pageWidth = min(680, max(0, geometry.size.width - 64))
+
+            ScrollView {
+                SamplePage(width: pageWidth)
+                    .overlay { Rectangle().strokeBorder(.black.opacity(0.08)) }
+                    .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Page 1, sample invoice")
+                    .padding(.vertical, 32)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .background(Color(nsColor: .underPageBackgroundColor))
+    }
+}
+
+private struct ReaderToolbar: View {
+    let pageCount: Int
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            toolbar(showsTitles: true)
+            toolbar(showsTitles: false)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 48)
+    }
+
+    private func toolbar(showsTitles: Bool) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Page")
+                value("1")
+                Text("of \(pageCount)")
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Page 1 of \(pageCount)")
+
+            separator
+            ReaderButton("Rotate Left", symbol: "rotate.left")
+            ReaderButton("Rotate Right", symbol: "rotate.right")
+            ReaderButton("Delete Page", symbol: "trash")
+            ReaderButton("Move Page", symbol: "arrow.up.and.down.and.arrow.left.and.right", hasMenu: true)
+            ReaderButton("Insert Page", symbol: "doc.badge.plus")
+            separator
+            ReaderButton("Draw", symbol: "pencil.tip", showsTitle: showsTitles)
+            ReaderButton("Highlight", symbol: "highlighter", showsTitle: showsTitles)
+            ReaderButton("Add Text", symbol: "text.badge.plus", showsTitle: showsTitles)
+            ReaderButton("Edit Text", symbol: "character.cursor.ibeam", showsTitle: showsTitles)
+            ReaderButton("Sign", symbol: "signature", showsTitle: showsTitles, hasMenu: true)
+
+            Spacer(minLength: 12)
+
+            ReaderButton("Search", symbol: "magnifyingglass")
+            separator
+            ReaderButton("Zoom Out", symbol: "minus.circle")
+            ReaderButton("Zoom In", symbol: "plus.circle")
+            value("100%", hasMenu: true)
+                .accessibilityLabel("Zoom 100 percent")
+        }
+        .font(.system(size: 13))
+    }
+
+    private var separator: some View {
+        Divider()
+            .frame(height: 20)
+            .padding(.horizontal, 4)
+    }
+
+    private func value(_ text: String, hasMenu: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Text(text)
+                .monospacedDigit()
+            if hasMenu {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 26)
+        .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 4))
+        .overlay {
+            RoundedRectangle(cornerRadius: 4)
+                .strokeBorder(.quaternary)
+        }
+    }
+}
+
+private struct ReaderButton: View {
+    let title: String
+    let symbol: String
+    var showsTitle: Bool
+    var hasMenu: Bool
+
+    init(_ title: String, symbol: String, showsTitle: Bool = false, hasMenu: Bool = false) {
+        self.title = title
+        self.symbol = symbol
+        self.showsTitle = showsTitle
+        self.hasMenu = hasMenu
+    }
+
+    var body: some View {
+        Button(action: {}) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14))
+                if showsTitle {
+                    Text(title)
+                        .font(.system(size: 13))
+                }
+                if hasMenu {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+            }
+            .padding(.horizontal, 5)
+            .frame(minWidth: 28, minHeight: 28)
+            .fixedSize()
+        }
+        .buttonStyle(ReaderPlaceholderButtonStyle())
+        .foregroundStyle(.secondary)
+        .accessibilityLabel(title)
+        .disabled(true)
+    }
+}
+
+private struct ReaderPlaceholderButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+    }
+}
+
+private struct ThumbnailSidebar: View {
+    let pageCount: Int
+    private let selectionColor = Color(nsColor: .systemTeal)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 2) {
+                segment("Thumbnails", symbol: "square.grid.2x2", isSelected: true)
+                segment("Outline", symbol: "list.bullet.indent", isSelected: false)
+            }
+            .padding(3)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.vertical, 10)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Sidebar view")
+
+            Divider()
+
+            ScrollView {
+                VStack(spacing: 16) {
+                    ForEach(1...pageCount, id: \.self) { page in
+                        thumbnail(page)
+                    }
+                }
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Document sidebar")
+    }
+
+    private func segment(_ title: String, symbol: String, isSelected: Bool) -> some View {
+        Button(action: {}) {
+            Label(title, systemImage: symbol)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? .primary : .secondary)
+                .fixedSize()
+                .padding(.horizontal, 7)
+                .frame(height: 26)
+                .background {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(selectionColor.opacity(0.16))
+                    }
+                }
+        }
+        .buttonStyle(ReaderPlaceholderButtonStyle())
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .disabled(true)
+    }
+
+    private func thumbnail(_ page: Int) -> some View {
+        let isSelected = page == 1
+
+        return VStack(spacing: 5) {
+            Group {
+                if isSelected {
+                    SamplePage(width: 96)
+                } else {
+                    SampleThumbnail(page: page)
+                        .frame(width: 96, height: 96 * SamplePage.aspectHeight)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(isSelected ? selectionColor : .black.opacity(0.12),
+                                  lineWidth: isSelected ? 2 : 1)
+            }
+
+            Text("\(page)")
+                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                .monospacedDigit()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Page \(page)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
 #Preview {
     ContentView()
+        .frame(width: 1280, height: 820)
+}
+
+#Preview("Minimum Window, Light") {
+    ContentView()
+        .frame(width: 960, height: 600)
+        .preferredColorScheme(.light)
 }

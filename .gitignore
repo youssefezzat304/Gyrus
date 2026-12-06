@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Xcode build output and user settings
+DerivedData/
+build/
+xcuserdata/
+*.xcuserstate
+
+# Swift Package Manager
+.build/
+.swiftpm/xcode/package.xcworkspace/
+
+# Project references
+references/
+/superpdf/refrences/
