@@ -14,10 +14,8 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if tabs.count > 1 {
-                tabBar
-                Divider()
-            }
+            documentBar
+            Divider()
             documentReaders
         }
         .background(Color(nsColor: .controlBackgroundColor))
@@ -48,8 +46,7 @@ struct ContentView: View {
         ZStack {
             ForEach(tabs) { tab in
                 let isSelected = tab.id == selectedTabID
-                let close: (() -> Void)? = tabs.count > 1 && isSelected ? { closeSelectedTab() } : nil
-                DocumentReader(tab: tab, close: close)
+                DocumentReader(tab: tab)
                     .opacity(isSelected ? 1 : 0)
                     .allowsHitTesting(isSelected)
                     .accessibilityHidden(!isSelected)
@@ -58,43 +55,61 @@ struct ContentView: View {
         }
     }
 
-    private var tabBar: some View {
+    private var documentBar: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                HStack(spacing: 4) {
+                HStack(spacing: 8) {
                     ForEach(tabs) { tab in
-                        let isSelected = tab.id == selectedTabID
-                        Button {
-                            if let index = tabs.firstIndex(where: { $0.id == tab.id }) {
-                                selectedTabIndex = index
-                            }
-                        } label: {
-                            Label(tab.filename, systemImage: "doc")
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .padding(.horizontal, 12)
-                                .frame(width: 184, height: 28, alignment: .leading)
-                                .background(
-                                    isSelected ? Color.accentColor.opacity(0.16) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 5)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        .help(tab.filename)
-                        .id(tab.id)
+                        documentTab(tab)
+                            .id(tab.id)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 16)
+                .frame(height: 52)
             }
-            .frame(height: 36)
             .scrollIndicators(.hidden)
             .accessibilityLabel("Document tabs")
             .onChange(of: selectedTabID, initial: true) { _, selectedID in
                 proxy.scrollTo(selectedID)
             }
         }
+    }
+
+    private func documentTab(_ tab: DocumentTab) -> some View {
+        let isSelected = tab.id == selectedTabID
+        let close: (() -> Void)? = tabs.count > 1 ? { closeSelectedTab() } : nil
+
+        return HStack(spacing: 8) {
+            if isSelected {
+                ReaderButton("Close Document", symbol: "xmark", action: close)
+            }
+
+            Button {
+                if let index = tabs.firstIndex(where: { $0.id == tab.id }) {
+                    selectedTabIndex = index
+                }
+            } label: {
+                Text(tab.filename)
+                    .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: tabs.count > 1 ? 236 : 620, alignment: .leading)
+                    .padding(.horizontal, isSelected ? 0 : 10)
+                    .frame(height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .help(tab.filename)
+
+            if isSelected {
+                ReaderButton("Rename Document", symbol: "pencil")
+            }
+        }
+        .background(
+            isSelected && tabs.count > 1 ? Color.accentColor.opacity(0.16) : .clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
     }
 
     private func openPDF(_ result: Result<URL, Error>) {
@@ -146,7 +161,6 @@ private struct DocumentTab: Identifiable {
 
 private struct DocumentReader: View {
     let tab: DocumentTab
-    let close: (() -> Void)?
     @State private var zoomPercent = 100
     @State private var currentPage = 1
 
@@ -154,8 +168,6 @@ private struct DocumentReader: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            documentHeader
-            Divider()
             ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent)
             Divider()
             HStack(spacing: 0) {
@@ -169,20 +181,6 @@ private struct DocumentReader: View {
                     .accessibilityHidden(true)
             }
         }
-    }
-
-    private var documentHeader: some View {
-        HStack(spacing: 8) {
-            ReaderButton("Close Document", symbol: "xmark", action: close)
-            Text(tab.filename)
-                .font(.system(size: 15, weight: .semibold))
-                .lineLimit(1)
-                .truncationMode(.middle)
-            ReaderButton("Rename Document", symbol: "pencil")
-            Spacer()
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 52)
     }
 
     @ViewBuilder private var documentCanvas: some View {
