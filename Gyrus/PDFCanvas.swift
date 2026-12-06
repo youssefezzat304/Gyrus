@@ -5,6 +5,7 @@ import SwiftUI
 final class OpenedPDF: Identifiable {
     let id = UUID()
     let document: PDFDocument
+    private(set) var searchIndex: PDFSearchIndex
     private(set) var recentFile: RecentPDF
     private(set) var editRevision = 0
     private var savedData: Data
@@ -22,8 +23,15 @@ final class OpenedPDF: Identifiable {
     init(recentFile: RecentPDF, document: PDFDocument, data: Data, url: URL) {
         self.recentFile = recentFile
         self.document = document
+        searchIndex = PDFSearchIndex(data: data)
         savedData = data
         savedVersion = FileVersion(url: url)
+    }
+
+    func unlock(with password: String) -> Bool {
+        guard document.unlock(withPassword: password) else { return false }
+        searchIndex = PDFSearchIndex(data: savedData, password: password)
+        return true
     }
 
     func rotate(page index: Int, by degrees: Int) {
@@ -124,6 +132,7 @@ struct PDFPageJump {
     enum Target {
         case page(Int)
         case destination(PDFDestination)
+        case searchMatch(PDFSearchMatch)
     }
 
     let id = UUID()
@@ -136,6 +145,7 @@ struct PDFCanvas: NSViewRepresentable {
     let displayMode: PDFDisplayMode
     let editRevision: Int
     let pageJump: PDFPageJump?
+    let highlightedMatch: PDFSearchMatch?
     @Binding var currentPage: Int
 
     func makeNSView(context: Context) -> DocumentView {
@@ -174,10 +184,20 @@ struct PDFCanvas: NSViewRepresentable {
                 if let page = document.page(at: number - 1) { view.go(to: page) }
             case .destination(let target):
                 view.goKeepingZoom(to: target)
+            case .searchMatch(let match):
+                if let page = document.page(at: match.pageIndex) {
+                    if let first = match.bounds.first {
+                        let bounds = match.bounds.dropFirst().reduce(first) { $0.union($1) }
+                        view.go(to: bounds.insetBy(dx: -8, dy: -8), on: page)
+                    } else {
+                        view.go(to: page)
+                    }
+                }
             }
         } else if let destination {
             view.goKeepingZoom(to: destination)
         }
+        view.highlight(highlightedMatch)
     }
 
     final class DocumentView: PDFView {
@@ -185,6 +205,8 @@ struct PDFCanvas: NSViewRepresentable {
         var editRevision = 0
         var handledJump: UUID?
         var onPageChange: ((Int) -> Void)?
+        private lazy var searchHighlight = SearchHighlightView(pdfView: self)
+        private weak var observedClipView: NSClipView?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -201,6 +223,8 @@ struct PDFCanvas: NSViewRepresentable {
             super.layout()
             useOverlayScrollbars()
             updateScale()
+            searchHighlight.frame = bounds
+            searchHighlight.needsDisplay = true
         }
 
         func useOverlayScrollbars() {
@@ -235,6 +259,42 @@ struct PDFCanvas: NSViewRepresentable {
             go(to: target)
         }
 
+        func highlight(_ match: PDFSearchMatch?) {
+            if searchHighlight.match != match {
+                searchHighlight.match = match
+                searchHighlight.needsDisplay = true
+            }
+            if match != nil {
+                if searchHighlight.superview == nil {
+                    searchHighlight.frame = bounds
+                    addSubview(searchHighlight, positioned: .above, relativeTo: nil)
+                }
+                observeScrollPosition(documentView?.enclosingScrollView?.contentView)
+                searchHighlight.needsDisplay = true
+            } else {
+                searchHighlight.removeFromSuperview()
+                observeScrollPosition(nil)
+            }
+        }
+
+        private func observeScrollPosition(_ clipView: NSClipView?) {
+            guard clipView !== observedClipView else { return }
+            let center = NotificationCenter.default
+            if let observedClipView {
+                center.removeObserver(self, name: NSView.boundsDidChangeNotification, object: observedClipView)
+            }
+            observedClipView = clipView
+            if let clipView {
+                clipView.postsBoundsChangedNotifications = true
+                center.addObserver(self, selector: #selector(scrollPositionDidChange),
+                                   name: NSView.boundsDidChangeNotification, object: clipView)
+            }
+        }
+
+        @objc private func scrollPositionDidChange() {
+            searchHighlight.needsDisplay = true
+        }
+
         @objc private func pageDidChange() {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.window != nil, let document = self.document,
@@ -243,6 +303,31 @@ struct PDFCanvas: NSViewRepresentable {
                 if (0..<document.pageCount).contains(index) {
                     self.onPageChange?(index + 1)
                 }
+            }
+        }
+    }
+
+    private final class SearchHighlightView: NSView {
+        private weak var pdfView: PDFView?
+        var match: PDFSearchMatch?
+
+        init(pdfView: PDFView) {
+            self.pdfView = pdfView
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard let match, let pdfView, let page = pdfView.document?.page(at: match.pageIndex),
+                  pdfView.visiblePages.contains(page) else { return }
+
+            NSColor.systemYellow.withAlphaComponent(0.40).setFill()
+            for bounds in match.bounds {
+                let rect = convert(pdfView.convert(bounds, from: page), from: pdfView)
+                NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
             }
         }
     }

@@ -64,7 +64,7 @@ struct ContentView: View {
         .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: [.pdf], onCompletion: openPDF)
         .sheet(item: $lockedPDF) { pdf in
             PDFPasswordSheet(filename: pdf.filename) { password in
-                guard pdf.document.unlock(withPassword: password) else { return false }
+                guard pdf.unlock(with: password) else { return false }
                 lockedPDF = nil
                 showPDF(pdf)
                 return true
@@ -104,7 +104,7 @@ struct ContentView: View {
         ZStack {
             ForEach(tabs) { tab in
                 let isSelected = tab.id == selectedTabID
-                DocumentReader(tab: tab)
+                DocumentReader(tab: tab, isActive: isSelected && !isHome)
                     .opacity(isSelected ? 1 : 0)
                     .allowsHitTesting(isSelected)
                     .accessibilityHidden(!isSelected)
@@ -310,6 +310,7 @@ private struct DocumentTabButton: View {
 
 private struct DocumentReader: View {
     let tab: OpenedPDF
+    let isActive: Bool
     @State private var zoomPercent = 100
     @State private var currentPage = 1
     @State private var pageJump: PDFPageJump?
@@ -317,8 +318,13 @@ private struct DocumentReader: View {
     @State private var outlineDisclosure: [IndexPath: Bool] = [:]
     @State private var showsTwoPages = false
     @State private var scrollsContinuously = true
+    @State private var showsSearch = false
+    @State private var searchQuery = ""
+    @State private var search = DocumentSearch()
 
     private var pageCount: Int { tab.document.pageCount }
+    private var query: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var activeQuery: String? { isActive && showsSearch ? query : nil }
 
     private var displayMode: PDFDisplayMode {
         switch (showsTwoPages, scrollsContinuously) {
@@ -333,8 +339,12 @@ private struct DocumentReader: View {
         VStack(spacing: 0) {
             ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent,
                           showsTwoPages: $showsTwoPages, scrollsContinuously: $scrollsContinuously,
+                          showsSearch: $showsSearch, searchQuery: $searchQuery,
                           jumpToPage: { pageJump = PDFPageJump(target: .page($0)) },
-                          rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90))
+                          rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90),
+                          nextMatch: {
+                              if let match = search.adjacent(by: 1) { jumpToMatch(match) }
+                          })
             Divider()
             GeometryReader { geometry in
                 let sidebarWidth = geometry.size.width * 0.2
@@ -356,14 +366,27 @@ private struct DocumentReader: View {
                         Divider()
                     }
                     PDFCanvas(document: tab.document, zoomPercent: zoomPercent, displayMode: displayMode,
-                              editRevision: tab.editRevision, pageJump: pageJump, currentPage: $currentPage)
-                    Divider()
-                    Color(nsColor: .controlBackgroundColor)
-                        .frame(width: sidebarWidth)
-                        .accessibilityHidden(true)
+                              editRevision: tab.editRevision, pageJump: pageJump,
+                              highlightedMatch: showsSearch && isActive ? search.selectedMatch : nil,
+                              currentPage: $currentPage)
+                    if showsSearch {
+                        Divider()
+                        DocumentSearchResults(query: query, search: search, pageCount: pageCount,
+                                              select: jumpToMatch)
+                            .frame(width: sidebarWidth)
+                    }
                 }
             }
         }
+        .task(id: activeQuery) {
+            guard let activeQuery else { return }
+            await search.run(query: activeQuery, on: tab.searchIndex, pageCount: pageCount)
+        }
+    }
+
+    private func jumpToMatch(_ match: PDFSearchMatch) {
+        search.select(match)
+        pageJump = PDFPageJump(target: .searchMatch(match))
     }
 
     private func rotationAction(by degrees: Int) -> (() -> Void)? {
@@ -454,9 +477,14 @@ private struct ReaderToolbar: View {
     @Binding var zoomPercent: Int
     @Binding var showsTwoPages: Bool
     @Binding var scrollsContinuously: Bool
+    @Binding var showsSearch: Bool
+    @Binding var searchQuery: String
     let jumpToPage: (Int) -> Void
     let rotateLeft: (() -> Void)?
     let rotateRight: (() -> Void)?
+    let nextMatch: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var isSearchFocused: Bool
     private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
 
     var body: some View {
@@ -488,7 +516,7 @@ private struct ReaderToolbar: View {
             .help(scrollsContinuously ? "Turn off continuous scrolling" : "Turn on continuous scrolling")
 
             Spacer(minLength: 12)
-            ReaderButton("Search", symbol: "magnifyingglass")
+            searchControl
             separator
             ReaderButton("Zoom Out", symbol: "minus.circle",
                          action: zoomAction(to: zoomLevels.last { $0 < zoomPercent }))
@@ -507,6 +535,38 @@ private struct ReaderToolbar: View {
         .font(.system(size: 13))
         .padding(.horizontal, 16)
         .frame(height: 48)
+    }
+
+    private var searchControl: some View {
+        HStack(spacing: 0) {
+            ReaderButton("Find in This PDF", symbol: "magnifyingglass") {
+                if showsSearch {
+                    isSearchFocused = true
+                } else {
+                    showsSearch = true
+                }
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .help("Find in This PDF")
+
+            if showsSearch {
+                TextField("Find in This PDF", text: $searchQuery)
+                    .textFieldStyle(.plain)
+                    .focused($isSearchFocused)
+                    .frame(width: 174)
+                    .onSubmit(nextMatch)
+                    .onExitCommand { showsSearch = false }
+                    .task {
+                        await Task.yield()
+                        if !Task.isCancelled { isSearchFocused = true }
+                    }
+                ReaderButton("Close Search", symbol: "xmark") { showsSearch = false }
+            }
+        }
+        .padding(.horizontal, showsSearch ? 2 : 0)
+        .frame(height: 32)
+        .modifier(ReaderFieldBackground(isVisible: showsSearch))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: showsSearch)
     }
 
     private var separator: some View {
@@ -565,13 +625,9 @@ private struct ReaderNumberField: View {
             .focused($isFocused)
             .frame(width: width)
             .frame(height: 26)
-            .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 4))
-            .overlay {
-                RoundedRectangle(cornerRadius: 4)
-                    .strokeBorder(.quaternary)
-            }
-            .onChange(of: value, initial: true) { _, value in
-                if !isFocused { draft = String(value) }
+            .modifier(ReaderFieldBackground())
+            .onChange(of: value, initial: true) { oldValue, value in
+                if !isFocused || draft == String(oldValue) { draft = String(value) }
             }
             .onChange(of: isFocused) { _, focused in
                 if !focused { draft = String(value) }
@@ -594,7 +650,28 @@ private struct ReaderNumberField: View {
     }
 }
 
-private struct ReaderButton: View {
+private struct ReaderFieldBackground: ViewModifier {
+    var isVisible = true
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                if isVisible {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(.quaternary.opacity(0.25))
+                }
+            }
+            .overlay {
+                if isVisible {
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(.quaternary)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+}
+
+struct ReaderButton: View {
     let title: String
     let symbol: String
     let isSelected: Bool
@@ -625,7 +702,7 @@ private struct ReaderButton: View {
     }
 }
 
-private struct ReaderButtonStyle: ButtonStyle {
+struct ReaderButtonStyle: ButtonStyle {
     let isSelected: Bool
 
     func makeBody(configuration: Configuration) -> some View {
