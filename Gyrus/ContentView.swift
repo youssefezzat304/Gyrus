@@ -189,6 +189,7 @@ private struct DocumentReader: View {
     let tab: OpenedPDF
     @State private var zoomPercent = 100
     @State private var currentPage = 1
+    @State private var sidebarPanel: SidebarPanel? = .thumbnails
 
     private var pageCount: Int { tab.document.pageCount }
 
@@ -197,9 +198,20 @@ private struct DocumentReader: View {
             ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent)
             Divider()
             HStack(spacing: 0) {
-                ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
-                    .frame(width: 192)
+                SidebarRail(selection: $sidebarPanel)
                 Divider()
+                if let sidebarPanel {
+                    Group {
+                        switch sidebarPanel {
+                        case .thumbnails:
+                            ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
+                        case .outline:
+                            OutlineSidebar(document: tab.document)
+                        }
+                    }
+                    .frame(width: 192)
+                    Divider()
+                }
                 PDFCanvas(document: tab.document, zoomPercent: zoomPercent, currentPage: $currentPage)
                 Divider()
                 Color(nsColor: .controlBackgroundColor)
@@ -406,6 +418,50 @@ private struct ReaderPlaceholderButtonStyle: ButtonStyle {
     }
 }
 
+private enum SidebarPanel: String, CaseIterable {
+    case thumbnails = "Thumbnails"
+    case outline = "Outline"
+
+    var symbol: String {
+        switch self {
+        case .thumbnails: "square.grid.2x2"
+        case .outline: "list.bullet.indent"
+        }
+    }
+}
+
+private struct SidebarRail: View {
+    @Binding var selection: SidebarPanel?
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ForEach(SidebarPanel.allCases, id: \.self) { panel in
+                let isSelected = selection == panel
+                Button {
+                    selection = isSelected ? nil : panel
+                } label: {
+                    Image(systemName: panel.symbol)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .frame(width: 34, height: 36)
+                        .background(isSelected ? Color(nsColor: .systemTeal).opacity(0.16) : .clear,
+                                    in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(panel.rawValue)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .help(isSelected ? "Hide \(panel.rawValue)" : "Show \(panel.rawValue)")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 8)
+        .frame(width: 46)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Sidebar views")
+    }
+}
+
 private struct ThumbnailSidebar: View {
     let pageCount: Int
     let currentPage: Int
@@ -413,51 +469,18 @@ private struct ThumbnailSidebar: View {
     private let selectionColor = Color(nsColor: .systemTeal)
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 2) {
-                segment("Thumbnails", symbol: "square.grid.2x2", isSelected: true)
-                segment("Outline", symbol: "list.bullet.indent", isSelected: false)
-            }
-            .padding(3)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
-            .padding(.vertical, 10)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("Sidebar view")
-
-            Divider()
-
-            ScrollView {
-                LazyVStack(spacing: 16) {
-                    ForEach(0..<pageCount, id: \.self) { index in
-                        thumbnail(index + 1)
-                    }
+        ScrollView {
+            LazyVStack(spacing: 16) {
+                ForEach(0..<pageCount, id: \.self) { index in
+                    thumbnail(index + 1)
                 }
-                .padding(.vertical, 16)
-                .frame(maxWidth: .infinity)
-                .background { SidebarScrollbarStyle() }
             }
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity)
+            .background { SidebarScrollbarStyle() }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Document sidebar")
-    }
-
-    private func segment(_ title: String, symbol: String, isSelected: Bool) -> some View {
-        Button(action: {}) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? .primary : .secondary)
-                .frame(width: 34, height: 26)
-                .background {
-                    if isSelected {
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(selectionColor.opacity(0.16))
-                    }
-                }
-        }
-        .buttonStyle(ReaderPlaceholderButtonStyle())
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .disabled(true)
+        .accessibilityLabel("Page thumbnails")
     }
 
     private func thumbnail(_ page: Int) -> some View {
@@ -489,6 +512,50 @@ private struct ThumbnailSidebar: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Page \(page)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct OutlineSidebar: View {
+    let document: PDFDocument
+
+    var body: some View {
+        let entries = document.outlineRoot.map { OutlineEntry.children(of: $0, path: IndexPath()) } ?? []
+
+        if entries.isEmpty {
+            Text("No document outline")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    OutlineGroup(entries, children: \.children) { entry in
+                        Text(entry.title)
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background { SidebarScrollbarStyle() }
+            }
+            .accessibilityLabel("Document outline")
+        }
+    }
+
+    private struct OutlineEntry: Identifiable {
+        let id: IndexPath
+        let title: String
+        let children: [Self]?
+
+        static func children(of outline: PDFOutline, path: IndexPath) -> [Self] {
+            (0..<outline.numberOfChildren).compactMap { index in
+                guard let child = outline.child(at: index) else { return nil }
+                let id = path.appending(index)
+                let descendants = children(of: child, path: id)
+                return Self(id: id, title: child.label ?? "Untitled", children: descendants.isEmpty ? nil : descendants)
+            }
+        }
     }
 }
 
