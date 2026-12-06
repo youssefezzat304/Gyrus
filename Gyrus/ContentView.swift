@@ -294,13 +294,14 @@ private struct DocumentReader: View {
     @State private var currentPage = 1
     @State private var pageJump: PDFPageJump?
     @State private var sidebarPanel: SidebarPanel? = .thumbnails
+    @State private var outlineDisclosure: [IndexPath: Bool] = [:]
 
     private var pageCount: Int { tab.document.pageCount }
 
     var body: some View {
         VStack(spacing: 0) {
             ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent,
-                          jumpToPage: { pageJump = PDFPageJump(pageNumber: $0) },
+                          jumpToPage: { pageJump = PDFPageJump(target: .page($0)) },
                           rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90))
             Divider()
             HStack(spacing: 0) {
@@ -312,7 +313,9 @@ private struct DocumentReader: View {
                         case .thumbnails:
                             ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
                         case .outline:
-                            OutlineSidebar(document: tab.document)
+                            OutlineSidebar(document: tab.document, disclosure: $outlineDisclosure) {
+                                pageJump = PDFPageJump(target: .destination($0))
+                            }
                         }
                     }
                     .frame(width: 192)
@@ -420,15 +423,6 @@ private struct ReaderToolbar: View {
     private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            toolbar(showsTitles: true)
-            toolbar(showsTitles: false)
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 48)
-    }
-
-    private func toolbar(showsTitles: Bool) -> some View {
         HStack(spacing: 6) {
             HStack(spacing: 6) {
                 Text("Page")
@@ -441,15 +435,6 @@ private struct ReaderToolbar: View {
             separator
             ReaderButton("Rotate Left", symbol: "rotate.left", action: rotateLeft)
             ReaderButton("Rotate Right", symbol: "rotate.right", action: rotateRight)
-            ReaderButton("Delete Page", symbol: "trash")
-            ReaderButton("Move Page", symbol: "arrow.up.and.down.and.arrow.left.and.right", hasMenu: true)
-            ReaderButton("Insert Page", symbol: "doc.badge.plus")
-            separator
-            ReaderButton("Draw", symbol: "pencil.tip", showsTitle: showsTitles)
-            ReaderButton("Highlight", symbol: "highlighter", showsTitle: showsTitles)
-            ReaderButton("Add Text", symbol: "text.badge.plus", showsTitle: showsTitles)
-            ReaderButton("Edit Text", symbol: "character.cursor.ibeam", showsTitle: showsTitles)
-            ReaderButton("Sign", symbol: "signature", showsTitle: showsTitles, hasMenu: true)
 
             Spacer(minLength: 12)
 
@@ -470,6 +455,8 @@ private struct ReaderToolbar: View {
             .fixedSize()
         }
         .font(.system(size: 13))
+        .padding(.horizontal, 16)
+        .frame(height: 48)
     }
 
     private var separator: some View {
@@ -558,16 +545,11 @@ private struct ReaderNumberField: View {
 private struct ReaderButton: View {
     let title: String
     let symbol: String
-    var showsTitle: Bool
-    var hasMenu: Bool
     var action: (() -> Void)?
 
-    init(_ title: String, symbol: String, showsTitle: Bool = false, hasMenu: Bool = false,
-         action: (() -> Void)? = nil) {
+    init(_ title: String, symbol: String, action: (() -> Void)? = nil) {
         self.title = title
         self.symbol = symbol
-        self.showsTitle = showsTitle
-        self.hasMenu = hasMenu
         self.action = action
     }
 
@@ -575,21 +557,11 @@ private struct ReaderButton: View {
         Button {
             action?()
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 14))
-                if showsTitle {
-                    Text(title)
-                        .font(.system(size: 13))
-                }
-                if hasMenu {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                }
-            }
-            .padding(.horizontal, 5)
-            .frame(minWidth: 28, minHeight: 28)
-            .fixedSize()
+            Image(systemName: symbol)
+                .font(.system(size: 14))
+                .padding(.horizontal, 5)
+                .frame(minWidth: 28, minHeight: 28)
+                .fixedSize()
         }
         .buttonStyle(ReaderPlaceholderButtonStyle())
         .foregroundStyle(action == nil ? .secondary : .primary)
@@ -703,6 +675,8 @@ private struct ThumbnailSidebar: View {
 
 private struct OutlineSidebar: View {
     let document: PDFDocument
+    @Binding var disclosure: [IndexPath: Bool]
+    let navigate: (PDFDestination) -> Void
 
     var body: some View {
         let entries = document.outlineRoot.map { OutlineEntry.children(of: $0, path: IndexPath()) } ?? []
@@ -714,14 +688,12 @@ private struct OutlineSidebar: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    OutlineGroup(entries, children: \.children) { entry in
-                        Text(entry.title)
-                            .font(.callout)
-                            .fixedSize(horizontal: false, vertical: true)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(entries) { entry in
+                        OutlineRow(entry: entry, disclosure: $disclosure, navigate: navigate)
                     }
                 }
-                .padding(12)
+                .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background { SidebarScrollbarStyle() }
             }
@@ -731,16 +703,80 @@ private struct OutlineSidebar: View {
 
     private struct OutlineEntry: Identifiable {
         let id: IndexPath
-        let title: String
-        let children: [Self]?
+        let outline: PDFOutline
+
+        var title: String { outline.label ?? "Untitled" }
+        var hasChildren: Bool { outline.numberOfChildren > 0 }
+        var destination: PDFDestination? {
+            guard let destination = outline.destination, destination.page != nil else { return nil }
+            return destination
+        }
 
         static func children(of outline: PDFOutline, path: IndexPath) -> [Self] {
             (0..<outline.numberOfChildren).compactMap { index in
                 guard let child = outline.child(at: index) else { return nil }
-                let id = path.appending(index)
-                let descendants = children(of: child, path: id)
-                return Self(id: id, title: child.label ?? "Untitled", children: descendants.isEmpty ? nil : descendants)
+                return Self(id: path.appending(index), outline: child)
             }
+        }
+    }
+
+    private struct OutlineRow: View {
+        let entry: OutlineEntry
+        @Binding var disclosure: [IndexPath: Bool]
+        let navigate: (PDFDestination) -> Void
+
+        private var isExpanded: Bool { disclosure[entry.id] ?? entry.outline.isOpen }
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 2) {
+                    if entry.hasChildren {
+                        Button(action: toggle) {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .frame(width: 18, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isExpanded ? "Collapse \(entry.title)" : "Expand \(entry.title)")
+                    } else {
+                        Color.clear
+                            .frame(width: 18, height: 24)
+                            .accessibilityHidden(true)
+                    }
+
+                    if let destination = entry.destination {
+                        Button { navigate(destination) } label: { title }
+                            .buttonStyle(.plain)
+                    } else if entry.hasChildren {
+                        Button(action: toggle) { title }
+                            .buttonStyle(.plain)
+                    } else {
+                        title.foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.leading, CGFloat(min(entry.id.count - 1, 6)) * 12)
+
+                if isExpanded {
+                    ForEach(OutlineEntry.children(of: entry.outline, path: entry.id)) { child in
+                        OutlineRow(entry: child, disclosure: $disclosure, navigate: navigate)
+                    }
+                }
+            }
+        }
+
+        private var title: some View {
+            Text(entry.title)
+                .font(.callout)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+
+        private func toggle() {
+            disclosure[entry.id] = !isExpanded
         }
     }
 }

@@ -121,8 +121,13 @@ final class OpenedPDF: Identifiable {
 }
 
 struct PDFPageJump {
+    enum Target {
+        case page(Int)
+        case destination(PDFDestination)
+    }
+
     let id = UUID()
-    let pageNumber: Int
+    let target: Target
 }
 
 struct PDFCanvas: NSViewRepresentable {
@@ -157,10 +162,17 @@ struct PDFCanvas: NSViewRepresentable {
             if let destination { view.go(to: destination) }
         }
         view.updateScale()
-        if let pageJump, view.handledJump != pageJump.id,
-           let page = document.page(at: pageJump.pageNumber - 1) {
+        if let pageJump, view.handledJump != pageJump.id {
             view.handledJump = pageJump.id
-            view.go(to: page)
+            switch pageJump.target {
+            case .page(let number):
+                if let page = document.page(at: number - 1) { view.go(to: page) }
+            case .destination(let destination):
+                if let target = destination.copy() as? PDFDestination {
+                    target.zoom = view.scaleFactor
+                    view.go(to: target)
+                }
+            }
         }
     }
 
