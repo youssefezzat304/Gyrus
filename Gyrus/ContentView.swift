@@ -473,8 +473,7 @@ private struct ReaderToolbar: View {
             ReaderButton("Rotate Left", symbol: "rotate.left", action: rotateLeft)
             ReaderButton("Rotate Right", symbol: "rotate.right", action: rotateRight)
 
-            Spacer(minLength: 12)
-
+            separator
             ReaderButton("Single Page", symbol: "doc.text", isSelected: !showsTwoPages) {
                 showsTwoPages = false
             }
@@ -487,8 +486,8 @@ private struct ReaderToolbar: View {
                 scrollsContinuously.toggle()
             }
             .help(scrollsContinuously ? "Turn off continuous scrolling" : "Turn on continuous scrolling")
-            separator
 
+            Spacer(minLength: 12)
             ReaderButton("Search", symbol: "magnifyingglass")
             separator
             ReaderButton("Zoom Out", symbol: "minus.circle",

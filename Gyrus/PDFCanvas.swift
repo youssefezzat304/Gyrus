@@ -165,6 +165,7 @@ struct PDFCanvas: NSViewRepresentable {
             view.editRevision = editRevision
             view.layoutDocumentView()
         }
+        view.useOverlayScrollbars()
         view.updateScale()
         if let pageJump, view.handledJump != pageJump.id {
             view.handledJump = pageJump.id
@@ -198,7 +199,14 @@ struct PDFCanvas: NSViewRepresentable {
 
         override func layout() {
             super.layout()
+            useOverlayScrollbars()
             updateScale()
+        }
+
+        func useOverlayScrollbars() {
+            guard let scrollView = documentView?.enclosingScrollView,
+                  scrollView.scrollerStyle != .overlay else { return }
+            scrollView.scrollerStyle = .overlay
         }
 
         func updateScale() {
