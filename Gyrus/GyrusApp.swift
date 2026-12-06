@@ -13,6 +13,7 @@ struct GyrusApp: App {
         WindowGroup("Gyrus") {
             ContentView()
         }
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .defaultSize(width: 1280, height: 820)
         .windowResizability(.contentMinSize)
     }

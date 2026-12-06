@@ -23,6 +23,9 @@ struct ContentView: View {
         }
         .background(Color(nsColor: .controlBackgroundColor))
         .frame(minWidth: 960, minHeight: 600)
+        .toolbar {
+            ReaderWindowToolbar()
+        }
     }
 
     private var documentHeader: some View {
@@ -52,6 +55,47 @@ struct ContentView: View {
             }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
+    }
+}
+
+private struct ReaderWindowToolbar: ToolbarContent {
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            HStack(spacing: 4) {
+                ReaderButton("Toggle Sidebar", symbol: "sidebar.left")
+                ReaderButton("Back", symbol: "chevron.left")
+                ReaderButton("Forward", symbol: "chevron.right")
+            }
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        ToolbarItem(placement: .principal) {
+            HStack(spacing: 4) {
+                ReaderButton("Document Privacy", symbol: "shield.lefthalf.filled")
+
+                ZStack(alignment: .trailing) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "lock.fill")
+                            .accessibilityHidden(true)
+                        Text("Gyrus")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+
+                    ReaderButton("Reload Document", symbol: "arrow.clockwise")
+                        .padding(.trailing, 3)
+                }
+                .frame(width: 472, height: 28)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        ToolbarItem(placement: .primaryAction) {
+            ReaderButton("Show All Tabs", symbol: "square.on.square")
+        }
+        .sharedBackgroundVisibility(.hidden)
     }
 }
 
@@ -198,6 +242,7 @@ private struct ThumbnailSidebar: View {
                 }
                 .padding(.vertical, 16)
                 .frame(maxWidth: .infinity)
+                .background { SidebarScrollbarStyle() }
             }
         }
         .accessibilityElement(children: .contain)
@@ -206,12 +251,10 @@ private struct ThumbnailSidebar: View {
 
     private func segment(_ title: String, symbol: String, isSelected: Bool) -> some View {
         Button(action: {}) {
-            Label(title, systemImage: symbol)
-                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                 .foregroundStyle(isSelected ? .primary : .secondary)
-                .fixedSize()
-                .padding(.horizontal, 7)
-                .frame(height: 26)
+                .frame(width: 34, height: 26)
                 .background {
                     if isSelected {
                         RoundedRectangle(cornerRadius: 5)
@@ -251,6 +294,23 @@ private struct ThumbnailSidebar: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Page \(page)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct SidebarScrollbarStyle: NSViewRepresentable {
+    func makeNSView(context: Context) -> ScrollViewProbe {
+        ScrollViewProbe()
+    }
+
+    func updateNSView(_ nsView: ScrollViewProbe, context: Context) {}
+
+    final class ScrollViewProbe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, let scrollView = enclosingScrollView else { return }
+            scrollView.scrollerStyle = .overlay
+            scrollView.verticalScroller?.controlSize = .small
+        }
     }
 }
 
