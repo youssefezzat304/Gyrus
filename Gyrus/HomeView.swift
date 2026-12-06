@@ -11,7 +11,8 @@ struct RecentPDF: Codable, Identifiable, Sendable {
 
     init(url: URL) {
         self.url = url.standardizedFileURL
-        bookmark = try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])
+        bookmark = (try? url.bookmarkData(options: .withSecurityScope)) ??
+            (try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess]))
     }
 
     nonisolated func resolveURL() throws -> URL {

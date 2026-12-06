@@ -9,39 +9,56 @@ struct ContentView: View {
     @State private var lockedPDF: OpenedPDF?
     @State private var showsFilePicker = false
     @State private var openError: String?
+    @State private var saveError: String?
+    @State private var showsHome = true
+    @State private var confirmsClose = false
     @AppStorage("recentPDFs") private var recentPDFData = Data()
 
-    private var selectedTabID: UUID? {
-        tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex].id : nil
+    private var selectedTab: OpenedPDF? {
+        tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex] : nil
     }
+
+    private var selectedTabID: UUID? { selectedTab?.id }
+    private var isHome: Bool { showsHome || tabs.isEmpty }
 
     private var recentFiles: [RecentPDF] {
         (try? JSONDecoder().decode([RecentPDF].self, from: recentPDFData)) ?? []
     }
 
     var body: some View {
-        Group {
-            if tabs.isEmpty {
-                HomeView(recentFiles: recentFiles, openFile: { showsFilePicker = true }, openRecent: reopenPDF)
-            } else {
-                VStack(spacing: 0) {
-                    documentBar
-                    Divider()
+        VStack(spacing: 0) {
+            if !tabs.isEmpty {
+                documentBar
+                Divider()
+            }
+            ZStack {
+                if !tabs.isEmpty {
                     documentReaders
+                        .opacity(isHome ? 0 : 1)
+                        .allowsHitTesting(!isHome)
+                        .accessibilityHidden(isHome)
+                        .disabled(isHome)
+                }
+                if isHome {
+                    HomeView(recentFiles: recentFiles, openFile: { showsFilePicker = true }, openRecent: reopenPDF)
                 }
             }
         }
         .background(Color(nsColor: .controlBackgroundColor))
         .frame(minWidth: 960, minHeight: 600)
         .toolbar {
-            if tabs.isEmpty {
+            if isHome {
                 ToolbarItem(placement: .principal) {
                     Text("Gyrus")
                         .font(.system(size: 13, weight: .semibold))
                 }
                 .sharedBackgroundVisibility(.hidden)
-            } else {
-                ReaderWindowToolbar(openPDF: { showsFilePicker = true })
+            } else if let selectedTab {
+                ReaderWindowToolbar(
+                    tab: selectedTab, goHome: { showsHome = true },
+                    save: { save(selectedTab) }, saveAs: { saveAs(selectedTab) },
+                    openPDF: { showsFilePicker = true }
+                )
             }
         }
         .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: [.pdf], onCompletion: openPDF)
@@ -60,6 +77,23 @@ struct ContentView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(openError ?? "")
+        }
+        .alert("Couldn’t Save PDF", isPresented: Binding(
+            get: { saveError != nil },
+            set: { if !$0 { saveError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(saveError ?? "")
+        }
+        .alert("Save changes before closing?", isPresented: $confirmsClose, presenting: selectedTab) { tab in
+            Button("Save") {
+                if save(tab) { closeTab(tab) }
+            }
+            Button("Discard Changes", role: .destructive) { closeTab(tab) }
+            Button("Cancel", role: .cancel) {}
+        } message: { tab in
+            Text("“\(tab.filename)” has unsaved changes.")
         }
     }
 
@@ -97,29 +131,44 @@ struct ContentView: View {
     }
 
     private func documentTab(_ tab: OpenedPDF) -> some View {
-        let isSelected = tab.id == selectedTabID
+        let isSelected = tab.id == selectedTabID && !isHome
 
         return HStack(spacing: 8) {
             if isSelected {
-                ReaderButton("Close Document", symbol: "xmark", action: closeSelectedTab)
+                ReaderButton("Close Document", symbol: "xmark") {
+                    if tab.hasChanges {
+                        confirmsClose = true
+                    } else {
+                        closeTab(tab)
+                    }
+                }
             }
 
             Button {
                 if let index = tabs.firstIndex(where: { $0.id == tab.id }) {
                     selectedTabIndex = index
+                    showsHome = false
                 }
             } label: {
-                Text(tab.filename)
-                    .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: tabs.count > 1 ? 236 : 620, alignment: .leading)
-                    .padding(.horizontal, isSelected ? 0 : 10)
-                    .frame(height: 36)
-                    .contentShape(Rectangle())
+                HStack(spacing: 5) {
+                    Text(tab.filename)
+                        .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if tab.hasChanges {
+                        Circle()
+                            .fill(.secondary)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                .frame(maxWidth: tabs.count > 1 ? 236 : 620, alignment: .leading)
+                .padding(.horizontal, isSelected ? 0 : 10)
+                .frame(height: 36)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityValue(tab.hasChanges ? "Unsaved changes" : "")
             .help(tab.filename)
 
             if isSelected {
@@ -143,6 +192,11 @@ struct ContentView: View {
     private func openPDF(_ result: Result<URL, Error>) {
         do {
             let url = try result.get()
+            if let index = tabs.firstIndex(where: { $0.recentFile.url == url.standardizedFileURL }) {
+                selectedTabIndex = index
+                showsHome = false
+                return
+            }
             let hasAccess = url.startAccessingSecurityScopedResource()
             defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
 
@@ -152,7 +206,7 @@ struct ContentView: View {
                 return
             }
 
-            let pdf = OpenedPDF(recentFile: RecentPDF(url: url), document: document)
+            let pdf = OpenedPDF(recentFile: RecentPDF(url: url), document: document, data: data, url: url)
             if document.isLocked {
                 lockedPDF = pdf
             } else {
@@ -171,17 +225,66 @@ struct ContentView: View {
         let nextIndex = min(selectedTabIndex + 1, tabs.count)
         tabs.insert(pdf, at: nextIndex)
         selectedTabIndex = nextIndex
+        showsHome = false
+        recordRecent(pdf.recentFile)
+    }
 
-        let newRecentFiles = [pdf.recentFile] + recentFiles.filter { $0.id != pdf.recentFile.id }
+    @discardableResult
+    private func save(_ tab: OpenedPDF) -> Bool {
+        do {
+            try tab.save()
+            return true
+        } catch {
+            saveError = error.localizedDescription
+            if (error as NSError).code == NSFileWriteNoPermissionError {
+                saveError = "Use Save As to save your edits to a different file."
+            }
+            return false
+        }
+    }
+
+    private func saveAs(_ tab: OpenedPDF) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = tab.filename
+        panel.directoryURL = tab.recentFile.url.deletingLastPathComponent()
+
+        let complete: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            guard !tabs.contains(where: { $0.id != tab.id && $0.recentFile.url == url.standardizedFileURL }) else {
+                saveError = "A PDF at that location is already open. Choose a different filename."
+                return
+            }
+            do {
+                try tab.write(to: url)
+                recordRecent(tab.recentFile)
+            } catch {
+                saveError = error.localizedDescription
+            }
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: complete)
+        } else {
+            panel.begin(completionHandler: complete)
+        }
+    }
+
+    private func recordRecent(_ file: RecentPDF) {
+        let newRecentFiles = [file] + recentFiles.filter { $0.id != file.id }
         if let data = try? JSONEncoder().encode(Array(newRecentFiles.prefix(30))) {
             recentPDFData = data
         }
     }
 
-    private func closeSelectedTab() {
-        guard tabs.indices.contains(selectedTabIndex) else { return }
-        tabs.remove(at: selectedTabIndex)
-        selectedTabIndex = max(0, min(selectedTabIndex, tabs.count - 1))
+    private func closeTab(_ tab: OpenedPDF) {
+        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        tabs.remove(at: index)
+        if tabs.isEmpty {
+            selectedTabIndex = 0
+            showsHome = true
+        } else if index <= selectedTabIndex {
+            selectedTabIndex = min(index, tabs.count - 1)
+        }
     }
 }
 
@@ -195,7 +298,8 @@ private struct DocumentReader: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent)
+            ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent,
+                          rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90))
             Divider()
             HStack(spacing: 0) {
                 SidebarRail(selection: $sidebarPanel)
@@ -212,7 +316,8 @@ private struct DocumentReader: View {
                     .frame(width: 192)
                     Divider()
                 }
-                PDFCanvas(document: tab.document, zoomPercent: zoomPercent, currentPage: $currentPage)
+                PDFCanvas(document: tab.document, zoomPercent: zoomPercent, editRevision: tab.editRevision,
+                          currentPage: $currentPage)
                 Divider()
                 Color(nsColor: .controlBackgroundColor)
                     .frame(width: 232)
@@ -221,18 +326,50 @@ private struct DocumentReader: View {
         }
     }
 
+    private func rotationAction(by degrees: Int) -> (() -> Void)? {
+        guard tab.canEdit, (1...pageCount).contains(currentPage) else { return nil }
+        return { tab.rotate(page: currentPage - 1, by: degrees) }
+    }
 }
 
 private struct ReaderWindowToolbar: ToolbarContent {
+    let tab: OpenedPDF
+    let goHome: () -> Void
+    let save: () -> Void
+    let saveAs: () -> Void
     let openPDF: () -> Void
 
     var body: some ToolbarContent {
+        let undo: (() -> Void)? = tab.canUndo ? { tab.undo() } : nil
+        let redo: (() -> Void)? = tab.canRedo ? { tab.redo() } : nil
+
         ToolbarItem(placement: .navigation) {
-            HStack(spacing: 4) {
-                ReaderButton("Toggle Sidebar", symbol: "sidebar.left")
-                ReaderButton("Back", symbol: "chevron.left")
-                ReaderButton("Forward", symbol: "chevron.right")
-            }
+            ReaderButton("Home", symbol: "house", action: goHome)
+                .help("Home")
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        ToolbarItem(placement: .navigation) {
+            ReaderButton("Save", symbol: "square.and.arrow.down", action: tab.hasChanges ? save : nil)
+                .help("Save")
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        ToolbarItem(placement: .navigation) {
+            ReaderButton("Save As", symbol: "doc.badge.plus", action: saveAs)
+                .help("Save As")
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        ToolbarItem(placement: .navigation) {
+            ReaderButton("Undo", symbol: "arrow.uturn.backward", action: undo)
+                .help("Undo")
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        ToolbarItem(placement: .navigation) {
+            ReaderButton("Redo", symbol: "arrow.uturn.forward", action: redo)
+                .help("Redo")
         }
         .sharedBackgroundVisibility(.hidden)
 
@@ -268,12 +405,15 @@ private struct ReaderWindowToolbar: ToolbarContent {
         }
         .sharedBackgroundVisibility(.hidden)
     }
+
 }
 
 private struct ReaderToolbar: View {
     let pageCount: Int
     let currentPage: Int
     @Binding var zoomPercent: Int
+    let rotateLeft: (() -> Void)?
+    let rotateRight: (() -> Void)?
     private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
 
     var body: some View {
@@ -296,8 +436,8 @@ private struct ReaderToolbar: View {
             .accessibilityLabel("Page \(currentPage) of \(pageCount)")
 
             separator
-            ReaderButton("Rotate Left", symbol: "rotate.left")
-            ReaderButton("Rotate Right", symbol: "rotate.right")
+            ReaderButton("Rotate Left", symbol: "rotate.left", action: rotateLeft)
+            ReaderButton("Rotate Right", symbol: "rotate.right", action: rotateRight)
             ReaderButton("Delete Page", symbol: "trash")
             ReaderButton("Move Page", symbol: "arrow.up.and.down.and.arrow.left.and.right", hasMenu: true)
             ReaderButton("Insert Page", symbol: "doc.badge.plus")
