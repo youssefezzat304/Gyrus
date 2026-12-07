@@ -12,7 +12,6 @@ struct ContentView: View {
     @State private var saveError: String?
     @State private var showsHome = true
     @State private var tabToClose: OpenedPDF?
-    @State private var sidebar = ReaderSidebarLayout()
     @State private var folderAccess = FolderAccess()
     @AppStorage("recentPDFs") private var recentPDFData = Data()
 
@@ -63,7 +62,7 @@ struct ContentView: View {
                 )
             }
         }
-        .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: [.pdf], onCompletion: openPDF)
+        .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: [.pdf], onCompletion: { openPDF($0) })
         .sheet(item: $lockedPDF) { pdf in
             PDFPasswordSheet(filename: pdf.filename) { password in
                 guard pdf.unlock(with: password) else { return false }
@@ -106,7 +105,7 @@ struct ContentView: View {
         ZStack {
             ForEach(tabs) { tab in
                 let isSelected = tab.id == selectedTabID
-                DocumentReader(tab: tab, isActive: isSelected && !isHome, sidebar: $sidebar,
+                DocumentReader(tab: tab, isActive: isSelected && !isHome,
                                folderAccess: folderAccess, openFile: { openPDF(.success($0)) })
                     .opacity(isSelected ? 1 : 0)
                     .allowsHitTesting(isSelected)
@@ -156,13 +155,13 @@ struct ContentView: View {
 
     private func reopenPDF(_ recent: RecentPDF) {
         do {
-            openPDF(.success(try recent.resolveURL()))
+            openPDF(.success(try recent.resolveURL()), previousURL: recent.url)
         } catch {
             openError = "“\(recent.filename)” is no longer available. Find it again with Open File."
         }
     }
 
-    private func openPDF(_ result: Result<URL, Error>) {
+    private func openPDF(_ result: Result<URL, Error>, previousURL: URL? = nil) {
         do {
             let url = try result.get()
             if let index = tabs.firstIndex(where: { $0.recentFile.url == url.standardizedFileURL }) {
@@ -179,7 +178,11 @@ struct ContentView: View {
                 return
             }
 
-            let pdf = OpenedPDF(recentFile: RecentPDF(url: url), document: document, data: data, url: url)
+            let previousState = previousURL.flatMap { PDFReadingState.load(for: $0) }
+            let readingState = PDFReadingState.load(for: url) ?? previousState ??
+                PDFReadingState(sidebar: selectedTab?.readingState.sidebar ?? ReaderSidebarLayout())
+            let pdf = OpenedPDF(recentFile: RecentPDF(url: url), document: document, data: data, url: url,
+                                readingState: readingState)
             if document.isLocked {
                 lockedPDF = pdf
             } else {
@@ -195,6 +198,9 @@ struct ContentView: View {
             openError = "“\(pdf.filename)” has no pages to display."
             return
         }
+        pdf.readingState.page = min(max(1, pdf.readingState.page), pdf.document.pageCount)
+        pdf.readingState.zoomPercent = min(max(50, pdf.readingState.zoomPercent), 400)
+        pdf.readingState.store(for: pdf.recentFile.url)
         let nextIndex = min(selectedTabIndex + 1, tabs.count)
         tabs.insert(pdf, at: nextIndex)
         selectedTabIndex = nextIndex
@@ -312,38 +318,30 @@ private struct DocumentTabButton: View {
 }
 
 private struct DocumentReader: View {
-    let tab: OpenedPDF
+    @Bindable var tab: OpenedPDF
     let isActive: Bool
-    @Binding var sidebar: ReaderSidebarLayout
     let folderAccess: FolderAccess
     let openFile: (URL) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @GestureState private var filesDragLocation: CGPoint?
-    @State private var zoomPercent = 100
-    @State private var currentPage = 1
     @State private var pageJump: PDFPageJump?
     @State private var textSelection: PDFSelection?
-    @State private var markupStyles: [PDFTextMarkup: PDFMarkupStyle] = [:]
     @State private var selectionDismissal: UUID?
     @State private var comment: PDFComment?
-    @State private var outlineDisclosure: [IndexPath: Bool] = [:]
     @State private var folderNavigation = FolderNavigation()
-    @State private var showsTwoPages = false
-    @State private var scrollsContinuously = true
-    @State private var showsSearch = false
     @State private var searchQuery = ""
     @State private var search = DocumentSearch()
     @FocusState private var isSearchFocused: Bool
 
     private var pageCount: Int { tab.document.pageCount }
     private var query: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var activeQuery: String? { isActive && showsSearch ? query : nil }
+    private var activeQuery: String? { isActive && tab.readingState.showsSearch ? query : nil }
     private var sidebarAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
     private var documentFolder: URL { tab.recentFile.url.deletingLastPathComponent() }
 
     private var displayMode: PDFDisplayMode {
-        switch (showsTwoPages, scrollsContinuously) {
+        switch (tab.readingState.showsTwoPages, tab.readingState.scrollsContinuously) {
         case (false, false): .singlePage
         case (false, true): .singlePageContinuous
         case (true, false): .twoUp
@@ -353,9 +351,9 @@ private struct DocumentReader: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent,
-                          showsTwoPages: $showsTwoPages, scrollsContinuously: $scrollsContinuously,
-                          showsSearch: $showsSearch, searchQuery: $searchQuery, isSearchFocused: $isSearchFocused,
+            ReaderToolbar(pageCount: pageCount, currentPage: tab.readingState.page, zoomPercent: $tab.readingState.zoomPercent,
+                          showsTwoPages: $tab.readingState.showsTwoPages, scrollsContinuously: $tab.readingState.scrollsContinuously,
+                          showsSearch: $tab.readingState.showsSearch, searchQuery: $searchQuery, isSearchFocused: $isSearchFocused,
                           jumpToPage: { pageJump = PDFPageJump(target: .page($0)) },
                           rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90),
                           nextMatch: {
@@ -369,19 +367,19 @@ private struct DocumentReader: View {
                                       height: geometry.size.height)
                 HStack(spacing: 0) {
                     HStack(spacing: 0) {
-                        SidebarRail(layout: $sidebar, filesDrag: filesDrag(in: dropArea))
+                        SidebarRail(layout: $tab.readingState.sidebar, filesDrag: filesDrag(in: dropArea))
                         Divider()
                     }
                     .background(Color(nsColor: .controlBackgroundColor))
                     .zIndex(1)
-                    if let selection = sidebar.selection {
+                    if let selection = tab.readingState.sidebar.selection {
                         HStack(spacing: 0) {
                             Group {
                                 if !isActive {
                                     Color.clear
-                                } else if sidebar.isSplit {
+                                } else if tab.readingState.sidebar.isSplit {
                                     VSplitView {
-                                        documentSidebar(sidebar.documentPanel)
+                                        documentSidebar(tab.readingState.sidebar.documentPanel)
                                             .frame(minHeight: 128, idealHeight: geometry.size.height / 2,
                                                    maxHeight: .infinity)
                                         filesSidebar
@@ -400,7 +398,7 @@ private struct DocumentReader: View {
                         .transition(.offset(x: -12).combined(with: .opacity))
                     }
                     readingPane
-                    if showsSearch {
+                    if tab.readingState.showsSearch {
                         HStack(spacing: 0) {
                             Divider()
                             DocumentSearchResults(query: query, search: search, pageCount: pageCount,
@@ -412,13 +410,13 @@ private struct DocumentReader: View {
                 }
                 .clipped()
                 .overlay(alignment: .bottom) {
-                    let leadingWidth = sidebar.selection == nil ? railWidth + 1 : sidebarWidth
-                    let trailingWidth = showsSearch ? sidebarWidth + 1 : 0
+                    let leadingWidth = tab.readingState.sidebar.selection == nil ? railWidth + 1 : sidebarWidth
+                    let trailingWidth = tab.readingState.showsSearch ? sidebarWidth + 1 : 0
                     selectionToolbar
                         .offset(x: (leadingWidth - trailingWidth) / 2)
                 }
                 .overlay(alignment: .leading) {
-                    if let location = filesDragLocation, dropArea.contains(location), !sidebar.isSplit {
+                    if let location = filesDragLocation, dropArea.contains(location), !tab.readingState.sidebar.isSplit {
                         Label("Drop to Split Sidebar", systemImage: "rectangle.split.1x2")
                             .font(.callout.weight(.medium))
                             .multilineTextAlignment(.center)
@@ -435,8 +433,8 @@ private struct DocumentReader: View {
                     }
                 }
                 .coordinateSpace(.named("Reader panes"))
-                .animation(sidebarAnimation, value: sidebar.selection != nil)
-                .animation(sidebarAnimation, value: showsSearch)
+                .animation(sidebarAnimation, value: tab.readingState.sidebar.selection != nil)
+                .animation(sidebarAnimation, value: tab.readingState.showsSearch)
                 .animation(sidebarAnimation, value: textSelection != nil)
             }
         }
@@ -454,14 +452,20 @@ private struct DocumentReader: View {
     }
 
     private var readingPane: some View {
-        let searchIsVisible = showsSearch && isActive
-        return PDFCanvas(document: tab.document, zoomPercent: zoomPercent, displayMode: displayMode,
+        let searchIsVisible = tab.readingState.showsSearch && isActive
+        let currentPage = Binding(
+            get: { tab.readingState.page },
+            set: { page in
+                if isActive { tab.readingState.page = page }
+            }
+        )
+        return PDFCanvas(document: tab.document, zoomPercent: tab.readingState.zoomPercent, displayMode: displayMode,
                          layoutRevision: tab.layoutRevision, annotationRevision: tab.annotationRevision,
                          pageJump: pageJump,
                          searchMatches: searchIsVisible ? search.matches : [],
                          selectedMatchID: searchIsVisible ? search.selectedMatch?.id : nil,
                          selectionDismissal: selectionDismissal, onSelectionChange: updateTextSelection,
-                         onCommentOpen: { comment = PDFComment(content: .note($0)) }, currentPage: $currentPage)
+                         onCommentOpen: { comment = PDFComment(content: .note($0)) }, currentPage: currentPage)
     }
 
     @ViewBuilder
@@ -470,7 +474,7 @@ private struct DocumentReader: View {
             PDFTextSelectionToolbar(copy: tab.document.allowsCopying ? { copy(textSelection) } : nil,
                                     searchSelection: tab.document.allowsCopying ? { find(textSelection) } : nil,
                                     canAnnotate: tab.canAnnotate,
-                                    styles: $markupStyles,
+                                    styles: $tab.readingState.markupStyles,
                                     applyMarkup: { markup, style, dismiss in
                                         tab.addMarkup(markup, style: style, dark: colorScheme == .dark,
                                                       to: textSelection)
@@ -507,7 +511,7 @@ private struct DocumentReader: View {
     private func find(_ selection: PDFSelection) {
         guard let text = selection.string else { return }
         searchQuery = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        showsSearch = true
+        tab.readingState.showsSearch = true
         isSearchFocused = true
         dismissTextSelection()
     }
@@ -521,9 +525,9 @@ private struct DocumentReader: View {
     private func documentSidebar(_ panel: SidebarPanel) -> some View {
         switch panel {
         case .thumbnails:
-            ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
+            ThumbnailSidebar(pageCount: pageCount, currentPage: tab.readingState.page, document: tab.document)
         case .outline:
-            OutlineSidebar(document: tab.document, disclosure: $outlineDisclosure) {
+            OutlineSidebar(document: tab.document, disclosure: $tab.readingState.outlineDisclosure) {
                 pageJump = PDFPageJump(target: .destination($0))
             }
         case .files:
@@ -533,16 +537,16 @@ private struct DocumentReader: View {
 
     private var filesSidebar: some View {
         FileBrowserSidebar(documentURL: tab.recentFile.url, navigation: $folderNavigation,
-                           folderAccess: folderAccess, isSplit: sidebar.isSplit,
-                           toggleSplit: { sidebar.toggleSplit() }, openFile: openFile)
+                           folderAccess: folderAccess, isSplit: tab.readingState.sidebar.isSplit,
+                           toggleSplit: { tab.readingState.sidebar.toggleSplit() }, openFile: openFile)
     }
 
     private func filesDrag(in dropArea: CGRect) -> some Gesture {
         DragGesture(minimumDistance: 8, coordinateSpace: .named("Reader panes"))
             .updating($filesDragLocation) { value, location, _ in location = value.location }
             .onEnded { value in
-                if dropArea.contains(value.location), !sidebar.isSplit {
-                    sidebar.toggleSplit()
+                if dropArea.contains(value.location), !tab.readingState.sidebar.isSplit {
+                    tab.readingState.sidebar.toggleSplit()
                 }
             }
     }
@@ -553,8 +557,8 @@ private struct DocumentReader: View {
     }
 
     private func rotationAction(by degrees: Int) -> (() -> Void)? {
-        guard tab.canEdit, (1...pageCount).contains(currentPage) else { return nil }
-        return { tab.rotate(page: currentPage - 1, by: degrees) }
+        guard tab.canEdit, (1...pageCount).contains(tab.readingState.page) else { return nil }
+        return { tab.rotate(page: tab.readingState.page - 1, by: degrees) }
     }
 }
 
@@ -901,7 +905,7 @@ private struct ReaderButtonBackground: ViewModifier {
     }
 }
 
-private enum SidebarPanel: String, CaseIterable {
+enum SidebarPanel: String, CaseIterable, Codable {
     case thumbnails = "Thumbnails"
     case outline = "Outline"
     case files = "Files"
@@ -915,7 +919,7 @@ private enum SidebarPanel: String, CaseIterable {
     }
 }
 
-private struct ReaderSidebarLayout {
+struct ReaderSidebarLayout: Codable, Equatable {
     static let railWidth: CGFloat = 46
     private(set) var selection: SidebarPanel? = .thumbnails
     private(set) var documentPanel: SidebarPanel = .thumbnails

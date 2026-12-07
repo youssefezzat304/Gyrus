@@ -7,6 +7,11 @@ final class OpenedPDF: Identifiable {
     let document: PDFDocument
     private(set) var searchIndex: PDFSearchIndex
     private(set) var recentFile: RecentPDF
+    var readingState: PDFReadingState {
+        didSet {
+            if readingState != oldValue { readingState.store(for: recentFile.url) }
+        }
+    }
     private(set) var layoutRevision = 0
     private(set) var annotationRevision = 0
     private var savedData: Data
@@ -22,9 +27,11 @@ final class OpenedPDF: Identifiable {
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
 
-    init(recentFile: RecentPDF, document: PDFDocument, data: Data, url: URL) {
+    init(recentFile: RecentPDF, document: PDFDocument, data: Data, url: URL,
+         readingState: PDFReadingState = PDFReadingState()) {
         self.recentFile = recentFile
         self.document = document
+        self.readingState = readingState
         searchIndex = PDFSearchIndex(data: data)
         savedData = data
         savedVersion = FileVersion(url: url)
@@ -161,6 +168,7 @@ final class OpenedPDF: Identifiable {
         savedData = data
         if url.standardizedFileURL != recentFile.url {
             recentFile = RecentPDF(url: url)
+            readingState.store(for: recentFile.url)
         }
     }
 
@@ -287,7 +295,8 @@ struct PDFCanvas: NSViewRepresentable {
         let dark = context.environment.colorScheme == .dark
         let appearanceChanged = view.usesDarkHighlightColors != dark
         view.usesDarkHighlightColors = dark
-        if view.document !== document {
+        let isOpeningDocument = view.document !== document
+        if isOpeningDocument {
             view.document = document
         }
         let currentPage = $currentPage
@@ -310,7 +319,12 @@ struct PDFCanvas: NSViewRepresentable {
         }
         view.useOverlayScrollbars()
         view.updateScale()
+        if isOpeningDocument {
+            view.initialPage = currentPage.wrappedValue
+            view.restoreInitialPage()
+        }
         if let pageJump, view.handledJump != pageJump.id {
+            view.initialPage = nil
             view.handledJump = pageJump.id
             switch pageJump.target {
             case .page(let number):
@@ -327,7 +341,7 @@ struct PDFCanvas: NSViewRepresentable {
                     }
                 }
             }
-        } else if let destination {
+        } else if !isOpeningDocument, let destination {
             view.goKeepingZoom(to: destination)
         }
         let annotationsChanged = view.annotationRevision != annotationRevision
@@ -344,6 +358,7 @@ struct PDFCanvas: NSViewRepresentable {
         var annotationRevision = 0
         var usesDarkHighlightColors = false
         var handledJump: UUID?
+        var initialPage: Int?
         var selectionDismissal: UUID?
         var onPageChange: ((Int) -> Void)?
         var onSelectionChange: ((PDFSelection?) -> Void)?
@@ -373,8 +388,16 @@ struct PDFCanvas: NSViewRepresentable {
             super.layout()
             useOverlayScrollbars()
             updateScale()
+            restoreInitialPage()
             searchHighlight.frame = bounds
             searchHighlight.needsDisplay = true
+        }
+
+        func restoreInitialPage() {
+            guard bounds.width > 64, bounds.height > 0, let initialPage,
+                  let page = document?.page(at: initialPage - 1) else { return }
+            self.initialPage = nil
+            if currentPage !== page { go(to: page) }
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -493,7 +516,7 @@ struct PDFCanvas: NSViewRepresentable {
         @objc private func pageDidChange() {
             searchHighlight.needsDisplay = true
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.window != nil, let document = self.document,
+                guard let self, self.window != nil, self.initialPage == nil, let document = self.document,
                       let page = self.currentPage else { return }
                 let index = document.index(for: page)
                 if (0..<document.pageCount).contains(index) {

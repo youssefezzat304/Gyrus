@@ -1,7 +1,7 @@
 import AppKit
 import PDFKit
 
-enum PDFTextMarkup: String, CaseIterable {
+enum PDFTextMarkup: String, CaseIterable, Codable {
     case highlight = "Highlight"
     case underline = "Underline"
     case strikethrough = "Strikethrough"
@@ -25,7 +25,7 @@ enum PDFTextMarkup: String, CaseIterable {
     }
 }
 
-enum PDFMarkupColor: String, CaseIterable {
+enum PDFMarkupColor: String, CaseIterable, Codable {
     case gray, red, pink, orange, yellow, green, teal, blue, purple
 
     var baseColor: NSColor {
@@ -53,7 +53,7 @@ enum PDFMarkupColor: String, CaseIterable {
     }
 }
 
-enum PDFMarkupStroke: String, CaseIterable {
+enum PDFMarkupStroke: String, CaseIterable, Codable {
     case thin = "Thin"
     case medium = "Medium"
     case thick = "Thick"
@@ -67,7 +67,7 @@ enum PDFMarkupStroke: String, CaseIterable {
     }
 }
 
-struct PDFMarkupStyle: Equatable {
+struct PDFMarkupStyle: Equatable, Codable {
     var color: PDFMarkupColor
     var stroke: PDFMarkupStroke = .thin
 }
