@@ -331,12 +331,8 @@ private struct DocumentReader: View {
     @State private var textSelection: PDFSelection?
     @State private var selectionDismissal: UUID?
     @State private var commentsMode = false
-    @State private var showCommentTabs = false
     @State private var emphasizedComment: CommentMarker?
-    @FocusState private var commentFocus: CommentControlFocus?
-    @State private var commentMarkers: [CommentMarker] = []
-    @State private var lastCommentActivity = ContinuousClock.now
-    @Environment(\.appearsActive) private var windowIsActive
+    @State private var commentIndex: [CommentMarker] = []
     @State private var comment: PDFComment?
     @State private var commentPosition: CGRect?
     @State private var commentDraft = ""
@@ -374,22 +370,26 @@ private struct DocumentReader: View {
             GeometryReader { geometry in
                 let sidebarWidth = geometry.size.width * 0.2
                 let railWidth = ReaderSidebarLayout.railWidth
+                let showsSidebar = commentsMode || tab.readingState.sidebar.selection != nil
                 let dropArea = CGRect(x: railWidth, y: 0, width: sidebarWidth - railWidth,
                                       height: geometry.size.height)
                 HStack(spacing: 0) {
                     HStack(spacing: 0) {
                         SidebarRail(layout: $tab.readingState.sidebar, filesDrag: filesDrag(in: dropArea),
-                                    commentsMode: commentsMode, toggleComments: toggleCommentsMode,
-                                    commentFocus: $commentFocus)
+                                    commentsMode: commentsMode, toggleComments: toggleCommentsMode)
                         Divider()
                     }
                     .background(Color(nsColor: .controlBackgroundColor))
                     .zIndex(1)
-                    if let selection = tab.readingState.sidebar.selection {
+                    if showsSidebar {
                         HStack(spacing: 0) {
                             Group {
                                 if !isActive {
                                     Color.clear
+                                } else if commentsMode {
+                                    CommentsSidebar(comments: commentIndex, selected: emphasizedComment) {
+                                        openCommentMarker($0)
+                                    }
                                 } else if tab.readingState.sidebar.isSplit {
                                     VSplitView {
                                         documentSidebar(tab.readingState.sidebar.documentPanel)
@@ -399,9 +399,9 @@ private struct DocumentReader: View {
                                             .frame(minHeight: 160, idealHeight: geometry.size.height / 2,
                                                    maxHeight: .infinity)
                                     }
-                                } else if selection == .files {
+                                } else if tab.readingState.sidebar.selection == .files {
                                     filesSidebar
-                                } else {
+                                } else if let selection = tab.readingState.sidebar.selection {
                                     documentSidebar(selection)
                                 }
                             }
@@ -409,15 +409,6 @@ private struct DocumentReader: View {
                             Divider()
                         }
                         .transition(.offset(x: -12).combined(with: .opacity))
-                    }
-                    if commentsMode {
-                        CommentGutter(markers: showCommentTabs && isActive && windowIsActive ? commentMarkers : [],
-                                      open: { marker in
-                                          if case .draft = comment?.content { return }
-                                          openComment(.note(marker.annotation, page: marker.page, bounds: marker.bounds))
-                                          emphasizedComment = marker
-                                          recordCommentActivity()
-                                      }, focus: $commentFocus)
                     }
                     readingPane
                     if tab.readingState.showsSearch {
@@ -432,8 +423,7 @@ private struct DocumentReader: View {
                 }
                 .clipped()
                 .overlay(alignment: .bottom) {
-                    let leadingWidth = (tab.readingState.sidebar.selection == nil ? railWidth + 1 : sidebarWidth) +
-                        (commentsMode ? CommentGutter.width : 0)
+                    let leadingWidth = showsSidebar ? sidebarWidth : railWidth + 1
                     let trailingWidth = tab.readingState.showsSearch ? sidebarWidth + 1 : 0
                     selectionToolbar
                         .offset(x: (leadingWidth - trailingWidth) / 2)
@@ -456,33 +446,12 @@ private struct DocumentReader: View {
                     }
                 }
                 .coordinateSpace(.named("Reader panes"))
-                .animation(sidebarAnimation, value: tab.readingState.sidebar.selection != nil)
+                .animation(sidebarAnimation, value: showsSidebar)
                 .animation(sidebarAnimation, value: tab.readingState.showsSearch)
                 .animation(sidebarAnimation, value: textSelection != nil)
             }
         }
         .contextMenu { Button(commentsMode ? "Hide Comments" : "View Comments", action: toggleCommentsMode) }
-        .background {
-            if commentsMode && isActive && windowIsActive {
-                CommentActivityMonitor(activity: recordCommentActivity)
-            }
-        }
-        .onChange(of: commentsMode && isActive && windowIsActive) { _, active in
-            if active { recordCommentActivity() } else { showCommentTabs = false }
-        }
-        .task(id: showCommentTabs && commentsMode && isActive && windowIsActive) {
-            guard showCommentTabs, commentsMode, isActive, windowIsActive else { return }
-            while !Task.isCancelled {
-                do {
-                    try await ContinuousClock().sleep(until: lastCommentActivity.advanced(by: .seconds(3)))
-                } catch { return }
-                if ContinuousClock.now >= lastCommentActivity.advanced(by: .seconds(3)) {
-                    if case .marker = commentFocus { commentFocus = .rail }
-                    showCommentTabs = false
-                    return
-                }
-            }
-        }
         .onChange(of: tab.annotationRevision) { _, _ in
             guard case .note(let annotation) = comment?.content else { return }
             if annotation.page == nil {
@@ -517,7 +486,8 @@ private struct DocumentReader: View {
                          searchMatches: searchIsVisible ? search.matches : [],
                          selectedMatchID: searchIsVisible ? search.selectedMatch?.id : nil,
                          selectionDismissal: selectionDismissal, commentsMode: commentsMode,
-                         toggleComments: toggleCommentsMode, onCommentMarkers: { commentMarkers = $0 },
+                         toggleComments: toggleCommentsMode,
+                         onCommentIndex: { commentIndex = $0 },
                          commentAnchor: comment?.anchor, emphasizedComment: emphasizedComment,
                          onSelectionChange: updateTextSelection, onCommentOpen: openComment,
                          onCommentAnchorChange: { commentPosition = $0 }, currentPage: currentPage)
@@ -566,12 +536,6 @@ private struct DocumentReader: View {
 
     private func toggleCommentsMode() {
         commentsMode.toggle()
-        if commentsMode { recordCommentActivity() } else { showCommentTabs = false }
-    }
-
-    private func recordCommentActivity() {
-        lastCommentActivity = .now
-        if !showCommentTabs { showCommentTabs = true }
     }
 
     private func openComment(_ next: PDFComment) {
@@ -584,6 +548,17 @@ private struct DocumentReader: View {
             commentDraft = PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""
         }
         comment = next
+    }
+
+    private func openCommentMarker(_ marker: CommentMarker) {
+        if case .draft = comment?.content { return }
+        if case .note(let annotation) = comment?.content, annotation === marker.annotation {
+            closeComment()
+            return
+        }
+        pageJump = PDFPageJump(target: .comment(marker.page, marker.bounds))
+        openComment(.note(marker.annotation, page: marker.page, bounds: marker.bounds))
+        emphasizedComment = marker
     }
 
     private func updateOpenComment(_ text: String) {
@@ -652,6 +627,7 @@ private struct DocumentReader: View {
             .updating($filesDragLocation) { value, location, _ in location = value.location }
             .onEnded { value in
                 if dropArea.contains(value.location), !tab.readingState.sidebar.isSplit {
+                    if commentsMode { toggleCommentsMode() }
                     tab.readingState.sidebar.toggleSplit()
                 }
             }
@@ -1062,7 +1038,6 @@ private struct SidebarRail<FilesDrag: Gesture>: View {
     let filesDrag: FilesDrag
     let commentsMode: Bool
     let toggleComments: () -> Void
-    @FocusState.Binding var commentFocus: CommentControlFocus?
 
     var body: some View {
         VStack(spacing: 6) {
@@ -1071,19 +1046,18 @@ private struct SidebarRail<FilesDrag: Gesture>: View {
                     button(for: panel)
                         .highPriorityGesture(filesDrag)
                         .contextMenu {
-                            Button(splitActionTitle) { layout.toggleSplit() }
+                            Button(splitActionTitle, action: toggleSplit)
                             Button(commentsMode ? "Hide Comments" : "View Comments", action: toggleComments)
                         }
-                        .accessibilityAction(named: Text(splitActionTitle)) { layout.toggleSplit() }
+                        .accessibilityAction(named: Text(splitActionTitle), toggleSplit)
                         .help(layout.isSplit ? splitActionTitle : "Files · Drag into the sidebar to split")
                 } else {
                     button(for: panel)
-                        .help(layout.isSelected(panel) && !layout.isSplit ? "Hide \(panel.rawValue)" :
+                        .help(!commentsMode && layout.isSelected(panel) && !layout.isSplit ? "Hide \(panel.rawValue)" :
                                                                           "Show \(panel.rawValue)")
                 }
             }
             ReaderButton("Comments", symbol: "bubble.left", isSelected: commentsMode, action: toggleComments)
-                .focused($commentFocus, equals: .rail)
                 .help(commentsMode ? "Hide Comments" : "View Comments")
             Spacer(minLength: 0)
         }
@@ -1095,10 +1069,20 @@ private struct SidebarRail<FilesDrag: Gesture>: View {
 
     private var splitActionTitle: String { layout.isSplit ? "Unsplit Sidebar" : "Split Sidebar" }
 
+    private func toggleSplit() {
+        if commentsMode { toggleComments() }
+        layout.toggleSplit()
+    }
+
     private func button(for panel: SidebarPanel) -> some View {
-        let isSelected = layout.isSelected(panel)
+        let isSelected = !commentsMode && layout.isSelected(panel)
         return Button {
-            layout.select(panel)
+            if commentsMode {
+                toggleComments()
+                if layout.selection != panel { layout.select(panel) }
+            } else {
+                layout.select(panel)
+            }
         } label: {
             Image(systemName: panel.symbol)
                 .font(.system(size: 16, weight: .medium))

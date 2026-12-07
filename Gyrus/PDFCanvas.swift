@@ -278,6 +278,7 @@ struct PDFPageJump {
     enum Target {
         case page(Int)
         case destination(PDFDestination)
+        case comment(PDFPage, CGRect)
         case searchMatch(PDFSearchMatch)
     }
 
@@ -298,7 +299,7 @@ struct PDFCanvas: NSViewRepresentable {
     let selectionDismissal: UUID?
     let commentsMode: Bool
     let toggleComments: () -> Void
-    let onCommentMarkers: ([CommentMarker]) -> Void
+    let onCommentIndex: ([CommentMarker]) -> Void
     let commentAnchor: PDFCommentAnchor?
     let emphasizedComment: CommentMarker?
     let onSelectionChange: (PDFSelection?) -> Void
@@ -331,7 +332,7 @@ struct PDFCanvas: NSViewRepresentable {
         view.onSelectionChange = onSelectionChange
         view.commentsMode = commentsMode
         view.toggleComments = toggleComments
-        view.onCommentMarkers = onCommentMarkers
+        view.onCommentIndex = onCommentIndex
         view.onCommentOpen = onCommentOpen
         view.onCommentAnchorChange = onCommentAnchorChange
         view.commentAnchor = commentAnchor
@@ -364,6 +365,8 @@ struct PDFCanvas: NSViewRepresentable {
                 if let page = document.page(at: number - 1) { view.go(to: page) }
             case .destination(let target):
                 view.goKeepingZoom(to: target)
+            case .comment(let page, let bounds):
+                view.go(to: bounds.insetBy(dx: -8, dy: -8), on: page)
             case .searchMatch(let match):
                 if let page = document.page(at: match.pageIndex) {
                     if let first = match.bounds.first {
@@ -383,6 +386,7 @@ struct PDFCanvas: NSViewRepresentable {
             view.refreshHighlightColors(redrawAnnotations: annotationsChanged)
         }
         view.highlight(searchMatches, selectedMatchID: selectedMatchID)
+        view.refreshCommentIndex()
         view.updateCommentPosition()
     }
 
@@ -403,13 +407,11 @@ struct PDFCanvas: NSViewRepresentable {
         var onSelectionChange: ((PDFSelection?) -> Void)?
         var commentsMode = false
         var toggleComments: (() -> Void)?
-        var onCommentMarkers: (([CommentMarker]) -> Void)?
+        var onCommentIndex: (([CommentMarker]) -> Void)?
         private var emphasizedComment: CommentMarker?
         private var indexedDocument: PDFDocument?
         private var indexedRevision: Int?
-        private var commentIndex: [CommentMarker] = []
-        private var publishedMarkers: [CommentMarker] = []
-        private var markerUpdateScheduled = false
+        private var commentIndexUpdateScheduled = false
         var onCommentOpen: ((PDFComment) -> Void)?
         var onCommentAnchorChange: ((CGRect) -> Void)?
         var commentAnchor: PDFCommentAnchor? {
@@ -553,36 +555,22 @@ struct PDFCanvas: NSViewRepresentable {
 
         @objc private func toggleCommentMenu() { toggleComments?() }
 
-        private func refreshCommentMarkers() {
-            guard commentsMode, !markerUpdateScheduled else { return }
-            markerUpdateScheduled = true
+        func refreshCommentIndex() {
+            guard commentsMode, !commentIndexUpdateScheduled else { return }
+            commentIndexUpdateScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.markerUpdateScheduled = false
+                self.commentIndexUpdateScheduled = false
                 guard self.commentsMode, let document = self.document else { return }
                 if self.indexedDocument !== document || self.indexedRevision != self.annotationRevision {
                     self.indexedDocument = document
                     self.indexedRevision = self.annotationRevision
-                    self.commentIndex = CommentMarker.index(document)
-                }
-                let visible = self.visiblePages
-                let markers = self.commentIndex.compactMap { marker -> CommentMarker? in
-                    guard visible.contains(marker.page) else { return nil }
-                    let rect = self.convert(marker.bounds, from: marker.page).intersection(self.bounds)
-                    guard !rect.isEmpty else { return nil }
-                    var positioned = marker
-                    positioned.y = self.isFlipped ? rect.midY - self.bounds.minY : self.bounds.maxY - rect.midY
-                    return positioned
-                }
-                if markers != self.publishedMarkers {
-                    self.publishedMarkers = markers
-                    self.onCommentMarkers?(markers)
+                    self.onCommentIndex?(CommentMarker.index(document))
                 }
             }
         }
 
         func updateCommentPosition() {
-            refreshCommentMarkers()
             guard commentAnchor != nil, !commentPositionUpdateScheduled else { return }
             commentPositionUpdateScheduled = true
             DispatchQueue.main.async { [weak self] in

@@ -1,4 +1,3 @@
-import AppKit
 import PDFKit
 import SwiftUI
 
@@ -11,7 +10,6 @@ struct CommentMarker: Identifiable, Equatable {
     let bounds: CGRect
     let textBounds: [CGRect]
     let text: String
-    var y: CGFloat = 0
 
     static func index(_ document: PDFDocument) -> [Self] {
         var numbers: [String: Int] = [:]
@@ -33,118 +31,60 @@ struct CommentMarker: Identifiable, Equatable {
             }
         }
     }
-
-    var label: String { "Comment \(number) on page \(pageNumber)" }
-    var excerpt: String { String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(60)) }
 }
 
-enum CommentControlFocus: Hashable {
-    case rail, marker(String)
-}
-
-struct CommentGutter: View {
-    static let width: CGFloat = 34
-    let markers: [CommentMarker]
+struct CommentsSidebar: View {
+    let comments: [CommentMarker]
+    let selected: CommentMarker?
     let open: (CommentMarker) -> Void
-    @FocusState.Binding var focus: CommentControlFocus?
+    private let cardShape = RoundedRectangle(cornerRadius: 9)
 
     var body: some View {
-        GeometryReader { geometry in
-            ForEach(Array(Self.clusters(markers, height: geometry.size.height).enumerated()), id: \.offset) { _, group in
-                if let first = group.first {
-                    Group {
-                        if group.count == 1 {
-                            Button { open(first) } label: { badge("\(first.number)") }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(first.label)
-                                .help(first.label)
-                        } else {
-                            Menu {
-                                ForEach(group) { marker in
-                                    Button("\(marker.label) · \(marker.excerpt)") { open(marker) }
-                                }
-                            } label: {
-                                badge("\(group.count)⋯")
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                if comments.isEmpty {
+                    Text("No comments")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                }
+                ForEach(comments) { marker in
+                    let isSelected = selected?.annotation === marker.annotation
+                    Button { open(marker) } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text(marker.number, format: .number)
+                                    .font(.caption.weight(.semibold))
+                                    .monospacedDigit()
+                                    .padding(.horizontal, 6)
+                                    .frame(minWidth: 24, minHeight: 24)
+                                    .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                Text("On page \(marker.pageNumber)")
+                                    .font(.callout.weight(.semibold))
                             }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .accessibilityLabel("\(group.count) nearby comments")
+                            Text(marker.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                                .font(.callout)
+                                .lineLimit(3)
                         }
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
                     }
-                    .focused($focus, equals: .marker(first.id))
-                    .position(x: Self.width / 2, y: min(max(first.y, 13), max(13, geometry.size.height - 13)))
+                    .buttonStyle(ReaderButtonStyle(isSelected: false))
+                    .background(isSelected ? Color.accentColor.opacity(0.10) : .primary.opacity(0.035),
+                                in: cardShape)
+                    .clipShape(cardShape)
+                    .overlay {
+                        cardShape.strokeBorder(isSelected ? Color.accentColor.opacity(0.35) : .primary.opacity(0.12))
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityLabel("Comment \(marker.number). On page \(marker.pageNumber). \(marker.text)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
+            .padding(8)
         }
-        .frame(width: Self.width)
-    }
-
-    private func badge(_ title: String) -> some View {
-        Text(title)
-            .font(.caption2.weight(.semibold))
-            .monospacedDigit()
-            .lineLimit(1)
-            .minimumScaleFactor(0.65)
-            .frame(width: 30, height: 24)
-            .background(Color.accentColor.opacity(0.22),
-                        in: UnevenRoundedRectangle(bottomTrailingRadius: 8, topTrailingRadius: 8))
-            .contentShape(Rectangle())
-    }
-
-    static func clusters(_ markers: [CommentMarker], height: CGFloat) -> [[CommentMarker]] {
-        var groups: [[CommentMarker]] = []
-        var previousY = -CGFloat.infinity
-        for marker in markers.sorted(by: { $0.y == $1.y ? $0.number < $1.number : $0.y < $1.y }) {
-            let y = min(max(marker.y, 13), max(13, height - 13))
-            if y - previousY < 26, !groups.isEmpty {
-                groups[groups.count - 1].append(marker)
-            } else {
-                groups.append([marker])
-            }
-            previousY = y
-        }
-        return groups
-    }
-}
-
-struct CommentActivityMonitor: NSViewRepresentable {
-    let activity: () -> Void
-
-    func makeNSView(context: Context) -> Monitor { Monitor() }
-    func updateNSView(_ view: Monitor, context: Context) { view.activity = activity }
-    static func dismantleNSView(_ view: Monitor, coordinator: ()) { view.stop() }
-
-    final class Monitor: NSView {
-        var activity: (() -> Void)?
-        private var token: Any?
-        private weak var trackedWindow: NSWindow?
-        private var acceptedMouseMoves = false
-
-        override func viewWillMove(toWindow window: NSWindow?) {
-            stop()
-            super.viewWillMove(toWindow: window)
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard let window else { return }
-            trackedWindow = window
-            acceptedMouseMoves = window.acceptsMouseMovedEvents
-            window.acceptsMouseMovedEvents = true
-            let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .rightMouseDown,
-                                                 .leftMouseDragged, .rightMouseDragged, .scrollWheel,
-                                                 .keyDown, .magnify, .swipe]
-            token = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
-                if let self, event.window === self.trackedWindow { self.activity?() }
-                return event
-            }
-        }
-
-        func stop() {
-            if let token { NSEvent.removeMonitor(token) }
-            token = nil
-            trackedWindow?.acceptsMouseMovedEvents = acceptedMouseMoves
-            trackedWindow = nil
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityLabel("Comments")
     }
 }
