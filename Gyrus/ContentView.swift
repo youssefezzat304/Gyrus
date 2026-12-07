@@ -326,11 +326,10 @@ private struct DocumentReader: View {
     let saveComment: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @GestureState private var filesDragLocation: CGPoint?
+    @GestureState private var sidebarDragLocation: CGPoint?
     @State private var pageJump: PDFPageJump?
     @State private var textSelection: PDFSelection?
     @State private var selectionDismissal: UUID?
-    @State private var commentsMode = false
     @State private var emphasizedComment: CommentMarker?
     @State private var commentCardFrame: CGRect?
     @State private var commentIndex: [CommentMarker] = []
@@ -345,6 +344,7 @@ private struct DocumentReader: View {
     private var pageCount: Int { tab.document.pageCount }
     private var query: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var activeQuery: String? { isActive && tab.readingState.showsSearch ? query : nil }
+    private var commentsMode: Bool { tab.readingState.sidebar.isSelected(.comments) }
     private var sidebarAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
     private var documentFolder: URL { tab.recentFile.url.deletingLastPathComponent() }
 
@@ -371,13 +371,13 @@ private struct DocumentReader: View {
             GeometryReader { geometry in
                 let sidebarWidth = geometry.size.width * 0.2
                 let railWidth = ReaderSidebarLayout.railWidth
-                let showsSidebar = commentsMode || tab.readingState.sidebar.selection != nil
+                let layout = tab.readingState.sidebar
+                let showsSidebar = layout.isExpanded
                 let dropArea = CGRect(x: railWidth, y: 0, width: sidebarWidth - railWidth,
                                       height: geometry.size.height)
                 HStack(spacing: 0) {
                     HStack(spacing: 0) {
-                        SidebarRail(layout: $tab.readingState.sidebar, filesDrag: filesDrag(in: dropArea),
-                                    commentsMode: commentsMode, toggleComments: toggleCommentsMode)
+                        SidebarRail(layout: $tab.readingState.sidebar, drag: { sidebarDrag($0, in: dropArea) })
                         Divider()
                     }
                     .background(Color(nsColor: .controlBackgroundColor))
@@ -387,23 +387,17 @@ private struct DocumentReader: View {
                             Group {
                                 if !isActive {
                                     Color.clear
-                                } else if commentsMode {
-                                    CommentsSidebar(comments: commentIndex, selected: emphasizedComment) {
-                                        openCommentMarker($0)
-                                    }
-                                } else if tab.readingState.sidebar.isSplit {
+                                } else if let bottom = layout.bottom {
                                     VSplitView {
-                                        documentSidebar(tab.readingState.sidebar.documentPanel)
+                                        sidebarPanel(layout.top)
                                             .frame(minHeight: 128, idealHeight: geometry.size.height / 2,
                                                    maxHeight: .infinity)
-                                        filesSidebar
-                                            .frame(minHeight: 160, idealHeight: geometry.size.height / 2,
+                                        sidebarPanel(bottom)
+                                            .frame(minHeight: 128, idealHeight: geometry.size.height / 2,
                                                    maxHeight: .infinity)
                                     }
-                                } else if tab.readingState.sidebar.selection == .files {
-                                    filesSidebar
-                                } else if let selection = tab.readingState.sidebar.selection {
-                                    documentSidebar(selection)
+                                } else {
+                                    sidebarPanel(layout.top)
                                 }
                             }
                             .frame(width: max(0, sidebarWidth - railWidth - 1))
@@ -430,17 +424,8 @@ private struct DocumentReader: View {
                         .offset(x: (leadingWidth - trailingWidth) / 2)
                 }
                 .overlay(alignment: .leading) {
-                    if let location = filesDragLocation, dropArea.contains(location), !tab.readingState.sidebar.isSplit {
-                        Label("Drop to Split Sidebar", systemImage: "rectangle.split.1x2")
-                            .font(.callout.weight(.medium))
-                            .multilineTextAlignment(.center)
-                            .padding(8)
-                            .frame(width: dropArea.width, height: dropArea.height)
-                            .background(.regularMaterial)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 6)
-                                    .strokeBorder(Color(nsColor: .systemTeal), lineWidth: 2)
-                            }
+                    if let location = sidebarDragLocation, dropArea.contains(location) {
+                        sidebarDropTargets(in: dropArea, location: location)
                             .padding(.leading, dropArea.minX)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
@@ -542,7 +527,7 @@ private struct DocumentReader: View {
     }
 
     private func toggleCommentsMode() {
-        commentsMode.toggle()
+        tab.readingState.sidebar.select(.comments)
     }
 
     private func openComment(_ next: PDFComment) {
@@ -612,7 +597,7 @@ private struct DocumentReader: View {
     }
 
     @ViewBuilder
-    private func documentSidebar(_ panel: SidebarPanel) -> some View {
+    private func sidebarPanel(_ panel: SidebarPanel) -> some View {
         switch panel {
         case .thumbnails:
             ThumbnailSidebar(pageCount: pageCount, currentPage: tab.readingState.page, document: tab.document)
@@ -621,25 +606,48 @@ private struct DocumentReader: View {
                 pageJump = PDFPageJump(target: .destination($0))
             }
         case .files:
-            EmptyView()
+            filesSidebar
+        case .comments:
+            CommentsSidebar(comments: commentIndex, selected: emphasizedComment, open: openCommentMarker)
         }
     }
 
     private var filesSidebar: some View {
         FileBrowserSidebar(documentURL: tab.recentFile.url, navigation: $folderNavigation,
                            folderAccess: folderAccess, isSplit: tab.readingState.sidebar.isSplit,
-                           toggleSplit: { tab.readingState.sidebar.toggleSplit() }, openFile: openFile)
+                           toggleSplit: { tab.readingState.sidebar.toggleFilesSplit() }, openFile: openFile)
     }
 
-    private func filesDrag(in dropArea: CGRect) -> some Gesture {
+    private func sidebarDrag(_ panel: SidebarPanel, in dropArea: CGRect) -> some Gesture {
         DragGesture(minimumDistance: 8, coordinateSpace: .named("Reader panes"))
-            .updating($filesDragLocation) { value, location, _ in location = value.location }
+            .updating($sidebarDragLocation) { value, location, _ in location = value.location }
             .onEnded { value in
-                if dropArea.contains(value.location), !tab.readingState.sidebar.isSplit {
-                    if commentsMode { toggleCommentsMode() }
-                    tab.readingState.sidebar.toggleSplit()
-                }
+                guard dropArea.contains(value.location) else { return }
+                tab.readingState.sidebar.place(panel, onTop: value.location.y < dropArea.midY)
             }
+    }
+
+    private func sidebarDropTargets(in dropArea: CGRect, location: CGPoint) -> some View {
+        VStack(spacing: 0) {
+            sidebarDropTarget("Place at Top", active: location.y < dropArea.midY)
+            sidebarDropTarget("Place at Bottom", active: location.y >= dropArea.midY)
+        }
+        .frame(width: dropArea.width, height: dropArea.height)
+        .background(.regularMaterial)
+    }
+
+    private func sidebarDropTarget(_ title: String, active: Bool) -> some View {
+        Text(title)
+            .font(.callout.weight(.medium))
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .systemTeal).opacity(active ? 0.2 : 0), in: .rect(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(active ? Color(nsColor: .systemTeal) : .secondary.opacity(0.35),
+                                  lineWidth: active ? 2 : 1)
+            }
+            .padding(3)
     }
 
     private func jumpToMatch(_ match: PDFSearchMatch) {
@@ -1003,71 +1011,123 @@ enum SidebarPanel: String, CaseIterable, Codable {
     case thumbnails = "Thumbnails"
     case outline = "Outline"
     case files = "Files"
+    case comments = "Comments"
 
     var symbol: String {
         switch self {
         case .thumbnails: "square.grid.2x2"
         case .outline: "list.bullet.indent"
         case .files: "folder"
+        case .comments: "bubble.left"
         }
     }
 }
 
 struct ReaderSidebarLayout: Codable, Equatable {
     static let railWidth: CGFloat = 46
-    private(set) var selection: SidebarPanel? = .thumbnails
-    private(set) var documentPanel: SidebarPanel = .thumbnails
-    private(set) var isSplit = false
+    private(set) var top: SidebarPanel = .thumbnails
+    private(set) var bottom: SidebarPanel?
+    private(set) var isExpanded = true
+
+    var isSplit: Bool { bottom != nil }
 
     func isSelected(_ panel: SidebarPanel) -> Bool {
-        selection == panel || (isSplit && panel == .files)
+        isExpanded && contains(panel)
     }
 
     mutating func select(_ panel: SidebarPanel) {
-        if panel != .files { documentPanel = panel }
-        if isSplit {
-            if panel == .files {
-                toggleSplit()
-            } else {
-                selection = panel
-            }
+        if contains(panel) {
+            isExpanded.toggle()
         } else {
-            selection = selection == panel ? nil : panel
+            top = panel
+            bottom = nil
+            isExpanded = true
         }
     }
 
-    mutating func toggleSplit() {
-        isSplit.toggle()
-        selection = isSplit ? documentPanel : .files
+    mutating func place(_ panel: SidebarPanel, onTop: Bool) {
+        let other: SidebarPanel?
+        if contains(panel) {
+            other = top == panel ? bottom : top
+        } else {
+            other = onTop ? (bottom ?? top) : top
+        }
+        if let other {
+            top = onTop ? panel : other
+            bottom = onTop ? other : panel
+        }
+        isExpanded = true
+    }
+
+    mutating func toggleFilesSplit() {
+        if isSplit {
+            top = .files
+            bottom = nil
+            isExpanded = true
+        } else if top == .files {
+            place(.thumbnails, onTop: true)
+        } else {
+            place(.files, onTop: false)
+        }
+    }
+
+    private func contains(_ panel: SidebarPanel) -> Bool {
+        top == panel || bottom == panel
+    }
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case top, bottom, isExpanded
+        case selection, documentPanel, isSplit
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        if let savedTop = try values.decodeIfPresent(SidebarPanel.self, forKey: .top) {
+            top = savedTop
+            bottom = try values.decodeIfPresent(SidebarPanel.self, forKey: .bottom)
+            isExpanded = try values.decodeIfPresent(Bool.self, forKey: .isExpanded) ?? true
+        } else {
+            let selection = try values.decodeIfPresent(SidebarPanel.self, forKey: .selection)
+            let document = try values.decodeIfPresent(SidebarPanel.self, forKey: .documentPanel) ?? .thumbnails
+            let split = try values.decodeIfPresent(Bool.self, forKey: .isSplit) ?? false
+            top = split ? document : (selection ?? document)
+            bottom = split ? .files : nil
+            isExpanded = selection != nil
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(top, forKey: .top)
+        try values.encodeIfPresent(bottom, forKey: .bottom)
+        try values.encode(isExpanded, forKey: .isExpanded)
     }
 }
 
-private struct SidebarRail<FilesDrag: Gesture>: View {
+private struct SidebarRail<PanelDrag: Gesture>: View {
     @Binding var layout: ReaderSidebarLayout
-    let filesDrag: FilesDrag
-    let commentsMode: Bool
-    let toggleComments: () -> Void
+    let drag: (SidebarPanel) -> PanelDrag
 
     var body: some View {
         VStack(spacing: 6) {
             ForEach(SidebarPanel.allCases, id: \.self) { panel in
-                if panel == .files {
-                    button(for: panel)
-                        .highPriorityGesture(filesDrag)
-                        .contextMenu {
-                            Button(splitActionTitle, action: toggleSplit)
-                            Button(commentsMode ? "Hide Comments" : "View Comments", action: toggleComments)
+                button(for: panel)
+                    .highPriorityGesture(drag(panel))
+                    .contextMenu {
+                        Button("Place at Top") { layout.place(panel, onTop: true) }
+                        Button("Place at Bottom") { layout.place(panel, onTop: false) }
+                        if panel == .files {
+                            Button(layout.isSplit ? "Unsplit Sidebar" : "Split Sidebar") {
+                                layout.toggleFilesSplit()
+                            }
                         }
-                        .accessibilityAction(named: Text(splitActionTitle), toggleSplit)
-                        .help(layout.isSplit ? splitActionTitle : "Files · Drag into the sidebar to split")
-                } else {
-                    button(for: panel)
-                        .help(!commentsMode && layout.isSelected(panel) && !layout.isSplit ? "Hide \(panel.rawValue)" :
-                                                                          "Show \(panel.rawValue)")
-                }
+                    }
+                    .accessibilityAction(named: Text("Place at Top")) { layout.place(panel, onTop: true) }
+                    .accessibilityAction(named: Text("Place at Bottom")) { layout.place(panel, onTop: false) }
+                    .help(layout.isSelected(panel) ? "Hide \(panel.rawValue)" : "Show \(panel.rawValue)")
             }
-            ReaderButton("Comments", symbol: "bubble.left", isSelected: commentsMode, action: toggleComments)
-                .help(commentsMode ? "Hide Comments" : "View Comments")
             Spacer(minLength: 0)
         }
         .padding(.top, 8)
@@ -1076,22 +1136,10 @@ private struct SidebarRail<FilesDrag: Gesture>: View {
         .accessibilityLabel("Sidebar views")
     }
 
-    private var splitActionTitle: String { layout.isSplit ? "Unsplit Sidebar" : "Split Sidebar" }
-
-    private func toggleSplit() {
-        if commentsMode { toggleComments() }
-        layout.toggleSplit()
-    }
-
     private func button(for panel: SidebarPanel) -> some View {
-        let isSelected = !commentsMode && layout.isSelected(panel)
+        let isSelected = layout.isSelected(panel)
         return Button {
-            if commentsMode {
-                toggleComments()
-                if layout.selection != panel { layout.select(panel) }
-            } else {
-                layout.select(panel)
-            }
+            layout.select(panel)
         } label: {
             Image(systemName: panel.symbol)
                 .font(.system(size: 16, weight: .medium))
