@@ -511,6 +511,7 @@ private struct DocumentReader: View {
             }
         )
         return PDFCanvas(document: tab.document, zoomPercent: tab.readingState.zoomPercent, displayMode: displayMode,
+                         isActive: isActive,
                          layoutRevision: tab.layoutRevision, annotationRevision: tab.annotationRevision,
                          pageJump: pageJump,
                          searchMatches: searchIsVisible ? search.matches : [],
@@ -698,7 +699,8 @@ private struct ReaderWindowToolbar: ToolbarContent {
 
         ToolbarItem(placement: .navigation) {
             ReaderButton("Undo", symbol: "arrow.uturn.backward", action: undo)
-                .help("Undo")
+                .keyboardShortcut("z", modifiers: .control)
+                .help("Undo (⌃Z)")
         }
         .sharedBackgroundVisibility(.hidden)
 
@@ -977,18 +979,20 @@ struct ReaderButton: View {
 struct ReaderButtonStyle: ButtonStyle {
     let isSelected: Bool
     var selectionColor: Color = .primary
+    var showsHover = true
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .modifier(ReaderButtonBackground(isSelected: isSelected, isPressed: configuration.isPressed,
-                                             selectionColor: selectionColor))
+                                             selectionColor: selectionColor, showsHover: showsHover))
     }
 }
 
-private struct ReaderButtonBackground: ViewModifier {
+struct ReaderButtonBackground: ViewModifier {
     var isSelected = false
     var isPressed = false
     var selectionColor: Color = .primary
+    var showsHover = true
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
 
@@ -1003,7 +1007,7 @@ private struct ReaderButtonBackground: ViewModifier {
     }
 
     private var backgroundOpacity: Double {
-        if isEnabled && (isHovered || isPressed) {
+        if isEnabled && ((showsHover && isHovered) || isPressed) {
             return isSelected || isPressed ? 0.22 : 0.10
         }
         return isSelected ? 0.15 : 0

@@ -289,6 +289,7 @@ struct PDFCanvas: NSViewRepresentable {
     let document: PDFDocument
     let zoomPercent: Int
     let displayMode: PDFDisplayMode
+    let isActive: Bool
     let layoutRevision: Int
     let annotationRevision: Int
     let pageJump: PDFPageJump?
@@ -316,6 +317,7 @@ struct PDFCanvas: NSViewRepresentable {
     }
 
     func updateNSView(_ view: DocumentView, context: Context) {
+        view.isActive = isActive
         view.zoomPercent = zoomPercent
         let dark = context.environment.colorScheme == .dark
         let appearanceChanged = view.usesDarkHighlightColors != dark
@@ -384,7 +386,12 @@ struct PDFCanvas: NSViewRepresentable {
         view.updateCommentPosition()
     }
 
+    static func dismantleNSView(_ view: DocumentView, coordinator: ()) {
+        view.stopMonitoringArrowKeys()
+    }
+
     final class DocumentView: PDFView {
+        var isActive = false
         var zoomPercent = 100
         var layoutRevision = 0
         var annotationRevision = 0
@@ -415,6 +422,7 @@ struct PDFCanvas: NSViewRepresentable {
         private var publishedCommentPosition: CGRect?
         private lazy var searchHighlight = SearchHighlightView(pdfView: self)
         private weak var observedClipView: NSClipView?
+        private var arrowKeyMonitor: Any?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -434,6 +442,47 @@ struct PDFCanvas: NSViewRepresentable {
 
         required init?(coder: NSCoder) {
             super.init(coder: coder)
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            stopMonitoringArrowKeys()
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            arrowKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.scrollWithArrowKey(event) else { return event }
+                return nil
+            }
+        }
+
+        func stopMonitoringArrowKeys() {
+            if let arrowKeyMonitor { NSEvent.removeMonitor(arrowKeyMonitor) }
+            arrowKeyMonitor = nil
+        }
+
+        private func scrollWithArrowKey(_ event: NSEvent) -> Bool {
+            guard isActive, let window, event.window === window,
+                  !(window.firstResponder is NSText),
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                  let documentView, let scrollView = documentView.enclosingScrollView else { return false }
+
+            let direction: CGFloat
+            switch event.specialKey {
+            case .upArrow: direction = -1
+            case .downArrow: direction = 1
+            default: return false
+            }
+
+            let clipView = scrollView.contentView
+            let step = max(scrollView.verticalLineScroll, 32)
+            var bounds = clipView.bounds
+            bounds.origin.y += direction * step * (clipView.isFlipped ? 1 : -1)
+            clipView.scroll(to: clipView.constrainBoundsRect(bounds).origin)
+            scrollView.reflectScrolledClipView(clipView)
+            return true
         }
 
         override func layout() {

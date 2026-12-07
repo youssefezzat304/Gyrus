@@ -72,7 +72,7 @@ struct PDFCommentCard: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(commentText, forType: .string)
                 } label: {
-                    Image(systemName: "document.on.document")
+                    Image(systemName: "square.on.square")
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }

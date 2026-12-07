@@ -23,7 +23,7 @@ struct PDFTextSelectionToolbar: View {
                 .layoutValue(key: MarkupToolbarPosition.self, value: .back)
                 .accessibilitySortPriority(2)
                 .presentInToolbar(showsOptions)
-            action("Copy", symbol: "doc.on.doc", perform: copy)
+            action("Copy", symbol: "square.on.square", perform: copy)
                 .presentInToolbar(!showsOptions)
             ReaderButton("Search for Selected Text", symbol: "magnifyingglass", action: searchSelection)
                 .help("Search for selected text in this PDF")
@@ -35,19 +35,15 @@ struct PDFTextSelectionToolbar: View {
                     separator
                         .presentInToolbar(!showsOptions)
                 }
-                action(markup.rawValue, perform: canAnnotate ? {
-                    applyMarkup(markup, style(for: markup), true)
-                } : nil)
+                HStack(spacing: 0) {
+                    markupAction(markup)
+                    optionsButton(markup)
+                }
+                .modifier(ReaderButtonBackground())
+                .disabled(!canAnnotate)
                 .layoutValue(key: MarkupToolbarPosition.self, value: .title(markup))
                 .accessibilitySortPriority(showsOptions ? 1 : 0)
                 .presentInToolbar(!showsOptions || inspectedMarkup == markup)
-
-                MarkupOptionsButton(markup: markup, style: style(for: markup), isDark: colorScheme == .dark) {
-                    inspectedMarkup = markup
-                    setOptionsVisible(true)
-                }
-                .disabled(!canAnnotate)
-                .presentInToolbar(!showsOptions)
             }
             separator
                 .presentInToolbar(!showsOptions)
@@ -141,22 +137,36 @@ struct PDFTextSelectionToolbar: View {
             .accessibilityHidden(true)
     }
 
-    private func action(_ title: String, symbol: String? = nil, perform: (() -> Void)?) -> some View {
+    private func markupAction(_ markup: PDFTextMarkup) -> some View {
+        let symbol = switch markup {
+        case .highlight: "highlighter"
+        case .underline: "underline"
+        case .strikethrough: "strikethrough"
+        }
+        return action(markup.rawValue, symbol: symbol, showsHover: false, perform: canAnnotate ? {
+            applyMarkup(markup, style(for: markup), true)
+        } : nil)
+    }
+
+    private func optionsButton(_ markup: PDFTextMarkup) -> some View {
+        MarkupOptionsButton(markup: markup, style: style(for: markup), isDark: colorScheme == .dark) {
+            let shouldOpen = !showsOptions || inspectedMarkup != markup
+            inspectedMarkup = markup
+            setOptionsVisible(shouldOpen)
+        }
+    }
+
+    private func action(_ title: String, symbol: String, showsHover: Bool = true,
+                        perform: (() -> Void)?) -> some View {
         Button {
             perform?()
         } label: {
-            Group {
-                if let symbol {
-                    Label(title, systemImage: symbol)
-                } else {
-                    Text(title)
-                }
-            }
-            .font(.callout.weight(.medium))
-            .padding(.horizontal, 6)
-            .frame(minHeight: 34)
+            Label(title, systemImage: symbol)
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 6)
+                .frame(minHeight: 34)
         }
-        .buttonStyle(ReaderButtonStyle(isSelected: false))
+        .buttonStyle(ReaderButtonStyle(isSelected: false, showsHover: showsHover))
         .foregroundStyle(perform == nil ? .secondary : .primary)
         .disabled(perform == nil)
     }
@@ -206,7 +216,7 @@ private struct MarkupOptionsButton: View {
                 .frame(width: 19, height: 19)
                 .frame(width: 25, height: 34)
         }
-        .buttonStyle(ReaderButtonStyle(isSelected: false))
+        .buttonStyle(ReaderButtonStyle(isSelected: false, showsHover: false))
         .accessibilityLabel("\(markup.rawValue) Options")
         .help("\(markup.rawValue) Options")
     }
