@@ -81,12 +81,15 @@ struct PDFCommentCard: View {
                 .help("Copy comment")
                 .accessibilityLabel("Copy comment")
 
-                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-                    .gesture(moveGesture)
-                    .help("Drag to move the comment")
-                    .accessibilityHidden(true)
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .help("Close comment")
+                .accessibilityLabel("Close comment")
             }
             .font(.system(size: 12, weight: .medium))
             .padding(.leading, 12)
@@ -117,14 +120,12 @@ struct PDFCommentCard: View {
                 switch comment.content {
                 case .draft(let selection):
                     Button("Cancel", role: .cancel, action: close)
-                        .keyboardShortcut(.cancelAction)
                     Button("Comment") { submit(draft, selection) }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 case .note:
                     Button("Close", action: close)
-                        .keyboardShortcut(.cancelAction)
                 }
             }
             .padding(.leading, 12)
