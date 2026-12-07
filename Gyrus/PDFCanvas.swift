@@ -301,9 +301,11 @@ struct PDFCanvas: NSViewRepresentable {
     let toggleComments: () -> Void
     let onCommentIndex: ([CommentMarker]) -> Void
     let commentAnchor: PDFCommentAnchor?
+    let commentCardFrame: CGRect?
     let emphasizedComment: CommentMarker?
     let onSelectionChange: (PDFSelection?) -> Void
     let onCommentOpen: (PDFComment) -> Void
+    let onClickOutsidePDF: (UUID) -> Void
     let onCommentAnchorChange: (CGRect) -> Void
     @Binding var currentPage: Int
 
@@ -334,8 +336,10 @@ struct PDFCanvas: NSViewRepresentable {
         view.toggleComments = toggleComments
         view.onCommentIndex = onCommentIndex
         view.onCommentOpen = onCommentOpen
+        view.onClickOutsidePDF = onClickOutsidePDF
         view.onCommentAnchorChange = onCommentAnchorChange
         view.commentAnchor = commentAnchor
+        view.commentCardFrame = commentCardFrame
         view.emphasizeComment(emphasizedComment)
         if view.selectionDismissal != selectionDismissal {
             view.selectionDismissal = selectionDismissal
@@ -391,7 +395,7 @@ struct PDFCanvas: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: DocumentView, coordinator: ()) {
-        view.stopMonitoringArrowKeys()
+        view.stopMonitoringInput()
     }
 
     final class DocumentView: PDFView {
@@ -413,6 +417,8 @@ struct PDFCanvas: NSViewRepresentable {
         private var indexedRevision: Int?
         private var commentIndexUpdateScheduled = false
         var onCommentOpen: ((PDFComment) -> Void)?
+        var onClickOutsidePDF: ((UUID) -> Void)?
+        var commentCardFrame: CGRect?
         var onCommentAnchorChange: ((CGRect) -> Void)?
         var commentAnchor: PDFCommentAnchor? {
             didSet {
@@ -424,7 +430,7 @@ struct PDFCanvas: NSViewRepresentable {
         private var publishedCommentPosition: CGRect?
         private lazy var searchHighlight = SearchHighlightView(pdfView: self)
         private weak var observedClipView: NSClipView?
-        private var arrowKeyMonitor: Any?
+        private var inputMonitor: Any?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -447,27 +453,40 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
-            stopMonitoringArrowKeys()
+            stopMonitoringInput()
             super.viewWillMove(toWindow: newWindow)
         }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard window != nil else { return }
-            arrowKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, self.scrollWithArrowKey(event) else { return event }
-                return nil
+            inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseUp]) { [weak self] event in
+                guard let self, self.isActive, let window = self.window, event.window === window else { return event }
+                if event.type == .keyDown {
+                    return self.scrollWithArrowKey(event) ? nil : event
+                }
+                if let id = self.commentAnchor?.id, self.isOutsidePDF(at: event.locationInWindow) {
+                    DispatchQueue.main.async { [weak self] in self?.onClickOutsidePDF?(id) }
+                }
+                return event
             }
         }
 
-        func stopMonitoringArrowKeys() {
-            if let arrowKeyMonitor { NSEvent.removeMonitor(arrowKeyMonitor) }
-            arrowKeyMonitor = nil
+        private func isOutsidePDF(at windowPoint: CGPoint) -> Bool {
+            let point = convert(windowPoint, from: nil)
+            let overlayPoint = CGPoint(x: point.x - bounds.minX,
+                                       y: isFlipped ? point.y - bounds.minY : bounds.maxY - point.y)
+            if commentCardFrame?.contains(overlayPoint) == true { return false }
+            return !bounds.contains(point) || page(for: point, nearest: false) == nil
+        }
+
+        func stopMonitoringInput() {
+            if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
+            inputMonitor = nil
         }
 
         private func scrollWithArrowKey(_ event: NSEvent) -> Bool {
-            guard isActive, let window, event.window === window,
-                  !(window.firstResponder is NSText),
+            guard !(window?.firstResponder is NSText),
                   event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
                   let documentView, let scrollView = documentView.enclosingScrollView else { return false }
 
@@ -506,6 +525,7 @@ struct PDFCanvas: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             let point = convert(event.locationInWindow, from: nil)
+            if event.modifierFlags.contains(.command), openTextComment(at: point) { return }
             if let page = page(for: point, nearest: false),
                let note = page.annotation(at: convert(point, to: page)), note.type == "Text",
                note.contents?.isEmpty == false, let onCommentOpen {
@@ -517,8 +537,12 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         @objc private func openHighlightedComment(_ click: NSClickGestureRecognizer) {
-            let location = click.location(in: self)
-            guard let page = page(for: location, nearest: false) else { return }
+            openTextComment(at: click.location(in: self))
+        }
+
+        @discardableResult
+        private func openTextComment(at location: CGPoint) -> Bool {
+            guard let onCommentOpen, let page = page(for: location, nearest: false) else { return false }
             let point = convert(location, to: page)
             for annotation in page.annotations.reversed() where annotation.bounds.contains(point) {
                 guard PDFMarkup.commentText(in: annotation) != nil else { continue }
@@ -526,9 +550,10 @@ struct PDFCanvas: NSViewRepresentable {
                 guard regions.contains(where: { $0.contains(point) }) else { continue }
                 clearSelection()
                 let bounds = regions.reduce(CGRect.null) { $0.union($1) }
-                onCommentOpen?(.note(annotation, page: page, bounds: bounds))
-                return
+                onCommentOpen(.note(annotation, page: page, bounds: bounds))
+                return true
             }
+            return false
         }
 
         func emphasizeComment(_ marker: CommentMarker?) {

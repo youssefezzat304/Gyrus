@@ -332,6 +332,7 @@ private struct DocumentReader: View {
     @State private var selectionDismissal: UUID?
     @State private var commentsMode = false
     @State private var emphasizedComment: CommentMarker?
+    @State private var commentCardFrame: CGRect?
     @State private var commentIndex: [CommentMarker] = []
     @State private var comment: PDFComment?
     @State private var commentPosition: CGRect?
@@ -488,8 +489,13 @@ private struct DocumentReader: View {
                          selectionDismissal: selectionDismissal, commentsMode: commentsMode,
                          toggleComments: toggleCommentsMode,
                          onCommentIndex: { commentIndex = $0 },
-                         commentAnchor: comment?.anchor, emphasizedComment: emphasizedComment,
+                         commentAnchor: comment?.anchor, commentCardFrame: commentCardFrame,
+                         emphasizedComment: emphasizedComment,
                          onSelectionChange: updateTextSelection, onCommentOpen: openComment,
+                         onClickOutsidePDF: { id in
+                             guard comment?.id == id, case .note = comment?.content else { return }
+                             closeComment()
+                         },
                          onCommentAnchorChange: { commentPosition = $0 }, currentPage: currentPage)
             .overlay {
                 if isActive, let comment, let commentPosition {
@@ -502,7 +508,8 @@ private struct DocumentReader: View {
                                            saveComment()
                                        },
                                        close: closeComment, canEdit: tab.canAnnotate,
-                                       updateNote: updateOpenComment, draft: $commentDraft)
+                                       updateNote: updateOpenComment,
+                                       onFrameChange: { commentCardFrame = $0 }, draft: $commentDraft)
                             .id(comment.id)
                     }
                 }
@@ -542,6 +549,7 @@ private struct DocumentReader: View {
         guard isActive else { return }
         if case .draft = comment?.content { return }
         commentPosition = nil
+        commentCardFrame = nil
         emphasizedComment = nil
         commentDraft = ""
         if case .note(let annotation) = next.content {
@@ -570,6 +578,7 @@ private struct DocumentReader: View {
     private func closeComment() {
         comment = nil
         commentPosition = nil
+        commentCardFrame = nil
         emphasizedComment = nil
         commentDraft = ""
     }
