@@ -42,29 +42,46 @@ final class OpenedPDF: Identifiable {
         perform(.rotation(page: page, before: page.rotation, after: next))
     }
 
-    func addMarkup(_ markup: PDFTextMarkup, to selection: PDFSelection) {
+    func addMarkup(_ markup: PDFTextMarkup, style: PDFMarkupStyle, dark: Bool, to selection: PDFSelection) {
         guard canAnnotate else { return }
-        let annotations = selectedLines(in: selection).compactMap { page, lines -> PageAnnotation? in
-            guard let first = lines.first else { return nil }
-            let bounds = lines.dropFirst().reduce(first) { $0.union($1) }
-            let annotation = PDFAnnotation(bounds: bounds, forType: markup.subtype, withProperties: nil)
-            annotation.color = markup.color
-            annotation.quadrilateralPoints = lines.flatMap { line in
-                let left = line.minX - bounds.minX
-                let right = line.maxX - bounds.minX
-                let top = line.maxY - bounds.minY
-                let bottom = line.minY - bounds.minY
-                return [
-                    NSValue(point: NSPoint(x: left, y: top)),
-                    NSValue(point: NSPoint(x: right, y: top)),
-                    NSValue(point: NSPoint(x: left, y: bottom)),
-                    NSValue(point: NSPoint(x: right, y: bottom))
-                ]
+        var added: [PageAnnotation] = []
+        var removed: [PageAnnotation] = []
+        for (page, lines) in selectedLines(in: selection) {
+            let previous = page.annotations.compactMap { annotation -> (PDFAnnotation, PDFMarkup)? in
+                guard let existing = PDFMarkup(annotation), existing.kind == markup, existing.matches(lines),
+                      !PDFMarkup.hasComment(annotation) else { return nil }
+                return (annotation, existing)
             }
-            return PageAnnotation(page: page, annotation: annotation)
+            if previous.count == 1, previous[0].1.style == style { continue }
+            guard let annotation = PDFMarkup.makeAnnotation(markup, style: style, lines: lines, dark: dark) else {
+                continue
+            }
+            removed += previous.map { PageAnnotation(page: page, annotation: $0.0) }
+            added.append(PageAnnotation(page: page, annotation: annotation))
         }
-        guard !annotations.isEmpty else { return }
-        perform(.annotations(annotations))
+        guard !added.isEmpty else { return }
+        perform(.annotations(added: added, removed: removed))
+    }
+
+    func canEraseMarkup(in selection: PDFSelection) -> Bool {
+        canAnnotate && !erasableMarkup(in: selection).isEmpty
+    }
+
+    func eraseMarkup(in selection: PDFSelection) {
+        guard canAnnotate else { return }
+        let removed = erasableMarkup(in: selection)
+        guard !removed.isEmpty else { return }
+        perform(.annotations(added: [], removed: removed))
+    }
+
+    private func erasableMarkup(in selection: PDFSelection) -> [PageAnnotation] {
+        selectedLines(in: selection).flatMap { page, lines in
+            page.annotations.compactMap { annotation in
+                guard let markup = PDFMarkup(annotation), markup.overlaps(lines),
+                      !PDFMarkup.hasComment(annotation) else { return nil }
+                return PageAnnotation(page: page, annotation: annotation)
+            }
+        }
     }
 
     func addComment(_ contents: String, to selection: PDFSelection) {
@@ -84,7 +101,7 @@ final class OpenedPDF: Identifiable {
         annotation.iconType = .comment
         annotation.color = .systemYellow
         annotation.contents = text
-        perform(.annotations([PageAnnotation(page: page, annotation: annotation)]))
+        perform(.annotations(added: [PageAnnotation(page: page, annotation: annotation)], removed: []))
     }
 
     private func selectedLines(in selection: PDFSelection) -> [(PDFPage, [CGRect])] {
@@ -132,7 +149,7 @@ final class OpenedPDF: Identifiable {
 
         let data: Data
         if hasChanges {
-            guard let updated = document.dataRepresentation() else { throw SaveError.serializationFailed }
+            guard let updated = dataWithStandardHighlightColors() else { throw SaveError.serializationFailed }
             data = updated
         } else {
             data = savedData
@@ -147,6 +164,23 @@ final class OpenedPDF: Identifiable {
         }
     }
 
+    private func dataWithStandardHighlightColors() -> Data? {
+        var viewedColors: [(PDFAnnotation, NSColor)] = []
+        for index in 0..<document.pageCount {
+            guard let page = document.page(at: index) else { continue }
+            for annotation in page.annotations {
+                guard let color = PDFMarkup.highlightColor(for: annotation, dark: false),
+                      annotation.color != color else { continue }
+                viewedColors.append((annotation, annotation.color))
+                annotation.color = color
+            }
+        }
+        defer {
+            for (annotation, color) in viewedColors { annotation.color = color }
+        }
+        return document.dataRepresentation()
+    }
+
     private func perform(_ action: Edit.Action) {
         undoStack.append(Edit(action: action))
         redoStack.removeAll()
@@ -158,13 +192,12 @@ final class OpenedPDF: Identifiable {
         case .rotation(let page, let before, let after):
             page.rotation = undoing ? before : after
             layoutRevision += 1
-        case .annotations(let annotations):
-            for item in annotations {
-                if undoing {
-                    item.page.removeAnnotation(item.annotation)
-                } else {
-                    item.page.addAnnotation(item.annotation)
-                }
+        case .annotations(let added, let removed):
+            for item in undoing ? added : removed {
+                item.page.removeAnnotation(item.annotation)
+            }
+            for item in undoing ? removed : added {
+                item.page.addAnnotation(item.annotation)
             }
             annotationRevision += 1
         }
@@ -173,7 +206,7 @@ final class OpenedPDF: Identifiable {
     private struct Edit {
         enum Action {
             case rotation(page: PDFPage, before: Int, after: Int)
-            case annotations([PageAnnotation])
+            case annotations(added: [PageAnnotation], removed: [PageAnnotation])
         }
 
         let id = UUID()
@@ -251,6 +284,9 @@ struct PDFCanvas: NSViewRepresentable {
 
     func updateNSView(_ view: DocumentView, context: Context) {
         view.zoomPercent = zoomPercent
+        let dark = context.environment.colorScheme == .dark
+        let appearanceChanged = view.usesDarkHighlightColors != dark
+        view.usesDarkHighlightColors = dark
         if view.document !== document {
             view.document = document
         }
@@ -294,9 +330,10 @@ struct PDFCanvas: NSViewRepresentable {
         } else if let destination {
             view.goKeepingZoom(to: destination)
         }
-        if view.annotationRevision != annotationRevision {
+        let annotationsChanged = view.annotationRevision != annotationRevision
+        if annotationsChanged || appearanceChanged {
             view.annotationRevision = annotationRevision
-            for page in view.visiblePages { view.annotationsChanged(on: page) }
+            view.refreshHighlightColors(redrawAnnotations: annotationsChanged)
         }
         view.highlight(searchMatches, selectedMatchID: selectedMatchID)
     }
@@ -305,6 +342,7 @@ struct PDFCanvas: NSViewRepresentable {
         var zoomPercent = 100
         var layoutRevision = 0
         var annotationRevision = 0
+        var usesDarkHighlightColors = false
         var handledJump: UUID?
         var selectionDismissal: UUID?
         var onPageChange: ((Int) -> Void)?
@@ -321,6 +359,9 @@ struct PDFCanvas: NSViewRepresentable {
             )
             NotificationCenter.default.addObserver(
                 self, selector: #selector(selectionDidChange), name: .PDFViewSelectionChanged, object: self
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(visiblePagesDidChange), name: .PDFViewVisiblePagesChanged, object: self
             )
         }
 
@@ -363,6 +404,23 @@ struct PDFCanvas: NSViewRepresentable {
                 guard let self else { return }
                 self.selectionUpdateScheduled = false
                 self.onSelectionChange?(self.currentSelection)
+            }
+        }
+
+        @objc private func visiblePagesDidChange() {
+            refreshHighlightColors(redrawAnnotations: false)
+        }
+
+        func refreshHighlightColors(redrawAnnotations: Bool) {
+            for page in visiblePages {
+                var recolored = false
+                for annotation in page.annotations {
+                    guard let color = PDFMarkup.highlightColor(for: annotation, dark: usesDarkHighlightColors),
+                          annotation.color != color else { continue }
+                    annotation.color = color
+                    recolored = true
+                }
+                if recolored || redrawAnnotations { annotationsChanged(on: page) }
             }
         }
 

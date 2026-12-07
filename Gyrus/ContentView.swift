@@ -318,11 +318,13 @@ private struct DocumentReader: View {
     let folderAccess: FolderAccess
     let openFile: (URL) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @GestureState private var filesDragLocation: CGPoint?
     @State private var zoomPercent = 100
     @State private var currentPage = 1
     @State private var pageJump: PDFPageJump?
     @State private var textSelection: PDFSelection?
+    @State private var markupStyles: [PDFTextMarkup: PDFMarkupStyle] = [:]
     @State private var selectionDismissal: UUID?
     @State private var comment: PDFComment?
     @State private var outlineDisclosure: [IndexPath: Bool] = [:]
@@ -456,14 +458,20 @@ private struct DocumentReader: View {
                 if isActive, comment == nil, let textSelection {
                     PDFTextSelectionToolbar(copy: tab.document.allowsCopying ? { copy(textSelection) } : nil,
                                             canAnnotate: tab.canAnnotate,
-                                            applyMarkup: { markup in
-                                                tab.addMarkup(markup, to: textSelection)
-                                                dismissTextSelection()
+                                            styles: $markupStyles,
+                                            applyMarkup: { markup, style, dismiss in
+                                                tab.addMarkup(markup, style: style, dark: colorScheme == .dark,
+                                                              to: textSelection)
+                                                if dismiss { dismissTextSelection() }
                                             },
                                             comment: {
                                                 guard let selection = textSelection.copy() as? PDFSelection else { return }
                                                 comment = PDFComment(content: .draft(selection))
-                                            })
+                                            },
+                                            erase: tab.canEraseMarkup(in: textSelection) ? {
+                                                tab.eraseMarkup(in: textSelection)
+                                                dismissTextSelection()
+                                            } : nil)
                         .padding(.bottom, 18)
                         .transition(.opacity)
                 }
