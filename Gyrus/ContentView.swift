@@ -12,6 +12,8 @@ struct ContentView: View {
     @State private var saveError: String?
     @State private var showsHome = true
     @State private var tabToClose: OpenedPDF?
+    @State private var sidebar = ReaderSidebarLayout()
+    @State private var folderAccess = FolderAccess()
     @AppStorage("recentPDFs") private var recentPDFData = Data()
 
     private var selectedTab: OpenedPDF? {
@@ -104,7 +106,8 @@ struct ContentView: View {
         ZStack {
             ForEach(tabs) { tab in
                 let isSelected = tab.id == selectedTabID
-                DocumentReader(tab: tab, isActive: isSelected && !isHome)
+                DocumentReader(tab: tab, isActive: isSelected && !isHome, sidebar: $sidebar,
+                               folderAccess: folderAccess, openFile: { openPDF(.success($0)) })
                     .opacity(isSelected ? 1 : 0)
                     .allowsHitTesting(isSelected)
                     .accessibilityHidden(!isSelected)
@@ -311,12 +314,16 @@ private struct DocumentTabButton: View {
 private struct DocumentReader: View {
     let tab: OpenedPDF
     let isActive: Bool
+    @Binding var sidebar: ReaderSidebarLayout
+    let folderAccess: FolderAccess
+    let openFile: (URL) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var filesDragLocation: CGPoint?
     @State private var zoomPercent = 100
     @State private var currentPage = 1
     @State private var pageJump: PDFPageJump?
-    @State private var sidebarPanel: SidebarPanel? = .thumbnails
     @State private var outlineDisclosure: [IndexPath: Bool] = [:]
+    @State private var folderNavigation = FolderNavigation()
     @State private var showsTwoPages = false
     @State private var scrollsContinuously = true
     @State private var showsSearch = false
@@ -327,6 +334,7 @@ private struct DocumentReader: View {
     private var query: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var activeQuery: String? { isActive && showsSearch ? query : nil }
     private var sidebarAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
+    private var documentFolder: URL { tab.recentFile.url.deletingLastPathComponent() }
 
     private var displayMode: PDFDisplayMode {
         switch (showsTwoPages, scrollsContinuously) {
@@ -350,26 +358,37 @@ private struct DocumentReader: View {
             Divider()
             GeometryReader { geometry in
                 let sidebarWidth = geometry.size.width * 0.2
+                let railWidth = ReaderSidebarLayout.railWidth
+                let dropArea = CGRect(x: railWidth, y: 0, width: sidebarWidth - railWidth,
+                                      height: geometry.size.height)
                 HStack(spacing: 0) {
                     HStack(spacing: 0) {
-                        SidebarRail(selection: $sidebarPanel)
+                        SidebarRail(layout: $sidebar, filesDrag: filesDrag(in: dropArea))
                         Divider()
                     }
                     .background(Color(nsColor: .controlBackgroundColor))
                     .zIndex(1)
-                    if let sidebarPanel {
+                    if let selection = sidebar.selection {
                         HStack(spacing: 0) {
                             Group {
-                                switch sidebarPanel {
-                                case .thumbnails:
-                                    ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
-                                case .outline:
-                                    OutlineSidebar(document: tab.document, disclosure: $outlineDisclosure) {
-                                        pageJump = PDFPageJump(target: .destination($0))
+                                if !isActive {
+                                    Color.clear
+                                } else if sidebar.isSplit {
+                                    VSplitView {
+                                        documentSidebar(sidebar.documentPanel)
+                                            .frame(minHeight: 128, idealHeight: geometry.size.height / 2,
+                                                   maxHeight: .infinity)
+                                        filesSidebar
+                                            .frame(minHeight: 160, idealHeight: geometry.size.height / 2,
+                                                   maxHeight: .infinity)
                                     }
+                                } else if selection == .files {
+                                    filesSidebar
+                                } else {
+                                    documentSidebar(selection)
                                 }
                             }
-                            .frame(width: max(0, sidebarWidth - SidebarRail.width - 1))
+                            .frame(width: max(0, sidebarWidth - railWidth - 1))
                             Divider()
                         }
                         .transition(.offset(x: -12).combined(with: .opacity))
@@ -391,14 +410,63 @@ private struct DocumentReader: View {
                     }
                 }
                 .clipped()
-                .animation(sidebarAnimation, value: sidebarPanel != nil)
+                .overlay(alignment: .leading) {
+                    if let location = filesDragLocation, dropArea.contains(location), !sidebar.isSplit {
+                        Label("Drop to Split Sidebar", systemImage: "rectangle.split.1x2")
+                            .font(.callout.weight(.medium))
+                            .multilineTextAlignment(.center)
+                            .padding(8)
+                            .frame(width: dropArea.width, height: dropArea.height)
+                            .background(.regularMaterial)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(Color(nsColor: .systemTeal), lineWidth: 2)
+                            }
+                            .padding(.leading, dropArea.minX)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .coordinateSpace(.named("Reader panes"))
+                .animation(sidebarAnimation, value: sidebar.selection != nil)
                 .animation(sidebarAnimation, value: showsSearch)
             }
         }
+        .onChange(of: documentFolder) { _, _ in folderNavigation = FolderNavigation() }
         .task(id: activeQuery) {
             guard let activeQuery else { return }
             await search.run(query: activeQuery, on: tab.searchIndex, pageCount: pageCount)
         }
+    }
+
+    @ViewBuilder
+    private func documentSidebar(_ panel: SidebarPanel) -> some View {
+        switch panel {
+        case .thumbnails:
+            ThumbnailSidebar(pageCount: pageCount, currentPage: currentPage, document: tab.document)
+        case .outline:
+            OutlineSidebar(document: tab.document, disclosure: $outlineDisclosure) {
+                pageJump = PDFPageJump(target: .destination($0))
+            }
+        case .files:
+            EmptyView()
+        }
+    }
+
+    private var filesSidebar: some View {
+        FileBrowserSidebar(documentURL: tab.recentFile.url, navigation: $folderNavigation,
+                           folderAccess: folderAccess, isSplit: sidebar.isSplit,
+                           toggleSplit: { sidebar.toggleSplit() }, openFile: openFile)
+    }
+
+    private func filesDrag(in dropArea: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 8, coordinateSpace: .named("Reader panes"))
+            .updating($filesDragLocation) { value, location, _ in location = value.location }
+            .onEnded { value in
+                if dropArea.contains(value.location), !sidebar.isSplit {
+                    sidebar.toggleSplit()
+                }
+            }
     }
 
     private func jumpToMatch(_ match: PDFSearchMatch) {
@@ -758,45 +826,90 @@ private struct ReaderButtonBackground: ViewModifier {
 private enum SidebarPanel: String, CaseIterable {
     case thumbnails = "Thumbnails"
     case outline = "Outline"
+    case files = "Files"
 
     var symbol: String {
         switch self {
         case .thumbnails: "square.grid.2x2"
         case .outline: "list.bullet.indent"
+        case .files: "folder"
         }
     }
 }
 
-private struct SidebarRail: View {
-    static let width: CGFloat = 46
-    @Binding var selection: SidebarPanel?
+private struct ReaderSidebarLayout {
+    static let railWidth: CGFloat = 46
+    private(set) var selection: SidebarPanel? = .thumbnails
+    private(set) var documentPanel: SidebarPanel = .thumbnails
+    private(set) var isSplit = false
+
+    func isSelected(_ panel: SidebarPanel) -> Bool {
+        selection == panel || (isSplit && panel == .files)
+    }
+
+    mutating func select(_ panel: SidebarPanel) {
+        if panel != .files { documentPanel = panel }
+        if isSplit {
+            if panel == .files {
+                toggleSplit()
+            } else {
+                selection = panel
+            }
+        } else {
+            selection = selection == panel ? nil : panel
+        }
+    }
+
+    mutating func toggleSplit() {
+        isSplit.toggle()
+        selection = isSplit ? documentPanel : .files
+    }
+}
+
+private struct SidebarRail<FilesDrag: Gesture>: View {
+    @Binding var layout: ReaderSidebarLayout
+    let filesDrag: FilesDrag
 
     var body: some View {
         VStack(spacing: 6) {
             ForEach(SidebarPanel.allCases, id: \.self) { panel in
-                let isSelected = selection == panel
-                Button {
-                    selection = isSelected ? nil : panel
-                } label: {
-                    Image(systemName: panel.symbol)
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(isSelected ? .primary : .secondary)
-                        .frame(width: 34, height: 36)
-                        .background(isSelected ? Color(nsColor: .systemTeal).opacity(0.16) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 6))
-                        .contentShape(Rectangle())
+                if panel == .files {
+                    button(for: panel)
+                        .highPriorityGesture(filesDrag)
+                        .contextMenu {
+                            Button(splitActionTitle) { layout.toggleSplit() }
+                        }
+                        .accessibilityAction(named: Text(splitActionTitle)) { layout.toggleSplit() }
+                        .help(layout.isSplit ? splitActionTitle : "Files · Drag into the sidebar to split")
+                } else {
+                    button(for: panel)
+                        .help(layout.isSelected(panel) && !layout.isSplit ? "Hide \(panel.rawValue)" :
+                                                                          "Show \(panel.rawValue)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(panel.rawValue)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .help(isSelected ? "Hide \(panel.rawValue)" : "Show \(panel.rawValue)")
             }
             Spacer(minLength: 0)
         }
         .padding(.top, 8)
-        .frame(width: Self.width)
+        .frame(width: ReaderSidebarLayout.railWidth)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Sidebar views")
+    }
+
+    private var splitActionTitle: String { layout.isSplit ? "Unsplit Sidebar" : "Split Sidebar" }
+
+    private func button(for panel: SidebarPanel) -> some View {
+        let isSelected = layout.isSelected(panel)
+        return Button {
+            layout.select(panel)
+        } label: {
+            Image(systemName: panel.symbol)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(isSelected ? .primary : .secondary)
+                .frame(width: 34, height: 36)
+        }
+        .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: Color(nsColor: .systemTeal)))
+        .accessibilityLabel(panel.rawValue)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -961,7 +1074,7 @@ private struct OutlineSidebar: View {
     }
 }
 
-private struct SidebarScrollbarStyle: NSViewRepresentable {
+struct SidebarScrollbarStyle: NSViewRepresentable {
     func makeNSView(context: Context) -> ScrollViewProbe {
         ScrollViewProbe()
     }
