@@ -44,67 +44,97 @@ struct PDFCommentCard: View {
     let updateNote: (String) -> Void
 
     @Binding var draft: String
-    @State private var requestedSize = CGSize(width: 280, height: 280)
-    @State private var customOrigin: CGPoint?
+    @AppStorage("pdfCommentWidth") private var commentWidth = 280.0
+    @AppStorage("pdfCommentHeight") private var commentHeight = 280.0
+    @AppStorage("pdfCommentOriginX") private var commentOriginX: Double?
+    @AppStorage("pdfCommentOriginY") private var commentOriginY: Double?
+    @State private var resizeOrigin: CGPoint?
     @GestureState private var move = CGSize.zero
     @GestureState private var resize = CGSize.zero
 
     private let margin: CGFloat = 12
 
     var body: some View {
-        let size = fittedSize(width: requestedSize.width + resize.width, height: requestedSize.height + resize.height)
-        let origin = customOrigin ?? anchoredOrigin(for: size)
+        let restingSize = fittedSize(width: commentWidth, height: commentHeight)
+        let size = fittedSize(width: restingSize.width + resize.width, height: restingSize.height + resize.height)
+        let origin = constrained(resizeOrigin ?? savedOrigin ?? anchoredOrigin(for: size), size: size)
         let position = constrained(CGPoint(x: origin.x + move.width, y: origin.y + move.height), size: size)
+        let moveGesture = DragGesture(coordinateSpace: .global)
+            .updating($move) { value, state, _ in state = value.translation }
+            .onEnded { value in
+                nudge(from: origin, size: size, dx: value.translation.width, dy: value.translation.height)
+            }
 
         VStack(spacing: 8) {
-            switch comment.content {
-            case .draft(let selection):
-                CommentMarkdownText(mode: .draft($draft))
-                HStack {
-                    Spacer()
+            HStack(spacing: 4) {
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(commentText, forType: .string)
+                } label: {
+                    Image(systemName: "document.on.document")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(commentText.isEmpty)
+                .help("Copy comment")
+                .accessibilityLabel("Copy comment")
+
+                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+                    .gesture(moveGesture)
+                    .help("Drag to move the comment")
+                    .accessibilityHidden(true)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.leading, 12)
+            .padding(.trailing, 22)
+            .padding(.top, 10)
+            .background { dragSurface(moveGesture) }
+
+            Group {
+                switch comment.content {
+                case .draft:
+                    CommentMarkdownText(mode: .draft($draft))
+                case .note(let annotation):
+                    if canEdit {
+                        CommentMarkdownText(mode: .draft(Binding(get: { draft }, set: { text in
+                            draft = text
+                            updateNote(text)
+                        })))
+                    } else {
+                        CommentMarkdownText(mode: .note(PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""))
+                    }
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 22)
+
+            HStack {
+                Spacer()
+                switch comment.content {
+                case .draft(let selection):
                     Button("Cancel", role: .cancel, action: close)
                         .keyboardShortcut(.cancelAction)
                     Button("Comment") { submit(draft, selection) }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            case .note(let annotation):
-                if canEdit {
-                    CommentMarkdownText(mode: .draft(Binding(get: { draft }, set: { text in
-                        draft = text
-                        updateNote(text)
-                    })))
-                } else {
-                    CommentMarkdownText(mode: .note(PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""))
-                }
-                HStack {
-                    Spacer()
+                case .note:
                     Button("Close", action: close)
                         .keyboardShortcut(.cancelAction)
                 }
             }
+            .padding(.leading, 12)
+            .padding(.trailing, 22)
+            .padding(.bottom, 12)
+            .background { dragSurface(moveGesture) }
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 22)
-        .padding(.top, 14)
-        .padding(.bottom, 12)
         .frame(width: size.width, height: size.height)
         .glassEffect(.regular.tint(Color(nsColor: .windowBackgroundColor).opacity(0.35)),
                      in: RoundedRectangle(cornerRadius: 18))
-        .overlay(alignment: .top) {
-            Color.clear
-                .frame(height: 12)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(coordinateSpace: .global)
-                    .updating($move) { value, state, _ in state = value.translation }
-                    .onEnded { value in
-                        customOrigin = constrained(CGPoint(x: origin.x + value.translation.width,
-                                                           y: origin.y + value.translation.height), size: size)
-                    })
-                .help("Drag to move the comment")
-                .accessibilityHidden(true)
-        }
         .overlay(alignment: .bottomTrailing) {
             Image(systemName: "arrow.down.right")
                 .font(.system(size: 9, weight: .semibold))
@@ -114,11 +144,15 @@ struct PDFCommentCard: View {
                 .gesture(DragGesture(coordinateSpace: .global)
                     .updating($resize) { value, state, _ in state = value.translation }
                     .onChanged { _ in
-                        if customOrigin == nil { customOrigin = anchoredOrigin(for: requestedSize) }
+                        if resizeOrigin == nil {
+                            resizeOrigin = constrained(savedOrigin ?? anchoredOrigin(for: restingSize), size: restingSize)
+                        }
                     }
                     .onEnded { value in
-                        requestedSize = fittedSize(width: requestedSize.width + value.translation.width,
-                                                   height: requestedSize.height + value.translation.height)
+                        saveSize(width: restingSize.width + value.translation.width,
+                                 height: restingSize.height + value.translation.height)
+                        nudge(from: resizeOrigin ?? origin, size: fittedSize(width: commentWidth, height: commentHeight))
+                        resizeOrigin = nil
                     })
                 .help("Drag to resize the comment")
                 .accessibilityHidden(true)
@@ -130,12 +164,37 @@ struct PDFCommentCard: View {
         .accessibilityAction(named: Text("Move Up")) { nudge(from: position, size: size, dy: -24) }
         .accessibilityAction(named: Text("Move Down")) { nudge(from: position, size: size, dy: 24) }
         .accessibilityAction(named: Text("Enlarge Comment")) {
-            requestedSize = fittedSize(width: size.width + 24, height: size.height + 24)
+            saveSize(width: size.width + 24, height: size.height + 24)
         }
         .accessibilityAction(named: Text("Shrink Comment")) {
-            requestedSize = fittedSize(width: size.width - 24, height: size.height - 24)
+            saveSize(width: size.width - 24, height: size.height - 24)
         }
         .position(x: position.x + size.width / 2, y: position.y + size.height / 2)
+    }
+
+    private func dragSurface(_ gesture: some Gesture) -> some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .gesture(gesture)
+            .accessibilityHidden(true)
+    }
+
+    private var commentText: String {
+        if case .note(let annotation) = comment.content, !canEdit {
+            return PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""
+        }
+        return draft
+    }
+
+    private var savedOrigin: CGPoint? {
+        guard let commentOriginX, let commentOriginY else { return nil }
+        return CGPoint(x: commentOriginX, y: commentOriginY)
+    }
+
+    private func saveSize(width: CGFloat, height: CGFloat) {
+        let size = fittedSize(width: width, height: height)
+        commentWidth = size.width
+        commentHeight = size.height
     }
 
     private func anchoredOrigin(for size: CGSize) -> CGPoint {
@@ -158,6 +217,8 @@ struct PDFCommentCard: View {
     }
 
     private func nudge(from origin: CGPoint, size: CGSize, dx: CGFloat = 0, dy: CGFloat = 0) {
-        customOrigin = constrained(CGPoint(x: origin.x + dx, y: origin.y + dy), size: size)
+        let position = constrained(CGPoint(x: origin.x + dx, y: origin.y + dy), size: size)
+        commentOriginX = position.x
+        commentOriginY = position.y
     }
 }

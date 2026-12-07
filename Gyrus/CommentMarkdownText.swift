@@ -218,6 +218,20 @@ enum CommentMarkdown {
         guard range.length > 0 else { return }
         storage.addAttribute(.commentCodeBlock, value: block, range: range)
         CommentCodeHighlighting.apply(languageHint: language, to: storage, range: range)
+
+        let text = storage.string as NSString
+        let lastCharacter = NSMaxRange(range) - 1
+        for (location, isTop) in [(range.location, true), (lastCharacter, false)] {
+            let paragraph = text.paragraphRange(for: NSRange(location: location, length: 0))
+            guard let style = storage.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle,
+                  let padded = style.mutableCopy() as? NSMutableParagraphStyle else { continue }
+            if isTop {
+                padded.paragraphSpacingBefore = 8
+            } else {
+                padded.paragraphSpacing = 8
+            }
+            storage.addAttribute(.paragraphStyle, value: padded, range: NSIntersectionRange(paragraph, range))
+        }
     }
 
     private static func prefix(for components: [PresentationIntent.IntentType]) -> String {
