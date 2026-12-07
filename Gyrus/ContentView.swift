@@ -334,6 +334,7 @@ private struct DocumentReader: View {
     @State private var showsSearch = false
     @State private var searchQuery = ""
     @State private var search = DocumentSearch()
+    @FocusState private var isSearchFocused: Bool
 
     private var pageCount: Int { tab.document.pageCount }
     private var query: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -354,7 +355,7 @@ private struct DocumentReader: View {
         VStack(spacing: 0) {
             ReaderToolbar(pageCount: pageCount, currentPage: currentPage, zoomPercent: $zoomPercent,
                           showsTwoPages: $showsTwoPages, scrollsContinuously: $scrollsContinuously,
-                          showsSearch: $showsSearch, searchQuery: $searchQuery,
+                          showsSearch: $showsSearch, searchQuery: $searchQuery, isSearchFocused: $isSearchFocused,
                           jumpToPage: { pageJump = PDFPageJump(target: .page($0)) },
                           rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90),
                           nextMatch: {
@@ -410,6 +411,12 @@ private struct DocumentReader: View {
                     }
                 }
                 .clipped()
+                .overlay(alignment: .bottom) {
+                    let leadingWidth = sidebar.selection == nil ? railWidth + 1 : sidebarWidth
+                    let trailingWidth = showsSearch ? sidebarWidth + 1 : 0
+                    selectionToolbar
+                        .offset(x: (leadingWidth - trailingWidth) / 2)
+                }
                 .overlay(alignment: .leading) {
                     if let location = filesDragLocation, dropArea.contains(location), !sidebar.isSplit {
                         Label("Drop to Split Sidebar", systemImage: "rectangle.split.1x2")
@@ -430,6 +437,7 @@ private struct DocumentReader: View {
                 .coordinateSpace(.named("Reader panes"))
                 .animation(sidebarAnimation, value: sidebar.selection != nil)
                 .animation(sidebarAnimation, value: showsSearch)
+                .animation(sidebarAnimation, value: textSelection != nil)
             }
         }
         .sheet(item: $comment) { comment in
@@ -454,29 +462,31 @@ private struct DocumentReader: View {
                          selectedMatchID: searchIsVisible ? search.selectedMatch?.id : nil,
                          selectionDismissal: selectionDismissal, onSelectionChange: updateTextSelection,
                          onCommentOpen: { comment = PDFComment(content: .note($0)) }, currentPage: $currentPage)
-            .overlay(alignment: .bottom) {
-                if isActive, comment == nil, let textSelection {
-                    PDFTextSelectionToolbar(copy: tab.document.allowsCopying ? { copy(textSelection) } : nil,
-                                            canAnnotate: tab.canAnnotate,
-                                            styles: $markupStyles,
-                                            applyMarkup: { markup, style, dismiss in
-                                                tab.addMarkup(markup, style: style, dark: colorScheme == .dark,
-                                                              to: textSelection)
-                                                if dismiss { dismissTextSelection() }
-                                            },
-                                            comment: {
-                                                guard let selection = textSelection.copy() as? PDFSelection else { return }
-                                                comment = PDFComment(content: .draft(selection))
-                                            },
-                                            erase: tab.canEraseMarkup(in: textSelection) ? {
-                                                tab.eraseMarkup(in: textSelection)
-                                                dismissTextSelection()
-                                            } : nil)
-                        .padding(.bottom, 18)
-                        .transition(.opacity)
-                }
-            }
-            .animation(sidebarAnimation, value: textSelection != nil)
+    }
+
+    @ViewBuilder
+    private var selectionToolbar: some View {
+        if isActive, comment == nil, let textSelection {
+            PDFTextSelectionToolbar(copy: tab.document.allowsCopying ? { copy(textSelection) } : nil,
+                                    searchSelection: tab.document.allowsCopying ? { find(textSelection) } : nil,
+                                    canAnnotate: tab.canAnnotate,
+                                    styles: $markupStyles,
+                                    applyMarkup: { markup, style, dismiss in
+                                        tab.addMarkup(markup, style: style, dark: colorScheme == .dark,
+                                                      to: textSelection)
+                                        if dismiss { dismissTextSelection() }
+                                    },
+                                    comment: {
+                                        guard let selection = textSelection.copy() as? PDFSelection else { return }
+                                        comment = PDFComment(content: .draft(selection))
+                                    },
+                                    erase: tab.canEraseMarkup(in: textSelection) ? {
+                                        tab.eraseMarkup(in: textSelection)
+                                        dismissTextSelection()
+                                    } : nil)
+                .padding(.bottom, 18)
+                .transition(.opacity)
+        }
     }
 
     private func updateTextSelection(_ selection: PDFSelection?) {
@@ -492,6 +502,14 @@ private struct DocumentReader: View {
         guard tab.document.allowsCopying, let text = selection.string else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func find(_ selection: PDFSelection) {
+        guard let text = selection.string else { return }
+        searchQuery = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        showsSearch = true
+        isSearchFocused = true
+        dismissTextSelection()
     }
 
     private func dismissTextSelection() {
@@ -624,12 +642,12 @@ private struct ReaderToolbar: View {
     @Binding var scrollsContinuously: Bool
     @Binding var showsSearch: Bool
     @Binding var searchQuery: String
+    @FocusState.Binding var isSearchFocused: Bool
     let jumpToPage: (Int) -> Void
     let rotateLeft: (() -> Void)?
     let rotateRight: (() -> Void)?
     let nextMatch: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @FocusState private var isSearchFocused: Bool
     private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
 
     var body: some View {

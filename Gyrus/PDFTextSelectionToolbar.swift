@@ -4,6 +4,7 @@ import SwiftUI
 
 struct PDFTextSelectionToolbar: View {
     let copy: (() -> Void)?
+    let searchSelection: (() -> Void)?
     let canAnnotate: Bool
     @Binding var styles: [PDFTextMarkup: PDFMarkupStyle]
     let applyMarkup: (PDFTextMarkup, PDFMarkupStyle, Bool) -> Void
@@ -24,9 +25,16 @@ struct PDFTextSelectionToolbar: View {
                 .presentInToolbar(showsOptions)
             action("Copy", symbol: "doc.on.doc", perform: copy)
                 .presentInToolbar(!showsOptions)
+            ReaderButton("Search for Selected Text", symbol: "magnifyingglass", action: searchSelection)
+                .help("Search for selected text in this PDF")
+                .presentInToolbar(!showsOptions)
             separator
                 .presentInToolbar(!showsOptions)
             ForEach(PDFTextMarkup.allCases, id: \.self) { markup in
+                if markup != .highlight {
+                    separator
+                        .presentInToolbar(!showsOptions)
+                }
                 action(markup.rawValue, perform: canAnnotate ? {
                     applyMarkup(markup, style(for: markup), true)
                 } : nil)
@@ -69,6 +77,7 @@ struct PDFTextSelectionToolbar: View {
         .onExitCommand {
             if showsOptions { closeOptions() }
         }
+        .scaleEffect(1.2, anchor: .bottom)
     }
 
     private var palette: some View {
