@@ -7,15 +7,17 @@ final class OpenedPDF: Identifiable {
     let document: PDFDocument
     private(set) var searchIndex: PDFSearchIndex
     private(set) var recentFile: RecentPDF
-    private(set) var editRevision = 0
+    private(set) var layoutRevision = 0
+    private(set) var annotationRevision = 0
     private var savedData: Data
     private var savedVersion: FileVersion?
     private var savedEditID: UUID?
-    private var undoStack: [Rotation] = []
-    private var redoStack: [Rotation] = []
+    private var undoStack: [Edit] = []
+    private var redoStack: [Edit] = []
 
     var filename: String { recentFile.filename }
     var canEdit: Bool { document.allowsDocumentChanges && !document.isEncrypted }
+    var canAnnotate: Bool { document.allowsCommenting && !document.isEncrypted }
     var hasChanges: Bool { undoStack.last?.id != savedEditID }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
@@ -37,22 +39,80 @@ final class OpenedPDF: Identifiable {
     func rotate(page index: Int, by degrees: Int) {
         guard canEdit, let page = document.page(at: index) else { return }
         let next = (page.rotation + degrees + 360) % 360
-        let edit = Rotation(page: page, before: page.rotation, after: next)
-        undoStack.append(edit)
-        redoStack.removeAll()
-        applyRotation(next, to: page)
+        perform(.rotation(page: page, before: page.rotation, after: next))
+    }
+
+    func addMarkup(_ markup: PDFTextMarkup, to selection: PDFSelection) {
+        guard canAnnotate else { return }
+        let annotations = selectedLines(in: selection).compactMap { page, lines -> PageAnnotation? in
+            guard let first = lines.first else { return nil }
+            let bounds = lines.dropFirst().reduce(first) { $0.union($1) }
+            let annotation = PDFAnnotation(bounds: bounds, forType: markup.subtype, withProperties: nil)
+            annotation.color = markup.color
+            annotation.quadrilateralPoints = lines.flatMap { line in
+                let left = line.minX - bounds.minX
+                let right = line.maxX - bounds.minX
+                let top = line.maxY - bounds.minY
+                let bottom = line.minY - bounds.minY
+                return [
+                    NSValue(point: NSPoint(x: left, y: top)),
+                    NSValue(point: NSPoint(x: right, y: top)),
+                    NSValue(point: NSPoint(x: left, y: bottom)),
+                    NSValue(point: NSPoint(x: right, y: bottom))
+                ]
+            }
+            return PageAnnotation(page: page, annotation: annotation)
+        }
+        guard !annotations.isEmpty else { return }
+        perform(.annotations(annotations))
+    }
+
+    func addComment(_ contents: String, to selection: PDFSelection) {
+        let text = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canAnnotate, !text.isEmpty,
+              let (page, lines) = selectedLines(in: selection).first,
+              let line = lines.first else { return }
+        let cropBox = page.bounds(for: .cropBox)
+        let size = min(20, cropBox.width, cropBox.height)
+        guard size > 0 else { return }
+        let trailing = line.maxX + 4
+        let x = trailing + size <= cropBox.maxX ? trailing : line.minX - size - 4
+        let bounds = CGRect(x: min(max(x, cropBox.minX), cropBox.maxX - size),
+                            y: min(max(line.midY - size / 2, cropBox.minY), cropBox.maxY - size),
+                            width: size, height: size)
+        let annotation = PDFAnnotation(bounds: bounds, forType: .text, withProperties: nil)
+        annotation.iconType = .comment
+        annotation.color = .systemYellow
+        annotation.contents = text
+        perform(.annotations([PageAnnotation(page: page, annotation: annotation)]))
+    }
+
+    private func selectedLines(in selection: PDFSelection) -> [(PDFPage, [CGRect])] {
+        var linesByPage: [PDFPage: [CGRect]] = [:]
+        for line in selection.selectionsByLine() {
+            for page in line.pages where page.document === document {
+                let bounds = line.bounds(for: page)
+                guard !bounds.isEmpty, bounds.minX.isFinite, bounds.minY.isFinite,
+                      bounds.maxX.isFinite, bounds.maxY.isFinite else { continue }
+                linesByPage[page, default: []].append(bounds)
+            }
+        }
+        return selection.pages.compactMap { page in
+            guard let lines = linesByPage[page] else { return nil }
+            return (page, lines)
+        }
     }
 
     func undo() {
         guard let edit = undoStack.popLast() else { return }
         redoStack.append(edit)
-        applyRotation(edit.before, to: edit.page)
+        apply(edit.action, undoing: true)
     }
 
     func redo() {
         guard let edit = redoStack.popLast() else { return }
         undoStack.append(edit)
-        applyRotation(edit.after, to: edit.page)
+        apply(edit.action)
     }
 
     func save() throws {
@@ -87,16 +147,42 @@ final class OpenedPDF: Identifiable {
         }
     }
 
-    private func applyRotation(_ degrees: Int, to page: PDFPage) {
-        page.rotation = degrees
-        editRevision += 1
+    private func perform(_ action: Edit.Action) {
+        undoStack.append(Edit(action: action))
+        redoStack.removeAll()
+        apply(action)
     }
 
-    private struct Rotation {
+    private func apply(_ action: Edit.Action, undoing: Bool = false) {
+        switch action {
+        case .rotation(let page, let before, let after):
+            page.rotation = undoing ? before : after
+            layoutRevision += 1
+        case .annotations(let annotations):
+            for item in annotations {
+                if undoing {
+                    item.page.removeAnnotation(item.annotation)
+                } else {
+                    item.page.addAnnotation(item.annotation)
+                }
+            }
+            annotationRevision += 1
+        }
+    }
+
+    private struct Edit {
+        enum Action {
+            case rotation(page: PDFPage, before: Int, after: Int)
+            case annotations([PageAnnotation])
+        }
+
         let id = UUID()
+        let action: Action
+    }
+
+    private struct PageAnnotation {
         let page: PDFPage
-        let before: Int
-        let after: Int
+        let annotation: PDFAnnotation
     }
 
     private struct FileVersion: Equatable {
@@ -143,10 +229,14 @@ struct PDFCanvas: NSViewRepresentable {
     let document: PDFDocument
     let zoomPercent: Int
     let displayMode: PDFDisplayMode
-    let editRevision: Int
+    let layoutRevision: Int
+    let annotationRevision: Int
     let pageJump: PDFPageJump?
     let searchMatches: [PDFSearchMatch]
     let selectedMatchID: PDFSearchMatch.ID?
+    let selectionDismissal: UUID?
+    let onSelectionChange: (PDFSelection?) -> Void
+    let onCommentOpen: (String) -> Void
     @Binding var currentPage: Int
 
     func makeNSView(context: Context) -> DocumentView {
@@ -166,14 +256,20 @@ struct PDFCanvas: NSViewRepresentable {
         }
         let currentPage = $currentPage
         view.onPageChange = { currentPage.wrappedValue = $0 }
+        view.onSelectionChange = onSelectionChange
+        view.onCommentOpen = onCommentOpen
+        if view.selectionDismissal != selectionDismissal {
+            view.selectionDismissal = selectionDismissal
+            view.clearSelection()
+        }
         let modeChanged = view.displayMode != displayMode
-        let documentEdited = view.editRevision != editRevision
-        let destination = modeChanged || documentEdited ? view.currentDestination : nil
+        let layoutChanged = view.layoutRevision != layoutRevision
+        let destination = modeChanged || layoutChanged ? view.currentDestination : nil
         if modeChanged {
             view.displayMode = displayMode
         }
-        if documentEdited {
-            view.editRevision = editRevision
+        if layoutChanged {
+            view.layoutRevision = layoutRevision
             view.layoutDocumentView()
         }
         view.useOverlayScrollbars()
@@ -198,14 +294,23 @@ struct PDFCanvas: NSViewRepresentable {
         } else if let destination {
             view.goKeepingZoom(to: destination)
         }
+        if view.annotationRevision != annotationRevision {
+            view.annotationRevision = annotationRevision
+            for page in view.visiblePages { view.annotationsChanged(on: page) }
+        }
         view.highlight(searchMatches, selectedMatchID: selectedMatchID)
     }
 
     final class DocumentView: PDFView {
         var zoomPercent = 100
-        var editRevision = 0
+        var layoutRevision = 0
+        var annotationRevision = 0
         var handledJump: UUID?
+        var selectionDismissal: UUID?
         var onPageChange: ((Int) -> Void)?
+        var onSelectionChange: ((PDFSelection?) -> Void)?
+        var onCommentOpen: ((String) -> Void)?
+        private var selectionUpdateScheduled = false
         private lazy var searchHighlight = SearchHighlightView(pdfView: self)
         private weak var observedClipView: NSClipView?
 
@@ -213,6 +318,9 @@ struct PDFCanvas: NSViewRepresentable {
             super.init(frame: frame)
             NotificationCenter.default.addObserver(
                 self, selector: #selector(pageDidChange), name: .PDFViewPageChanged, object: self
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(selectionDidChange), name: .PDFViewSelectionChanged, object: self
             )
         }
 
@@ -226,6 +334,36 @@ struct PDFCanvas: NSViewRepresentable {
             updateScale()
             searchHighlight.frame = bounds
             searchHighlight.needsDisplay = true
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            if let page = page(for: point, nearest: false),
+               let note = page.annotation(at: convert(point, to: page)), note.type == "Text",
+               let contents = note.contents, !contents.isEmpty, let onCommentOpen {
+                clearSelection()
+                onCommentOpen(contents)
+            } else {
+                super.mouseDown(with: event)
+            }
+        }
+
+        override func cancelOperation(_ sender: Any?) {
+            if currentSelection != nil {
+                clearSelection()
+            } else {
+                super.cancelOperation(sender)
+            }
+        }
+
+        @objc private func selectionDidChange() {
+            guard !selectionUpdateScheduled else { return }
+            selectionUpdateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.selectionUpdateScheduled = false
+                self.onSelectionChange?(self.currentSelection)
+            }
         }
 
         func useOverlayScrollbars() {

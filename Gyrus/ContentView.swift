@@ -322,6 +322,9 @@ private struct DocumentReader: View {
     @State private var zoomPercent = 100
     @State private var currentPage = 1
     @State private var pageJump: PDFPageJump?
+    @State private var textSelection: PDFSelection?
+    @State private var selectionDismissal: UUID?
+    @State private var comment: PDFComment?
     @State private var outlineDisclosure: [IndexPath: Bool] = [:]
     @State private var folderNavigation = FolderNavigation()
     @State private var showsTwoPages = false
@@ -393,12 +396,7 @@ private struct DocumentReader: View {
                         }
                         .transition(.offset(x: -12).combined(with: .opacity))
                     }
-                    let searchIsVisible = showsSearch && isActive
-                    PDFCanvas(document: tab.document, zoomPercent: zoomPercent, displayMode: displayMode,
-                              editRevision: tab.editRevision, pageJump: pageJump,
-                              searchMatches: searchIsVisible ? search.matches : [],
-                              selectedMatchID: searchIsVisible ? search.selectedMatch?.id : nil,
-                              currentPage: $currentPage)
+                    readingPane
                     if showsSearch {
                         HStack(spacing: 0) {
                             Divider()
@@ -432,11 +430,65 @@ private struct DocumentReader: View {
                 .animation(sidebarAnimation, value: showsSearch)
             }
         }
+        .sheet(item: $comment) { comment in
+            PDFCommentSheet(comment: comment) { contents, selection in
+                tab.addComment(contents, to: selection)
+                dismissTextSelection()
+            }
+        }
         .onChange(of: documentFolder) { _, _ in folderNavigation = FolderNavigation() }
         .task(id: activeQuery) {
             guard let activeQuery else { return }
             await search.run(query: activeQuery, on: tab.searchIndex, pageCount: pageCount)
         }
+    }
+
+    private var readingPane: some View {
+        let searchIsVisible = showsSearch && isActive
+        return PDFCanvas(document: tab.document, zoomPercent: zoomPercent, displayMode: displayMode,
+                         layoutRevision: tab.layoutRevision, annotationRevision: tab.annotationRevision,
+                         pageJump: pageJump,
+                         searchMatches: searchIsVisible ? search.matches : [],
+                         selectedMatchID: searchIsVisible ? search.selectedMatch?.id : nil,
+                         selectionDismissal: selectionDismissal, onSelectionChange: updateTextSelection,
+                         onCommentOpen: { comment = PDFComment(content: .note($0)) }, currentPage: $currentPage)
+            .overlay(alignment: .bottom) {
+                if isActive, comment == nil, let textSelection {
+                    PDFTextSelectionToolbar(copy: tab.document.allowsCopying ? { copy(textSelection) } : nil,
+                                            canAnnotate: tab.canAnnotate,
+                                            applyMarkup: { markup in
+                                                tab.addMarkup(markup, to: textSelection)
+                                                dismissTextSelection()
+                                            },
+                                            comment: {
+                                                guard let selection = textSelection.copy() as? PDFSelection else { return }
+                                                comment = PDFComment(content: .draft(selection))
+                                            })
+                        .padding(.bottom, 18)
+                        .transition(.opacity)
+                }
+            }
+            .animation(sidebarAnimation, value: textSelection != nil)
+    }
+
+    private func updateTextSelection(_ selection: PDFSelection?) {
+        if let selection, let text = selection.string,
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            textSelection = selection
+        } else {
+            textSelection = nil
+        }
+    }
+
+    private func copy(_ selection: PDFSelection) {
+        guard tab.document.allowsCopying, let text = selection.string else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func dismissTextSelection() {
+        textSelection = nil
+        selectionDismissal = UUID()
     }
 
     @ViewBuilder
