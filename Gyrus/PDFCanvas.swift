@@ -124,6 +124,89 @@ final class OpenedPDF: Identifiable {
         return true
     }
 
+    @discardableResult
+    func editDrawings(on page: PDFPage, putting drawings: [PDFDrawing] = [],
+                      removing ids: Set<UUID> = []) -> Bool {
+        guard canAnnotate, page.document === document else { return false }
+        let annotations = page.annotations
+        let changedIDs = Set(drawings.map(\.id)).union(ids)
+        let originals = annotations.enumerated().compactMap { index, annotation -> (Int, PDFAnnotation, UUID)? in
+            guard let id = PDFDrawing.id(of: annotation), changedIDs.contains(id) else { return nil }
+            return (index, annotation, id)
+        }
+        let existing = Dictionary(originals.map { ($0.2, ($0.0, $0.1)) },
+                                  uniquingKeysWith: { first, _ in first })
+        var changes: [DrawingChange] = []
+        var nextIndex = annotations.count
+        for drawing in drawings {
+            let original = existing[drawing.id]
+            if let original, PDFDrawing.read(original.1) == drawing { continue }
+            guard let annotation = drawing.makeAnnotation(comment: original.flatMap({ PDFMarkup.commentText(in: $0.1) }))
+            else { return false }
+            changes.append(DrawingChange(index: original?.0 ?? nextIndex, before: original?.1, after: annotation))
+            if original == nil { nextIndex += 1 }
+        }
+        for (index, annotation, id) in originals where ids.contains(id) {
+            changes.append(DrawingChange(index: index, before: annotation, after: nil))
+        }
+        guard !changes.isEmpty else { return false }
+        perform(.drawingAnnotations(page, changes: changes))
+        return true
+    }
+
+    func changeDrawingLayer(on page: PDFPage, selected ids: Set<UUID>, direction: PDFDrawingLayer) {
+        guard canAnnotate, page.document === document, !ids.isEmpty else { return }
+        let slots = page.annotations.enumerated().filter { PDFDrawing.id(of: $0.element) != nil }
+        let original = slots.map(\.element)
+        var reordered = original
+        let selected: (PDFAnnotation) -> Bool = { annotation in
+            PDFDrawing.id(of: annotation).map(ids.contains) ?? false
+        }
+        switch direction {
+        case .back:
+            reordered = original.filter(selected) + original.filter { !selected($0) }
+        case .front:
+            reordered = original.filter { !selected($0) } + original.filter(selected)
+        case .backward:
+            for index in reordered.indices.dropFirst()
+            where selected(reordered[index]) && !selected(reordered[index - 1]) {
+                reordered.swapAt(index, index - 1)
+            }
+        case .forward:
+            for index in reordered.indices.dropLast().reversed()
+            where selected(reordered[index]) && !selected(reordered[index + 1]) {
+                reordered.swapAt(index, index + 1)
+            }
+        }
+        let changes = zip(slots, reordered).compactMap { slot, annotation in
+            slot.element === annotation ? nil : DrawingChange(index: slot.offset, before: slot.element, after: annotation)
+        }
+        if !changes.isEmpty { perform(.drawingAnnotations(page, changes: changes)) }
+    }
+
+    func addPageComment(_ text: String, to target: PDFCommentDraftTarget) -> PDFAnnotation? {
+        guard canAnnotate, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        switch target {
+        case .text(let selection):
+            return addComment(text, to: selection)
+        case .point(let page, let bounds):
+            guard page.document === document else { return nil }
+            let annotation = PDFAnnotation(bounds: bounds, forType: .text, withProperties: nil)
+            annotation.color = .systemYellow
+            annotation.contents = text
+            perform(.annotations(added: [PageAnnotation(page: page, annotation: annotation)], removed: []))
+            return annotation
+        case .drawing(let page, let id):
+            guard page.document === document,
+                  let index = page.annotations.firstIndex(where: { PDFDrawing.id(of: $0) == id }) else { return nil }
+            let original = page.annotations[index]
+            guard PDFMarkup.commentText(in: original) == nil,
+                  let annotation = PDFDrawing.read(original)?.makeAnnotation(comment: text) else { return nil }
+            perform(.drawingAnnotations(page, changes: [DrawingChange(index: index, before: original, after: annotation)]))
+            return annotation
+        }
+    }
+
     private func selectedLines(in selection: PDFSelection) -> [(PDFPage, [CGRect])] {
         var linesByPage: [PDFPage: [CGRect]] = [:]
         for line in selection.selectionsByLine() {
@@ -226,7 +309,37 @@ final class OpenedPDF: Identifiable {
                 item.page.addAnnotation(item.annotation)
             }
             annotationRevision += 1
+        case .drawingAnnotations(let page, let changes):
+            applyDrawingChanges(changes, on: page, undoing: undoing)
+            annotationRevision += 1
         }
+    }
+
+    private func applyDrawingChanges(_ changes: [DrawingChange], on page: PDFPage, undoing: Bool) {
+        guard let firstIndex = changes.map(\.index).min() else { return }
+        let current = page.annotations
+        let suffix = Array(current.dropFirst(firstIndex))
+        let removed = Set(changes.compactMap { undoing ? $0.after : $0.before }.map(ObjectIdentifier.init))
+        let inserted = changes.sorted { $0.index < $1.index }
+        // Appending is the PDFKit insertion API. Rebuild only the affected suffix in its original order.
+        var next = suffix.filter { !removed.contains(ObjectIdentifier($0)) }
+        var deletedBefore = 0
+        for change in inserted {
+            if let annotation = undoing ? change.before : change.after {
+                let offset = change.index - firstIndex - (undoing ? 0 : deletedBefore)
+                next.insert(annotation, at: min(offset, next.count))
+            } else if !undoing {
+                deletedBefore += 1
+            }
+        }
+        for annotation in suffix { page.removeAnnotation(annotation) }
+        for annotation in next { page.addAnnotation(annotation) }
+    }
+
+    private struct DrawingChange {
+        let index: Int
+        let before: PDFAnnotation?
+        let after: PDFAnnotation?
     }
 
     private struct Edit {
@@ -234,6 +347,7 @@ final class OpenedPDF: Identifiable {
             case rotation(page: PDFPage, before: Int, after: Int)
             case commentText([PDFAnnotation], before: [String], after: String)
             case annotations(added: [PageAnnotation], removed: [PageAnnotation])
+            case drawingAnnotations(PDFPage, changes: [DrawingChange])
         }
 
         let id = UUID()
@@ -288,6 +402,10 @@ struct PDFPageJump {
 
 struct PDFCanvas: NSViewRepresentable {
     let document: PDFDocument
+    let drawingTab: OpenedPDF
+    let drawingSession: PDFDrawingSession
+    let drawingBlockedByComment: Bool
+    let onDrawingComment: (PDFCommentDraftTarget) -> Void
     let zoomPercent: Int
     let displayMode: PDFDisplayMode
     let isActive: Bool
@@ -390,6 +508,9 @@ struct PDFCanvas: NSViewRepresentable {
             view.refreshHighlightColors(redrawAnnotations: annotationsChanged)
         }
         view.highlight(searchMatches, selectedMatchID: selectedMatchID)
+        view.updateDrawingOverlay(tab: drawingTab, session: drawingSession, active: isActive,
+                                  commentBlocked: drawingBlockedByComment, onComment: onDrawingComment,
+                                  onOpenComment: onCommentOpen)
         view.refreshCommentIndex()
         view.updateCommentPosition()
     }
@@ -429,6 +550,7 @@ struct PDFCanvas: NSViewRepresentable {
         private var commentPositionUpdateScheduled = false
         private var publishedCommentPosition: CGRect?
         private lazy var searchHighlight = SearchHighlightView(pdfView: self)
+        private lazy var drawingOverlay = PDFDrawingOverlay(pdfView: self)
         private weak var observedClipView: NSClipView?
         private var inputMonitor: Any?
 
@@ -513,7 +635,24 @@ struct PDFCanvas: NSViewRepresentable {
             restoreInitialPage()
             searchHighlight.frame = bounds
             searchHighlight.needsDisplay = true
+            if drawingOverlay.superview != nil { drawingOverlay.viewDidScrollOrLayout() }
             updateCommentPosition()
+        }
+
+        func updateDrawingOverlay(tab: OpenedPDF, session: PDFDrawingSession, active: Bool, commentBlocked: Bool,
+                                  onComment: @escaping (PDFCommentDraftTarget) -> Void,
+                                  onOpenComment: @escaping (PDFComment) -> Void) {
+            if active && session.enabled && tab.canAnnotate {
+                if drawingOverlay.superview == nil {
+                    drawingOverlay.frame = bounds
+                    addSubview(drawingOverlay, positioned: .above, relativeTo: nil)
+                }
+                observeScrollPosition(documentView?.enclosingScrollView?.contentView)
+            }
+            if drawingOverlay.superview != nil {
+                drawingOverlay.update(tab: tab, session: session, active: active, commentBlocked: commentBlocked,
+                                      onComment: onComment, onOpenComment: onOpenComment)
+            }
         }
 
         func restoreInitialPage() {
@@ -638,6 +777,7 @@ struct PDFCanvas: NSViewRepresentable {
 
         @objc private func visiblePagesDidChange() {
             refreshHighlightColors(redrawAnnotations: false)
+            if drawingOverlay.superview != nil { drawingOverlay.viewDidScrollOrLayout() }
             updateCommentPosition()
         }
 
@@ -698,7 +838,9 @@ struct PDFCanvas: NSViewRepresentable {
                 }
                 searchHighlight.needsDisplay = true
             }
-            observeScrollPosition(matches.isEmpty && commentAnchor == nil && !commentsMode ? nil : documentView?.enclosingScrollView?.contentView)
+            let needsScrollUpdates = !matches.isEmpty || commentAnchor != nil || commentsMode ||
+                (drawingOverlay.superview != nil && !drawingOverlay.isHidden)
+            observeScrollPosition(needsScrollUpdates ? documentView?.enclosingScrollView?.contentView : nil)
         }
 
         private func observeScrollPosition(_ clipView: NSClipView?) {
@@ -717,6 +859,7 @@ struct PDFCanvas: NSViewRepresentable {
 
         @objc private func scrollPositionDidChange() {
             searchHighlight.needsDisplay = true
+            if drawingOverlay.superview != nil { drawingOverlay.viewDidScrollOrLayout() }
             updateCommentPosition()
         }
 

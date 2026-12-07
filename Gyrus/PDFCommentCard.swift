@@ -12,9 +12,29 @@ struct PDFCommentAnchor {
     let regions: [Region]
 }
 
+enum PDFCommentDraftTarget {
+    case text(PDFSelection)
+    case point(PDFPage, CGRect)
+    case drawing(PDFPage, UUID)
+
+    var regions: [PDFCommentAnchor.Region] {
+        switch self {
+        case .text(let selection):
+            selection.pages.map { PDFCommentAnchor.Region(page: $0, bounds: selection.bounds(for: $0)) }
+        case .point(let page, let bounds):
+            [PDFCommentAnchor.Region(page: page, bounds: bounds)]
+        case .drawing(let page, let id):
+            page.annotations.compactMap { annotation in
+                guard PDFDrawing.read(annotation)?.id == id else { return nil }
+                return PDFCommentAnchor.Region(page: page, bounds: annotation.bounds)
+            }
+        }
+    }
+}
+
 struct PDFComment: Identifiable {
     enum Content {
-        case draft(PDFSelection)
+        case draft(PDFCommentDraftTarget)
         case note(PDFAnnotation)
     }
 
@@ -23,9 +43,8 @@ struct PDFComment: Identifiable {
 
     var id: UUID { anchor.id }
 
-    static func draft(_ selection: PDFSelection) -> Self {
-        let regions = selection.pages.map { PDFCommentAnchor.Region(page: $0, bounds: selection.bounds(for: $0)) }
-        return Self(anchor: PDFCommentAnchor(regions: regions), content: .draft(selection))
+    static func draft(_ target: PDFCommentDraftTarget) -> Self {
+        Self(anchor: PDFCommentAnchor(regions: target.regions), content: .draft(target))
     }
 
     static func note(_ annotation: PDFAnnotation, page: PDFPage, bounds: CGRect) -> Self {
@@ -38,7 +57,7 @@ struct PDFCommentCard: View {
     let comment: PDFComment
     let anchor: CGRect
     let viewport: CGSize
-    let submit: (String, PDFSelection) -> Void
+    let submit: (String, PDFCommentDraftTarget) -> Void
     let close: () -> Void
     let canEdit: Bool
     let updateNote: (String) -> Void

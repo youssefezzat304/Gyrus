@@ -146,6 +146,10 @@ struct PDFMarkup {
         annotation.value(forAnnotationKey: commentKey) as? String
     }
 
+    static func storeCommentText(_ text: String, on annotation: PDFAnnotation) -> Bool {
+        annotation.setValue(text, forAnnotationKey: commentKey)
+    }
+
     static func setCommentText(_ text: String, on annotation: PDFAnnotation) {
         if commentText(in: annotation) != nil {
             annotation.setValue(text, forAnnotationKey: commentKey)
@@ -160,7 +164,7 @@ struct PDFMarkup {
         let annotation = textAnnotation(.highlight, bounds: bounds, lines: lines)
         annotation.color = NSColor(srgbRed: 0.53, green: 0.64, blue: 0.78, alpha: 0.36)
         // A separate PDF dictionary entry keeps PDFKit from drawing its native note badge.
-        guard annotation.setValue(markdown, forAnnotationKey: commentKey) else { return nil }
+        guard storeCommentText(markdown, on: annotation) else { return nil }
         annotation.setValue("gyrus-comment/" + id, forAnnotationKey: .name)
         return annotation
     }
