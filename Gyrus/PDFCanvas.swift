@@ -91,24 +91,37 @@ final class OpenedPDF: Identifiable {
         }
     }
 
-    func addComment(_ contents: String, to selection: PDFSelection) {
-        let text = contents.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canAnnotate, !text.isEmpty,
-              let (page, lines) = selectedLines(in: selection).first,
-              let line = lines.first else { return }
-        let cropBox = page.bounds(for: .cropBox)
-        let size = min(20, cropBox.width, cropBox.height)
-        guard size > 0 else { return }
-        let trailing = line.maxX + 4
-        let x = trailing + size <= cropBox.maxX ? trailing : line.minX - size - 4
-        let bounds = CGRect(x: min(max(x, cropBox.minX), cropBox.maxX - size),
-                            y: min(max(line.midY - size / 2, cropBox.minY), cropBox.maxY - size),
-                            width: size, height: size)
-        let annotation = PDFAnnotation(bounds: bounds, forType: .text, withProperties: nil)
-        annotation.iconType = .comment
-        annotation.color = .systemYellow
-        annotation.contents = text
-        perform(.annotations(added: [PageAnnotation(page: page, annotation: annotation)], removed: []))
+    @discardableResult
+    func addComment(_ contents: String, to selection: PDFSelection) -> PDFAnnotation? {
+        guard canAnnotate, !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let commentID = UUID().uuidString
+        let added = selectedLines(in: selection).compactMap { page, lines in
+            PDFMarkup.makeComment(contents, lines: lines, id: commentID).map { PageAnnotation(page: page, annotation: $0) }
+        }
+        guard !added.isEmpty else { return nil }
+        perform(.annotations(added: added, removed: []))
+        return added.first?.annotation
+    }
+
+    func updateComment(_ annotation: PDFAnnotation, text: String) -> Bool {
+        guard canAnnotate, annotation.page?.document === document,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let before = PDFMarkup.commentText(in: annotation) ?? annotation.contents,
+              before != text else { return false }
+        let name = annotation.value(forAnnotationKey: .name) as? String
+        let targets: [PDFAnnotation]
+        if let name, name.hasPrefix("gyrus-comment/") {
+            targets = (0..<document.pageCount).flatMap { index in
+                (document.page(at: index)?.annotations ?? []).filter {
+                    $0.value(forAnnotationKey: .name) as? String == name && PDFMarkup.commentText(in: $0) != nil
+                }
+            }
+        } else {
+            targets = [annotation]
+        }
+        let previous = targets.map { PDFMarkup.commentText(in: $0) ?? $0.contents ?? "" }
+        perform(.commentText(targets, before: previous, after: text))
+        return true
     }
 
     private func selectedLines(in selection: PDFSelection) -> [(PDFPage, [CGRect])] {
@@ -200,6 +213,11 @@ final class OpenedPDF: Identifiable {
         case .rotation(let page, let before, let after):
             page.rotation = undoing ? before : after
             layoutRevision += 1
+        case .commentText(let targets, let before, let after):
+            for (index, annotation) in targets.enumerated() {
+                PDFMarkup.setCommentText(undoing ? before[index] : after, on: annotation)
+            }
+            annotationRevision += 1
         case .annotations(let added, let removed):
             for item in undoing ? added : removed {
                 item.page.removeAnnotation(item.annotation)
@@ -214,6 +232,7 @@ final class OpenedPDF: Identifiable {
     private struct Edit {
         enum Action {
             case rotation(page: PDFPage, before: Int, after: Int)
+            case commentText([PDFAnnotation], before: [String], after: String)
             case annotations(added: [PageAnnotation], removed: [PageAnnotation])
         }
 
@@ -276,8 +295,14 @@ struct PDFCanvas: NSViewRepresentable {
     let searchMatches: [PDFSearchMatch]
     let selectedMatchID: PDFSearchMatch.ID?
     let selectionDismissal: UUID?
+    let commentsMode: Bool
+    let toggleComments: () -> Void
+    let onCommentMarkers: ([CommentMarker]) -> Void
+    let commentAnchor: PDFCommentAnchor?
+    let emphasizedComment: CommentMarker?
     let onSelectionChange: (PDFSelection?) -> Void
-    let onCommentOpen: (String) -> Void
+    let onCommentOpen: (PDFComment) -> Void
+    let onCommentAnchorChange: (CGRect) -> Void
     @Binding var currentPage: Int
 
     func makeNSView(context: Context) -> DocumentView {
@@ -302,7 +327,13 @@ struct PDFCanvas: NSViewRepresentable {
         let currentPage = $currentPage
         view.onPageChange = { currentPage.wrappedValue = $0 }
         view.onSelectionChange = onSelectionChange
+        view.commentsMode = commentsMode
+        view.toggleComments = toggleComments
+        view.onCommentMarkers = onCommentMarkers
         view.onCommentOpen = onCommentOpen
+        view.onCommentAnchorChange = onCommentAnchorChange
+        view.commentAnchor = commentAnchor
+        view.emphasizeComment(emphasizedComment)
         if view.selectionDismissal != selectionDismissal {
             view.selectionDismissal = selectionDismissal
             view.clearSelection()
@@ -350,6 +381,7 @@ struct PDFCanvas: NSViewRepresentable {
             view.refreshHighlightColors(redrawAnnotations: annotationsChanged)
         }
         view.highlight(searchMatches, selectedMatchID: selectedMatchID)
+        view.updateCommentPosition()
     }
 
     final class DocumentView: PDFView {
@@ -362,8 +394,25 @@ struct PDFCanvas: NSViewRepresentable {
         var selectionDismissal: UUID?
         var onPageChange: ((Int) -> Void)?
         var onSelectionChange: ((PDFSelection?) -> Void)?
-        var onCommentOpen: ((String) -> Void)?
+        var commentsMode = false
+        var toggleComments: (() -> Void)?
+        var onCommentMarkers: (([CommentMarker]) -> Void)?
+        private var emphasizedComment: CommentMarker?
+        private var indexedDocument: PDFDocument?
+        private var indexedRevision: Int?
+        private var commentIndex: [CommentMarker] = []
+        private var publishedMarkers: [CommentMarker] = []
+        private var markerUpdateScheduled = false
+        var onCommentOpen: ((PDFComment) -> Void)?
+        var onCommentAnchorChange: ((CGRect) -> Void)?
+        var commentAnchor: PDFCommentAnchor? {
+            didSet {
+                if commentAnchor?.id != oldValue?.id { publishedCommentPosition = nil }
+            }
+        }
         private var selectionUpdateScheduled = false
+        private var commentPositionUpdateScheduled = false
+        private var publishedCommentPosition: CGRect?
         private lazy var searchHighlight = SearchHighlightView(pdfView: self)
         private weak var observedClipView: NSClipView?
 
@@ -378,6 +427,9 @@ struct PDFCanvas: NSViewRepresentable {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(visiblePagesDidChange), name: .PDFViewVisiblePagesChanged, object: self
             )
+            let commentClick = NSClickGestureRecognizer(target: self, action: #selector(openHighlightedComment(_:)))
+            commentClick.delaysPrimaryMouseButtonEvents = false
+            addGestureRecognizer(commentClick)
         }
 
         required init?(coder: NSCoder) {
@@ -391,6 +443,7 @@ struct PDFCanvas: NSViewRepresentable {
             restoreInitialPage()
             searchHighlight.frame = bounds
             searchHighlight.needsDisplay = true
+            updateCommentPosition()
         }
 
         func restoreInitialPage() {
@@ -404,11 +457,102 @@ struct PDFCanvas: NSViewRepresentable {
             let point = convert(event.locationInWindow, from: nil)
             if let page = page(for: point, nearest: false),
                let note = page.annotation(at: convert(point, to: page)), note.type == "Text",
-               let contents = note.contents, !contents.isEmpty, let onCommentOpen {
+               note.contents?.isEmpty == false, let onCommentOpen {
                 clearSelection()
-                onCommentOpen(contents)
+                onCommentOpen(.note(note, page: page, bounds: note.bounds))
             } else {
                 super.mouseDown(with: event)
+            }
+        }
+
+        @objc private func openHighlightedComment(_ click: NSClickGestureRecognizer) {
+            let location = click.location(in: self)
+            guard let page = page(for: location, nearest: false) else { return }
+            let point = convert(location, to: page)
+            for annotation in page.annotations.reversed() where annotation.bounds.contains(point) {
+                guard PDFMarkup.commentText(in: annotation) != nil else { continue }
+                let regions = PDFMarkup.quadRegions(of: annotation)
+                guard regions.contains(where: { $0.contains(point) }) else { continue }
+                clearSelection()
+                let bounds = regions.reduce(CGRect.null) { $0.union($1) }
+                onCommentOpen?(.note(annotation, page: page, bounds: bounds))
+                return
+            }
+        }
+
+        func emphasizeComment(_ marker: CommentMarker?) {
+            guard emphasizedComment != marker else { return }
+            emphasizedComment = marker
+            highlightedSelections = marker.map { marker in
+                marker.textBounds.compactMap { bounds in
+                    let selection = marker.page.selection(for: bounds)
+                    selection?.color = NSColor.systemTeal.withAlphaComponent(0.28)
+                    return selection
+                }
+            } ?? []
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            let menu = super.menu(for: event)?.copy() as? NSMenu ?? NSMenu()
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            let item = NSMenuItem(title: commentsMode ? "Hide Comments" : "View Comments",
+                                  action: #selector(toggleCommentMenu), keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+            return menu
+        }
+
+        @objc private func toggleCommentMenu() { toggleComments?() }
+
+        private func refreshCommentMarkers() {
+            guard commentsMode, !markerUpdateScheduled else { return }
+            markerUpdateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.markerUpdateScheduled = false
+                guard self.commentsMode, let document = self.document else { return }
+                if self.indexedDocument !== document || self.indexedRevision != self.annotationRevision {
+                    self.indexedDocument = document
+                    self.indexedRevision = self.annotationRevision
+                    self.commentIndex = CommentMarker.index(document)
+                }
+                let visible = self.visiblePages
+                let markers = self.commentIndex.compactMap { marker -> CommentMarker? in
+                    guard visible.contains(marker.page) else { return nil }
+                    let rect = self.convert(marker.bounds, from: marker.page).intersection(self.bounds)
+                    guard !rect.isEmpty else { return nil }
+                    var positioned = marker
+                    positioned.y = self.isFlipped ? rect.midY - self.bounds.minY : self.bounds.maxY - rect.midY
+                    return positioned
+                }
+                if markers != self.publishedMarkers {
+                    self.publishedMarkers = markers
+                    self.onCommentMarkers?(markers)
+                }
+            }
+        }
+
+        func updateCommentPosition() {
+            refreshCommentMarkers()
+            guard commentAnchor != nil, !commentPositionUpdateScheduled else { return }
+            commentPositionUpdateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.commentPositionUpdateScheduled = false
+                guard let anchor = self.commentAnchor else { return }
+                let visible = self.visiblePages
+                for region in anchor.regions where visible.contains(region.page) {
+                    let rect = self.convert(region.bounds, from: region.page).intersection(self.bounds)
+                    guard !rect.isEmpty else { continue }
+                    let top = self.isFlipped ? rect.minY - self.bounds.minY : self.bounds.maxY - rect.maxY
+                    let position = CGRect(x: rect.minX - self.bounds.minX, y: top,
+                                          width: rect.width, height: rect.height)
+                    if self.publishedCommentPosition != position {
+                        self.publishedCommentPosition = position
+                        self.onCommentAnchorChange?(position)
+                    }
+                    break
+                }
             }
         }
 
@@ -432,6 +576,7 @@ struct PDFCanvas: NSViewRepresentable {
 
         @objc private func visiblePagesDidChange() {
             refreshHighlightColors(redrawAnnotations: false)
+            updateCommentPosition()
         }
 
         func refreshHighlightColors(redrawAnnotations: Bool) {
@@ -484,15 +629,14 @@ struct PDFCanvas: NSViewRepresentable {
             searchHighlight.selectedMatchID = selectedMatchID
             if matches.isEmpty {
                 searchHighlight.removeFromSuperview()
-                observeScrollPosition(nil)
             } else {
                 if searchHighlight.superview == nil {
                     searchHighlight.frame = bounds
                     addSubview(searchHighlight, positioned: .above, relativeTo: nil)
                 }
-                observeScrollPosition(documentView?.enclosingScrollView?.contentView)
                 searchHighlight.needsDisplay = true
             }
+            observeScrollPosition(matches.isEmpty && commentAnchor == nil && !commentsMode ? nil : documentView?.enclosingScrollView?.contentView)
         }
 
         private func observeScrollPosition(_ clipView: NSClipView?) {
@@ -511,6 +655,7 @@ struct PDFCanvas: NSViewRepresentable {
 
         @objc private func scrollPositionDidChange() {
             searchHighlight.needsDisplay = true
+            updateCommentPosition()
         }
 
         @objc private func pageDidChange() {

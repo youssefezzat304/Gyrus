@@ -120,14 +120,7 @@ struct PDFMarkup {
                 annotation.add(path)
             }
         } else {
-            annotation = PDFAnnotation(bounds: bounds, forType: kind.subtype, withProperties: nil)
-            annotation.quadrilateralPoints = lines.flatMap { line in
-                let rect = line.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
-                return [
-                    NSPoint(x: rect.minX, y: rect.maxY), NSPoint(x: rect.maxX, y: rect.maxY),
-                    NSPoint(x: rect.minX, y: rect.minY), NSPoint(x: rect.maxX, y: rect.minY)
-                ].map(NSValue.init(point:))
-            }
+            annotation = textAnnotation(kind.subtype, bounds: bounds, lines: lines)
         }
         annotation.color = kind == .highlight ? style.color.highlightColor(dark: dark) : style.color.baseColor
         let name = [namePrefix, kind.identifier, style.color.rawValue, style.stroke.rawValue, UUID().uuidString]
@@ -142,9 +135,46 @@ struct PDFMarkup {
     }
 
     static func hasComment(_ annotation: PDFAnnotation) -> Bool {
-        [annotation.contents, annotation.popup?.contents].contains {
+        [commentText(in: annotation), annotation.contents, annotation.popup?.contents].contains {
             $0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         }
+    }
+
+    private static let commentKey = PDFAnnotationKey(rawValue: "/GyrusComment")
+
+    static func commentText(in annotation: PDFAnnotation) -> String? {
+        annotation.value(forAnnotationKey: commentKey) as? String
+    }
+
+    static func setCommentText(_ text: String, on annotation: PDFAnnotation) {
+        if commentText(in: annotation) != nil {
+            annotation.setValue(text, forAnnotationKey: commentKey)
+        } else {
+            annotation.contents = text
+        }
+    }
+
+    static func makeComment(_ markdown: String, lines: [CGRect], id: String) -> PDFAnnotation? {
+        guard let first = lines.first else { return nil }
+        let bounds = lines.dropFirst().reduce(first) { $0.union($1) }
+        let annotation = textAnnotation(.highlight, bounds: bounds, lines: lines)
+        annotation.color = NSColor(srgbRed: 0.53, green: 0.64, blue: 0.78, alpha: 0.36)
+        // A separate PDF dictionary entry keeps PDFKit from drawing its native note badge.
+        guard annotation.setValue(markdown, forAnnotationKey: commentKey) else { return nil }
+        annotation.setValue("gyrus-comment/" + id, forAnnotationKey: .name)
+        return annotation
+    }
+
+    private static func textAnnotation(_ type: PDFAnnotationSubtype, bounds: CGRect, lines: [CGRect]) -> PDFAnnotation {
+        let annotation = PDFAnnotation(bounds: bounds, forType: type, withProperties: nil)
+        annotation.quadrilateralPoints = lines.flatMap { line in
+            let rect = line.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+            return [
+                NSPoint(x: rect.minX, y: rect.maxY), NSPoint(x: rect.maxX, y: rect.maxY),
+                NSPoint(x: rect.minX, y: rect.minY), NSPoint(x: rect.maxX, y: rect.minY)
+            ].map(NSValue.init(point:))
+        }
+        return annotation
     }
 
     func overlaps(_ lines: [CGRect]) -> Bool {
@@ -171,7 +201,7 @@ struct PDFMarkup {
         return (kind, PDFMarkupStyle(color: color, stroke: stroke))
     }
 
-    private static func quadRegions(of annotation: PDFAnnotation) -> [CGRect] {
+    static func quadRegions(of annotation: PDFAnnotation) -> [CGRect] {
         let points = (annotation.quadrilateralPoints ?? []).map(\.pointValue)
         guard !points.isEmpty, points.count.isMultiple(of: 4) else { return [annotation.bounds] }
         return stride(from: 0, to: points.count, by: 4).map { offset in
