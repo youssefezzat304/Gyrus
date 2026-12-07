@@ -165,6 +165,7 @@ final class PDFDrawingOverlay: NSView {
             let y = max(area.minY, point.y - size.height)
             let drawing = PDFDrawing(kind: .text, style: session.style(for: .text),
                                      points: [CGPoint(x: x, y: y), CGPoint(x: x + size.width, y: y + size.height)])
+            session.textDraft = ""
             session.textEdit = .init(page: page, drawing: drawing, isNew: true)
         case .eraser:
             let hits = hits(on: page).filter {
@@ -207,6 +208,7 @@ final class PDFDrawingOverlay: NSView {
             }
             if event.clickCount == 2, hit.drawing.kind == .text {
                 session.select([hit.drawing], on: page)
+                session.textDraft = hit.drawing.text
                 session.textEdit = .init(page: page, drawing: hit.drawing, isNew: false)
                 return
             }

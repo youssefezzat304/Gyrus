@@ -8,44 +8,17 @@ struct PDFDrawingInspector: View {
         return "\(name) Style"
     }
 
-    private var preferredHeight: CGFloat {
-        switch kind {
-        case .arrow: 630
-        case .rectangle, .diamond, .line: 580
-        case .ellipse: 520
-        case .pen, .text: 395
-        case .highlighter: 340
-        }
-    }
-
     let style: PDFDrawing.Style
-    let viewport: CGSize
     let canArrange: Bool
-    @Binding var savedOrigin: CGPoint?
     let changeStyle: (PDFDrawing.Style) -> Void
     let arrange: (PDFDrawingLayer) -> Void
-    @GestureState private var translation = CGSize.zero
     @State private var opacityDraft: Double?
 
     var body: some View {
-        let size = CGSize(width: min(250, max(1, viewport.width - 24)),
-                          height: min(preferredHeight, max(1, viewport.height - 24)))
-        let origin = savedOrigin ?? CGPoint(x: viewport.width - size.width - 12, y: 12)
-        let position = constrained(origin, movedBy: translation, size: size)
-        VStack(spacing: 0) {
-            HStack {
-                Text(title).font(.headline)
-                Spacer()
-                Image(systemName: "line.3.horizontal")
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-            }
-            .padding(12)
-            .contentShape(Rectangle())
-            .pointerStyle(translation == .zero ? .grabIdle : .grabActive)
-            .gesture(DragGesture(coordinateSpace: .global)
-                .updating($translation) { value, state, _ in state = value.translation }
-                .onEnded { value in savedOrigin = constrained(origin, movedBy: value.translation, size: size) })
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(.headline)
+                .padding(12)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
@@ -64,15 +37,9 @@ struct PDFDrawingInspector: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(width: size.width, height: size.height)
-        .background(.regularMaterial, in: .rect(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.13)).allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.23), radius: 8, y: 3)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
-        .position(x: position.x + size.width / 2, y: position.y + size.height / 2)
     }
 
     private var strokeControls: some View {
@@ -176,11 +143,6 @@ struct PDFDrawingInspector: View {
         }
     }
 
-    private func constrained(_ origin: CGPoint, movedBy shift: CGSize, size: CGSize) -> CGPoint {
-        CGPoint(x: min(max(12, origin.x + shift.width), max(12, viewport.width - size.width - 12)),
-                y: min(max(12, origin.y + shift.height), max(12, viewport.height - size.height - 12)))
-    }
-
     private var opacityControl: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text("Opacity").font(.subheadline.weight(.medium))
@@ -212,7 +174,7 @@ struct PDFDrawingInspector: View {
         let presets: [PDFMarkupColor?] = isFill ? [nil, .pink, .green, .blue, .yellow] : [nil, .red, .green, .blue, .orange]
         return VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.subheadline.weight(.medium))
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 ForEach(presets, id: \.self) { color in
                     let selected = custom == nil && color == current
                     let name = color?.rawValue.capitalized ?? (isFill ? "Transparent" : "Black")

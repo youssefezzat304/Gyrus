@@ -75,7 +75,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
         var isInk: Bool { self == .pen || self == .highlighter }
         var isShape: Bool { self == .rectangle || self == .ellipse || self == .diamond }
         var hasFill: Bool { isShape || self == .line || self == .pen }
-        var hasInspector: Bool { self != .highlighter }
+        var usesStyledAppearance: Bool { self != .highlighter }
         var supportsRoundedEdges: Bool { self == .rectangle || self == .diamond || self == .line }
 
         var subtype: PDFAnnotationSubtype {
@@ -262,7 +262,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
               let data = try? JSONEncoder().encode(self),
               let metadata = String(data: data, encoding: .utf8) else { return nil }
         let annotation: PDFAnnotation
-        if kind.hasInspector {
+        if kind.usesStyledAppearance {
             annotation = StyledDrawingAnnotation(drawing: self)
         } else {
             annotation = PDFAnnotation(bounds: annotationBounds, forType: kind.subtype, withProperties: nil)
@@ -574,15 +574,17 @@ final class PDFDrawingSession {
     var tool: PDFDrawingTool = .select
     var keepTool = false
     var styles: [PDFDrawing.Kind: PDFDrawing.Style] = [:]
+    private(set) var lastStyleKind: PDFDrawing.Kind = .pen
     var selectedPage: PDFPage?
     var selection: [PDFDrawing] = []
     var textEdit: TextEdit?
+    var textDraft = ""
     var textFrame: CGRect?
     var focusCanvas = UUID()
 
     var inspectorKind: PDFDrawing.Kind? {
-        if let kind = tool.kind, kind.hasInspector { return kind }
-        guard let kind = selection.first?.kind, kind.hasInspector,
+        if let kind = tool.kind { return kind }
+        guard let kind = selection.first?.kind,
               selection.allSatisfy({ $0.kind == kind }) else { return nil }
         return kind
     }
@@ -599,6 +601,7 @@ final class PDFDrawingSession {
 
     func choose(_ next: PDFDrawingTool) {
         if next != .select { select([], on: nil) }
+        if let kind = next.kind { lastStyleKind = kind }
         tool = next
         focusCanvas = UUID()
     }
@@ -606,7 +609,6 @@ final class PDFDrawingSession {
     func close() {
         enabled = false
         tool = .select
-        textEdit = nil
         select([], on: nil)
     }
 

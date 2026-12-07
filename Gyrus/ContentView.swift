@@ -337,7 +337,6 @@ private struct DocumentReader: View {
     @State private var commentPosition: CGRect?
     @State private var commentDraft = ""
     @State private var drawing = PDFDrawingSession()
-    @State private var drawingInspectorOrigin: CGPoint?
     @State private var folderNavigation = FolderNavigation()
     @State private var searchQuery = ""
     @State private var search = DocumentSearch()
@@ -346,7 +345,7 @@ private struct DocumentReader: View {
     private var pageCount: Int { tab.document.pageCount }
     private var query: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var activeQuery: String? { isActive && tab.readingState.showsSearch ? query : nil }
-    private var commentsMode: Bool { tab.readingState.sidebar.isSelected(.comments) }
+    private var commentsMode: Bool { !drawing.enabled && tab.readingState.sidebar.isSelected(.comments) }
     private var sidebarAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
     private var documentFolder: URL { tab.recentFile.url.deletingLastPathComponent() }
 
@@ -364,7 +363,10 @@ private struct DocumentReader: View {
             ReaderToolbar(pageCount: pageCount, currentPage: tab.readingState.page, zoomPercent: $tab.readingState.zoomPercent,
                           showsTwoPages: $tab.readingState.showsTwoPages, scrollsContinuously: $tab.readingState.scrollsContinuously,
                           showsSearch: $tab.readingState.showsSearch, searchQuery: $searchQuery, isSearchFocused: $isSearchFocused,
-                          jumpToPage: { pageJump = PDFPageJump(target: .page($0)) },
+                          jumpToPage: {
+                              drawing.close()
+                              pageJump = PDFPageJump(target: .page($0))
+                          },
                           rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90),
                           nextMatch: {
                               if let match = search.adjacent(by: 1) { jumpToMatch(match) }
@@ -393,7 +395,14 @@ private struct DocumentReader: View {
             }
         }
         .onChange(of: isActive) { _, active in
-            if !active { drawing.select([], on: nil) }
+            if !active { drawing.close() }
+        }
+        .onChange(of: tab.readingState.sidebar) { _, _ in drawing.close() }
+        .onChange(of: tab.readingState.showsSearch) { _, visible in
+            if visible { drawing.close() }
+        }
+        .onChange(of: isSearchFocused) { _, focused in
+            if focused { drawing.close() }
         }
         .onChange(of: documentFolder) { _, _ in folderNavigation = FolderNavigation() }
         .task(id: activeQuery) {
@@ -407,13 +416,15 @@ private struct DocumentReader: View {
             let sidebarWidth = geometry.size.width * 0.2
             let railWidth = ReaderSidebarLayout.railWidth
             let layout = tab.readingState.sidebar
-            let showsSidebar = layout.isExpanded
-            let dropArea = CGRect(x: railWidth, y: 0, width: sidebarWidth - railWidth,
+            let showsSidebar = drawing.enabled || layout.isExpanded
+            let leadingSidebarWidth = drawing.enabled ? max(sidebarWidth, railWidth + 246) : sidebarWidth
+            let dropArea = CGRect(x: railWidth, y: 0, width: leadingSidebarWidth - railWidth,
                                   height: geometry.size.height)
             HStack(spacing: 0) {
                 HStack(spacing: 0) {
                     SidebarRail(layout: $tab.readingState.sidebar, drag: { sidebarDrag($0, in: dropArea) },
-                                isAnnotating: drawing.enabled, toggleAnnotations: annotationAction)
+                                isAnnotating: drawing.enabled, toggleAnnotations: annotationAction,
+                                leaveAnnotations: drawing.close)
                     Divider()
                 }
                 .background(Color(nsColor: .controlBackgroundColor))
@@ -423,6 +434,8 @@ private struct DocumentReader: View {
                         Group {
                             if !isActive {
                                 Color.clear
+                            } else if drawing.enabled {
+                                drawingInspector
                             } else if let bottom = layout.bottom {
                                 VSplitView {
                                     sidebarPanel(layout.top)
@@ -436,7 +449,7 @@ private struct DocumentReader: View {
                                 sidebarPanel(layout.top)
                             }
                         }
-                        .frame(width: max(0, sidebarWidth - railWidth - 1))
+                        .frame(width: max(0, leadingSidebarWidth - railWidth - 1))
                         Divider()
                     }
                     .transition(.offset(x: -12).combined(with: .opacity))
@@ -454,7 +467,7 @@ private struct DocumentReader: View {
             }
             .clipped()
             .overlay(alignment: .bottom) {
-                let leadingWidth = showsSidebar ? sidebarWidth : railWidth + 1
+                let leadingWidth = showsSidebar ? leadingSidebarWidth : railWidth + 1
                 let trailingWidth = tab.readingState.showsSearch ? sidebarWidth + 1 : 0
                 selectionToolbar
                     .offset(x: (leadingWidth - trailingWidth) / 2)
@@ -468,20 +481,28 @@ private struct DocumentReader: View {
                 }
             }
             .coordinateSpace(.named("Reader panes"))
-            .overlay {
-                if let kind = drawing.inspectorKind, isActive, drawing.enabled, tab.canAnnotate {
-                    PDFDrawingInspector(kind: kind, style: drawing.selection.first?.style ?? drawing.style(for: kind),
-                                        viewport: geometry.size, canArrange: drawing.selectedPage != nil,
-                                        savedOrigin: $drawingInspectorOrigin,
-                                        changeStyle: { changeDrawingStyle($0, kind: kind) },
-                                        arrange: changeDrawingLayer)
-                        .id(kind)
-                        .disabled(isCommentDraftOpen || drawing.textEdit != nil)
-                }
-            }
             .animation(sidebarAnimation, value: showsSidebar)
             .animation(sidebarAnimation, value: tab.readingState.showsSearch)
             .animation(sidebarAnimation, value: textSelection != nil)
+        }
+    }
+
+    @ViewBuilder
+    private var drawingInspector: some View {
+        let defaultKind = drawing.tool == .select && drawing.selection.isEmpty ? drawing.lastStyleKind : nil
+        if let kind = drawing.inspectorKind ?? defaultKind {
+            PDFDrawingInspector(kind: kind, style: drawing.selection.first?.style ?? drawing.style(for: kind),
+                                canArrange: drawing.selectedPage != nil,
+                                changeStyle: { changeDrawingStyle($0, kind: kind) },
+                                arrange: changeDrawingLayer)
+                .id(kind)
+                .disabled(isCommentDraftOpen || drawing.textEdit != nil)
+        } else {
+            Text("Choose a drawing tool or select an annotation to edit its style.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(12)
         }
     }
 
@@ -515,10 +536,10 @@ private struct DocumentReader: View {
                          onCommentAnchorChange: { commentPosition = $0 }, currentPage: currentPage)
         return canvas
             .overlay {
-                if isActive, let edit = drawing.textEdit, let frame = drawing.textFrame {
+                if isActive, drawing.enabled, let edit = drawing.textEdit, let frame = drawing.textFrame {
                     GeometryReader { geometry in
                         PDFDrawingTextEditor(edit: edit, frame: frame, viewport: geometry.size,
-                                             cancel: closeDrawingTextEditor, save: saveDrawingText)
+                                             cancel: closeDrawingTextEditor, save: saveDrawingText, text: $drawing.textDraft)
                             .id(edit.id)
                     }
                 }
@@ -544,7 +565,7 @@ private struct DocumentReader: View {
 
     private var annotationTools: PDFDrawingToolbar? {
         guard isActive, drawing.enabled, tab.canAnnotate else { return nil }
-        return PDFDrawingToolbar(session: drawing, changeStyle: changeDrawingStyle,
+        return PDFDrawingToolbar(session: drawing,
                                  duplicate: duplicateDrawingSelection, delete: deleteDrawingSelection,
                                  addComment: commentOnDrawingSelection,
                                  isDisabled: isCommentDraftOpen || drawing.textEdit != nil)
@@ -576,7 +597,11 @@ private struct DocumentReader: View {
     }
 
     private func toggleCommentsMode() {
-        tab.readingState.sidebar.select(.comments)
+        let wasAnnotating = drawing.enabled
+        drawing.close()
+        if !wasAnnotating || !tab.readingState.sidebar.isSelected(.comments) {
+            tab.readingState.sidebar.select(.comments)
+        }
     }
 
     private var isCommentDraftOpen: Bool {
@@ -585,7 +610,7 @@ private struct DocumentReader: View {
     }
 
     private var annotationAction: (() -> Void)? {
-        guard tab.canAnnotate, drawing.textEdit == nil else { return nil }
+        guard tab.canAnnotate, !drawing.enabled || drawing.textEdit == nil else { return nil }
         return { toggleAnnotations() }
     }
 
@@ -673,6 +698,7 @@ private struct DocumentReader: View {
 
     private func closeDrawingTextEditor() {
         drawing.textEdit = nil
+        drawing.textDraft = ""
         drawing.textFrame = nil
         drawing.focusCanvas = UUID()
     }
@@ -771,6 +797,7 @@ private struct DocumentReader: View {
             .updating($sidebarDragLocation) { value, location, _ in location = value.location }
             .onEnded { value in
                 guard dropArea.contains(value.location) else { return }
+                drawing.close()
                 tab.readingState.sidebar.place(panel, onTop: value.location.y < dropArea.midY)
             }
     }
@@ -799,6 +826,7 @@ private struct DocumentReader: View {
     }
 
     private func jumpToMatch(_ match: PDFSearchMatch) {
+        drawing.close()
         search.select(match)
         pageJump = PDFPageJump(target: .searchMatch(match))
     }
@@ -1284,6 +1312,7 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
     let drag: (SidebarPanel) -> PanelDrag
     let isAnnotating: Bool
     let toggleAnnotations: (() -> Void)?
+    let leaveAnnotations: () -> Void
 
     var body: some View {
         VStack(spacing: 6) {
@@ -1291,17 +1320,18 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
                 button(for: panel)
                     .highPriorityGesture(drag(panel))
                     .contextMenu {
-                        Button("Place at Top") { layout.place(panel, onTop: true) }
-                        Button("Place at Bottom") { layout.place(panel, onTop: false) }
+                        Button("Place at Top") { place(panel, onTop: true) }
+                        Button("Place at Bottom") { place(panel, onTop: false) }
                         if panel == .files {
                             Button(layout.isSplit ? "Unsplit Sidebar" : "Split Sidebar") {
+                                leaveAnnotations()
                                 layout.toggleFilesSplit()
                             }
                         }
                     }
-                    .accessibilityAction(named: Text("Place at Top")) { layout.place(panel, onTop: true) }
-                    .accessibilityAction(named: Text("Place at Bottom")) { layout.place(panel, onTop: false) }
-                    .help(layout.isSelected(panel) ? "Hide \(panel.rawValue)" : "Show \(panel.rawValue)")
+                    .accessibilityAction(named: Text("Place at Top")) { place(panel, onTop: true) }
+                    .accessibilityAction(named: Text("Place at Bottom")) { place(panel, onTop: false) }
+                    .help(!isAnnotating && layout.isSelected(panel) ? "Hide \(panel.rawValue)" : "Show \(panel.rawValue)")
             }
             Divider().frame(width: 24)
             ReaderButton("Annotate", symbol: "pencil.and.outline", isSelected: isAnnotating,
@@ -1315,10 +1345,16 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
         .accessibilityLabel("Sidebar views")
     }
 
+    private func place(_ panel: SidebarPanel, onTop: Bool) {
+        leaveAnnotations()
+        layout.place(panel, onTop: onTop)
+    }
+
     private func button(for panel: SidebarPanel) -> some View {
-        let isSelected = layout.isSelected(panel)
+        let isSelected = !isAnnotating && layout.isSelected(panel)
         return Button {
-            layout.select(panel)
+            leaveAnnotations()
+            if !isAnnotating || !layout.isSelected(panel) { layout.select(panel) }
         } label: {
             Image(systemName: panel.symbol)
                 .font(.system(size: 16, weight: .medium))
