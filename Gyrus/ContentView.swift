@@ -607,11 +607,9 @@ private struct DocumentReader: View {
         return canvas
             .overlay {
                 if isActive, drawing.enabled, let edit = drawing.textEdit, let frame = drawing.textFrame {
-                    GeometryReader { geometry in
-                        PDFDrawingTextEditor(edit: edit, frame: frame, viewport: geometry.size,
-                                             cancel: closeDrawingTextEditor, save: saveDrawingText, text: $drawing.textDraft)
-                            .id(edit.id)
-                    }
+                    PDFDrawingTextEditor(edit: edit, frame: frame, scale: drawing.textScale,
+                                         cancel: closeDrawingTextEditor, save: saveDrawingText, text: $drawing.textDraft)
+                        .id(edit.id)
                 }
             }
             .overlay {
@@ -759,6 +757,12 @@ private struct DocumentReader: View {
         guard let edit = drawing.textEdit else { return }
         var updated = edit.drawing
         updated.text = text
+        if edit.isNew || updated.text != edit.drawing.text {
+            let bounds = updated.bounds
+            let size = updated.inlineTextSize(text, growsHorizontally: edit.isNew)
+            updated.points = [CGPoint(x: bounds.minX, y: bounds.maxY - size.height),
+                              CGPoint(x: bounds.minX + size.width, y: bounds.maxY)]
+        }
         if tab.editDrawings(on: edit.page, putting: [updated]) || updated == edit.drawing {
             drawing.finishPlacement(of: .text)
             if drawing.tool == .select { drawing.select([updated], on: edit.page) }

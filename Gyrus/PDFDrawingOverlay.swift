@@ -164,9 +164,9 @@ final class PDFDrawingOverlay: NSView {
             onComment?(target)
         case .text:
             let area = page.bounds(for: pdfView.displayBox)
-            let size = CGSize(width: min(180, area.width), height: min(52, area.height))
-            let x = min(point.x, area.maxX - size.width)
-            let y = max(area.minY, point.y - size.height)
+            let size = CGSize(width: max(1, area.maxX - point.x), height: min(24, area.height))
+            let x = point.x
+            let y = point.y - size.height
             let drawing = PDFDrawing(kind: .text, style: session.style(for: .text),
                                      points: [CGPoint(x: x, y: y), CGPoint(x: x + size.width, y: y + size.height)])
             session.textDraft = ""
@@ -486,9 +486,11 @@ final class PDFDrawingOverlay: NSView {
         let frame = CGRect(x: rect.minX - bounds.minX,
                            y: isFlipped ? rect.minY - bounds.minY : bounds.maxY - rect.maxY,
                            width: rect.width, height: rect.height)
-        if frame != session.textFrame {
+        let scale = pdfView.scaleFactor
+        if frame != session.textFrame || scale != session.textScale {
             DispatchQueue.main.async { [weak session] in
-                guard session?.textEdit?.id == edit.id, session?.textFrame != frame else { return }
+                guard session?.textEdit?.id == edit.id else { return }
+                session?.textScale = scale
                 session?.textFrame = frame
             }
         }
@@ -589,7 +591,8 @@ final class PDFDrawingOverlay: NSView {
             context.saveGState()
             context.clip(to: pageFrame)
             context.concatenate(pageTransform(for: page))
-            for hit in hits(on: page) where tab.isVectorDisplayed(hit.annotation) {
+            let editingID = acceptsDrawingInput ? session.textEdit?.drawing.id : nil
+            for hit in hits(on: page) where tab.isVectorDisplayed(hit.annotation) && hit.drawing.id != editingID {
                 hit.drawing.drawAppearance(in: context)
             }
             context.restoreGState()
@@ -612,7 +615,7 @@ final class PDFDrawingOverlay: NSView {
             drawPreview(PDFDrawing(kind: .line, style: session.style(for: .line), points: pending.points),
                         on: pending.page, in: context)
         }
-        if let page = session.selectedPage, pdfView.visiblePages.contains(page) {
+        if session.textEdit == nil, let page = session.selectedPage, pdfView.visiblePages.contains(page) {
             let preview = gesture?.page === page ? gesture?.preview ?? [] : []
             let drawings = preview.isEmpty ? session.selection : preview
             for drawing in drawings { outline(drawing.bounds, on: page, color: .systemTeal, in: context) }

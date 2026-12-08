@@ -310,6 +310,19 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
         return next
     }
 
+    func inlineTextSize(_ text: String, growsHorizontally: Bool) -> CGSize {
+        let attributes: [NSAttributedString.Key: Any] = [.font: style.font]
+        let sample = text.isEmpty ? " " : text
+        let longestLine = sample.components(separatedBy: .newlines)
+            .map { ($0 as NSString).size(withAttributes: attributes).width }.max() ?? 0
+        let width = growsHorizontally ? min(bounds.width, max(8, ceil(longestLine) + 6)) : bounds.width
+        let measured = (sample as NSString).boundingRect(
+            with: CGSize(width: max(1, width - 4), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes
+        )
+        return CGSize(width: width, height: max(style.fontSize + 6, ceil(measured.height) + 6))
+    }
+
     func resized(from original: CGRect, to target: CGRect) -> Self {
         var next = self
         next.points = points.map {
@@ -580,6 +593,7 @@ final class PDFDrawingSession {
     var textEdit: TextEdit?
     var textDraft = ""
     var textFrame: CGRect?
+    var textScale: CGFloat = 1
     var focusCanvas = UUID()
 
     var inspectorKind: PDFDrawing.Kind? {
