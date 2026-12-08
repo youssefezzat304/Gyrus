@@ -251,6 +251,32 @@ try MainActor.assumeIsolated {
           "A custom divider ratio must survive switching to a single PDF and back")
     print("PASS: 50/50 and manually resized group ratios survive standalone PDF round trips")
     print("PASS: atomic group ordering, protected adjacency, standalone selection and split-group return")
+    let theme = TabThemeProbe()
+    let themeTabs = TabSlideProbe(tabs: grouped)
+    let themeHost = try render(TabThemeHarness(probe: themeTabs, theme: theme, groupIDs: splitDocuments.map(\.id)),
+                              size: CGSize(width: 960, height: 40), name: "group-theme-initial-dark")
+    func captureGroupTheme(_ name: String) throws -> NSColor {
+        themeHost.layoutSubtreeIfNeeded()
+        let bitmap = themeHost.bitmapImageRepForCachingDisplay(in: themeHost.bounds)!
+        themeHost.cacheDisplay(in: themeHost.bounds, to: bitmap)
+        try bitmap.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent(name + ".png"))
+        let scale = CGFloat(bitmap.pixelsWide) / themeHost.bounds.width
+        return bitmap.colorAt(x: Int(14 * scale), y: Int(20 * scale))!.usingColorSpace(.sRGB)!
+    }
+    let darkGroupColor = try captureGroupTheme("group-theme-dark")
+    check(darkGroupColor.redComponent < 0.1, "Dark grouped-tab background")
+    theme.scheme = .light
+    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    let lightGroupColor = try captureGroupTheme("group-theme-switched-light")
+    check(lightGroupColor.redComponent > 0.6,
+          "An existing grouped tab bar must update to a light background when the theme changes")
+    theme.scheme = .dark
+    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    let restoredGroupColor = try captureGroupTheme("group-theme-restored-dark")
+    check(restoredGroupColor.redComponent < 0.1,
+          "The same grouped tab bar must switch back to dark appearance")
+    check(themeTabs.tabs.map(\.id) == grouped.map(\.id), "Theme switching must preserve tab order")
+    print("PASS: live grouped-tab dark/light/dark appearance changes without rebuilding the host")
     let groupProbe = TabSlideProbe(tabs: grouped)
     let groupedHost = try render(TabSlideHarness(probe: groupProbe, groupIDs: splitDocuments.map(\.id))
         .modifier(WorkspaceScope(enabled: true)).environment(\.colorScheme, .dark),
@@ -411,5 +437,19 @@ struct TabSlideHarness: View {
                 probe.tabs = DocumentTabOrdering.reordered(probe.tabs, moving: id, relativeTo: target, after: after, group: groupIDs)
             }, splitIDs: groupIDs)
             .coordinateSpace(name: "workspaceWindow")
+    }
+}
+
+@Observable final class TabThemeProbe {
+    var scheme: ColorScheme = .dark
+}
+struct TabThemeHarness: View {
+    let probe: TabSlideProbe
+    let theme: TabThemeProbe
+    let groupIDs: [UUID]
+    var body: some View {
+        TabSlideHarness(probe: probe, groupIDs: groupIDs)
+            .modifier(WorkspaceScope(enabled: true))
+            .environment(\.colorScheme, theme.scheme)
     }
 }

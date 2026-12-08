@@ -79,7 +79,7 @@ struct DocumentTabBar: View {
                             .overlay(alignment: .leading) {
                                 if splitIDs.contains(tab.id), let index = tabs.firstIndex(where: { $0.id == tab.id }),
                                    index > 0, splitIDs.contains(tabs[index - 1].id) {
-                                    Color(white: 0.45)
+                                    WorkspaceColors(dark: colorScheme == .dark).tabGroupDivider
                                         .frame(width: 1, height: 22)
                                         .offset(x: -2)
                                         .allowsHitTesting(false)
@@ -168,7 +168,7 @@ private struct WorkspaceDocumentTab: View {
                 HStack(spacing: 6) {
                     Text(tab.filename)
                         .font(.system(size: 13, weight: selected ? .medium : .regular))
-                        .foregroundStyle(inSplit ? Color.white.opacity(selected ? 0.96 : 0.72) : selected ? colors.text : colors.secondary)
+                        .foregroundStyle(inSplit ? (selected ? colors.tabGroupText : colors.tabGroupSecondary) : selected ? colors.text : colors.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if tab.hasChanges {
@@ -187,7 +187,7 @@ private struct WorkspaceDocumentTab: View {
             Button(action: close) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(inSplit ? Color.white.opacity(0.65) : colors.secondary)
+                    .foregroundStyle(colors.secondary)
                     .frame(width: 20, height: 24)
                     .contentShape(Rectangle())
             }
@@ -205,15 +205,15 @@ private struct WorkspaceDocumentTab: View {
             if inSplit {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(LinearGradient(colors: selected
-                        ? [Color(white: 0.19), Color(white: 0.15)]
-                        : [.white.opacity(hovered ? 0.035 : 0), .clear],
+                        ? [colors.tabGroupActiveTop, colors.tabGroupActiveBottom]
+                        : [colors.text.opacity(hovered ? 0.035 : 0), .clear],
                         startPoint: .top, endPoint: .bottom))
                     .overlay {
                         if selected {
-                            RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.08), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 6).strokeBorder(colors.edge, lineWidth: 1)
                         }
                     }
-                    .shadow(color: .black.opacity(selected ? 0.3 : 0), radius: 2, y: 1)
+                    .shadow(color: .black.opacity(selected ? (scheme == .dark ? 0.3 : 0.1) : 0), radius: 2, y: 1)
                     .allowsHitTesting(false)
             } else {
                 RoundedRectangle(cornerRadius: 6)

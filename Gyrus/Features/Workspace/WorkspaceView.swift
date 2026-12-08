@@ -116,7 +116,6 @@ struct WorkspaceView: View {
                                     leaveAnnotations: runtime.drawing.close)
                         if showsSidebar { WorkspaceDivider(vertical: true) }
                     }
-                    .background(WorkspaceColors(dark: colorScheme == .dark).rail)
                     .zIndex(1)
                     if showsSidebar {
                         Group {

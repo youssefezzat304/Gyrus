@@ -26,7 +26,12 @@ struct WorkspaceColors {
     var text: Color { color(0xF2F4F4, 0x1C2427) }
     var secondary: Color { color(0xA7AFB2, 0x526168) }
     var accent: Color { color(0x62B8B0, 0x237C75) }
-    var tabGroupWell: Color { .black }
+    var tabGroupWell: Color { color(0x000000, 0xD9DFE1) }
+    var tabGroupActiveTop: Color { color(0x303030, 0xFFFFFF) }
+    var tabGroupActiveBottom: Color { color(0x262626, 0xF5F7F7) }
+    var tabGroupText: Color { color(0xF5F5F5, 0x1C2427) }
+    var tabGroupSecondary: Color { color(0xB8B8B8, 0x526168) }
+    var tabGroupDivider: Color { color(0x737373, 0xAFB8BB) }
     var canvas: NSColor { native(dark ? 0x121516 : 0xDCE2E4) }
     var edge: Color { (dark ? Color.white : .black).opacity(dark ? 0.08 : 0.10) }
 }
@@ -48,6 +53,8 @@ struct WorkspaceSurface: View {
     enum Kind { case raised, field, floating }
     var kind = Kind.raised
     var radius: CGFloat = 6
+    var castsShadow = true
+    var drawsBorder = true
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -57,16 +64,19 @@ struct WorkspaceSurface: View {
         let shape = RoundedRectangle(cornerRadius: radius)
         shape.fill(kind == .field ? colors.field : kind == .floating ? colors.panel : colors.raised)
             .overlay {
-                shape.strokeBorder(contrast == .increased ? colors.secondary : colors.edge, lineWidth: 1)
+                if drawsBorder {
+                    shape.strokeBorder(contrast == .increased ? colors.secondary : colors.edge, lineWidth: 1)
+                }
             }
             .overlay {
-                if kind != .field && !reduceTransparency && contrast != .increased {
+                if drawsBorder && kind != .field && !reduceTransparency && contrast != .increased {
                     shape.strokeBorder(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.08 : 0.5), .clear],
                                                       startPoint: .top, endPoint: .bottom), lineWidth: 1)
                 }
             }
-            .shadow(color: .black.opacity(kind == .floating ? (scheme == .dark ? 0.28 : 0.12) : 0),
-                    radius: kind == .floating ? 12 : 0, y: kind == .floating ? 5 : 0)
+            .compositingGroup()
+            .shadow(color: .black.opacity(kind == .floating && castsShadow ? (scheme == .dark ? 0.26 : 0.10) : 0),
+                    radius: kind == .floating ? 3 : 0, y: kind == .floating ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -108,13 +118,26 @@ struct WorkspacePanel: ViewModifier {
     }
 }
 
-/// Inset sidebar card. Clip contents before adding the surface so its shadow stays outside.
+/// Inset sidebar card. The compact shadow fades within its canvas gutters.
 struct WorkspaceFloatingSidebar: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     func body(content: Content) -> some View {
         content
             .frame(maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 16))
-            .background { WorkspaceSurface(kind: .floating, radius: 16) }
+            .background { WorkspaceSurface(kind: .floating, radius: 16, drawsBorder: false) }
+            .overlay {
+                // The card border must sit above opaque scroll views and inspector content.
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(contrast == .increased
+                        ? WorkspaceColors(dark: scheme == .dark).secondary
+                        : (scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.12)),
+                        lineWidth: contrast == .increased ? 2 : 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
     }
 }
 
