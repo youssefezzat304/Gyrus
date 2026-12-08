@@ -454,6 +454,8 @@ struct PDFCanvas: NSViewRepresentable {
     let onClickOutsidePDF: (UUID) -> Void
     let onCommentAnchorChange: (CGRect) -> Void
     @Binding var currentPage: Int
+    let initialViewport: PDFReadingState.Viewport?
+    let onViewportChange: (PDFReadingState.Viewport) -> Void
 
     func makeNSView(context: Context) -> DocumentView {
         let view = DocumentView()
@@ -477,6 +479,7 @@ struct PDFCanvas: NSViewRepresentable {
         }
         let currentPage = $currentPage
         view.onPageChange = { currentPage.wrappedValue = $0 }
+        view.onViewportChange = onViewportChange
         view.onSelectionChange = onSelectionChange
         view.commentsMode = commentsMode
         view.toggleComments = toggleComments
@@ -505,10 +508,12 @@ struct PDFCanvas: NSViewRepresentable {
         view.updateScale()
         if isOpeningDocument {
             view.initialPage = currentPage.wrappedValue
+            view.initialViewport = initialViewport
             view.restoreInitialPage()
         }
         if let pageJump, view.handledJump != pageJump.id {
             view.initialPage = nil
+            view.initialViewport = nil
             view.handledJump = pageJump.id
             switch pageJump.target {
             case .page(let number):
@@ -556,6 +561,9 @@ struct PDFCanvas: NSViewRepresentable {
         var usesDarkHighlightColors = false
         var handledJump: UUID?
         var initialPage: Int?
+        var initialViewport: PDFReadingState.Viewport?
+        var onViewportChange: ((PDFReadingState.Viewport) -> Void)?
+        private var viewportUpdateScheduled = false
         var selectionDismissal: UUID?
         var onPageChange: ((Int) -> Void)?
         var onSelectionChange: ((PDFSelection?) -> Void)?
@@ -692,7 +700,14 @@ struct PDFCanvas: NSViewRepresentable {
             guard bounds.width > 64, bounds.height > 0, let initialPage,
                   let page = document?.page(at: initialPage - 1) else { return }
             self.initialPage = nil
-            if currentPage !== page { go(to: page) }
+            let viewport = initialViewport
+            initialViewport = nil
+            if let viewport, viewport.page > 0,
+               let anchorPage = document?.page(at: viewport.page - 1) {
+                goKeepingZoom(to: PDFDestination(page: anchorPage, at: viewport.point))
+            } else if currentPage !== page {
+                go(to: page)
+            }
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -871,7 +886,7 @@ struct PDFCanvas: NSViewRepresentable {
                 }
                 searchHighlight.needsDisplay = true
             }
-            let needsScrollUpdates = !matches.isEmpty || commentAnchor != nil || commentsMode ||
+            let needsScrollUpdates = isActive || !matches.isEmpty || commentAnchor != nil || commentsMode ||
                 (drawingOverlay.superview != nil && !drawingOverlay.isHidden)
             observeScrollPosition(needsScrollUpdates ? documentView?.enclosingScrollView?.contentView : nil)
         }
@@ -894,10 +909,12 @@ struct PDFCanvas: NSViewRepresentable {
             searchHighlight.needsDisplay = true
             if drawingOverlay.superview != nil { drawingOverlay.viewDidScrollOrLayout() }
             updateCommentPosition()
+            scheduleViewportUpdate()
         }
 
         @objc private func pageDidChange() {
             searchHighlight.needsDisplay = true
+            scheduleViewportUpdate()
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.window != nil, self.initialPage == nil, let document = self.document,
                       let page = self.currentPage else { return }
@@ -905,6 +922,22 @@ struct PDFCanvas: NSViewRepresentable {
                 if (0..<document.pageCount).contains(index) {
                     self.onPageChange?(index + 1)
                 }
+            }
+        }
+
+        private func scheduleViewportUpdate() {
+            guard isActive, window != nil, initialPage == nil, !viewportUpdateScheduled else { return }
+            viewportUpdateScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                guard let self else { return }
+                self.viewportUpdateScheduled = false
+                guard self.isActive, let document = self.document, let destination = self.currentDestination,
+                      let page = destination.page else { return }
+                let index = document.index(for: page)
+                let point = destination.point
+                guard (0..<document.pageCount).contains(index), point.x.isFinite, point.y.isFinite else { return }
+                let roundedPoint = CGPoint(x: point.x.rounded(), y: point.y.rounded())
+                self.onViewportChange?(.init(page: index + 1, point: roundedPoint))
             }
         }
     }

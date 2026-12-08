@@ -1,11 +1,18 @@
 import Foundation
 
 struct PDFReadingState: Codable, Equatable {
+    struct Viewport: Codable, Equatable {
+        let page: Int
+        let point: CGPoint
+    }
+
     var page = 1
     var zoomPercent = 100
     var showsTwoPages = false
     var scrollsContinuously = true
     var showsSearch = false
+    var searchQuery: String?
+    var viewport: Viewport?
     var sidebar = ReaderSidebarLayout()
     var outlineDisclosure: [IndexPath: Bool] = [:]
     var markupStyles: [PDFTextMarkup: PDFMarkupStyle] = [:]

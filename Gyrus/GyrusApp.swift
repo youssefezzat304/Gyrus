@@ -9,9 +9,11 @@ import SwiftUI
 
 @main
 struct GyrusApp: App {
+    @State private var didRestoreSession = false
+
     var body: some Scene {
         WindowGroup("Gyrus") {
-            ContentView()
+            ContentView(didRestoreSession: $didRestoreSession)
         }
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .defaultSize(width: 1280, height: 820)

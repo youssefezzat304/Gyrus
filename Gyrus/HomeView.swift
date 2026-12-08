@@ -2,7 +2,7 @@ import AppKit
 import PDFKit
 import SwiftUI
 
-struct RecentPDF: Codable, Identifiable, Sendable {
+struct RecentPDF: Codable, Equatable, Identifiable, Sendable {
     let url: URL
     private let bookmark: Data?
 

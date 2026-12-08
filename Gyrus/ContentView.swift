@@ -3,7 +3,16 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct ReaderSession: Codable, Equatable {
+    let files: [RecentPDF]
+    let selectedURL: URL?
+    let showsHome: Bool
+}
+
 struct ContentView: View {
+    var didRestoreSession: Binding<Bool> = .constant(false)
+    @Environment(\.appearsActive) private var appearsActive
+    @State private var didLoadSession = false
     @State private var tabs: [OpenedPDF] = []
     @State private var selectedTabIndex = 0
     @State private var lockedPDF: OpenedPDF?
@@ -14,6 +23,7 @@ struct ContentView: View {
     @State private var tabToClose: OpenedPDF?
     @State private var folderAccess = FolderAccess()
     @AppStorage("recentPDFs") private var recentPDFData = Data()
+    @AppStorage("readerSession") private var sessionData = Data()
 
     private var selectedTab: OpenedPDF? {
         tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex] : nil
@@ -21,6 +31,9 @@ struct ContentView: View {
 
     private var selectedTabID: UUID? { selectedTab?.id }
     private var isHome: Bool { showsHome || tabs.isEmpty }
+    private var readerSession: ReaderSession {
+        ReaderSession(files: tabs.map(\.recentFile), selectedURL: selectedTab?.recentFile.url, showsHome: isHome)
+    }
 
     private var recentFiles: [RecentPDF] {
         (try? JSONDecoder().decode([RecentPDF].self, from: recentPDFData)) ?? []
@@ -42,6 +55,8 @@ struct ContentView: View {
                 }
                 if isHome {
                     HomeView(recentFiles: recentFiles, openFile: { showsFilePicker = true }, openRecent: reopenPDF)
+                } else if let selectedTab, selectedTab.document.isLocked {
+                    Button("Unlock \(selectedTab.filename)") { lockedPDF = selectedTab }
                 }
             }
         }
@@ -67,7 +82,15 @@ struct ContentView: View {
             PDFPasswordSheet(filename: pdf.filename) { password in
                 guard pdf.unlock(with: password) else { return false }
                 lockedPDF = nil
-                showPDF(pdf)
+                if pdf.document.pageCount == 0 {
+                    closeTab(pdf)
+                    openError = "“\(pdf.filename)” has no pages to display."
+                } else if tabs.contains(where: { $0.id == pdf.id }) {
+                    preparePDF(pdf)
+                    selectTab(pdf)
+                } else {
+                    showPDF(pdf)
+                }
                 return true
             }
         }
@@ -99,11 +122,16 @@ struct ContentView: View {
         } message: { tab in
             Text("“\(tab.filename)” has unsaved changes.")
         }
+        .onAppear(perform: restoreSession)
+        .onChange(of: readerSession) { _, _ in storeSessionIfActive() }
+        .onChange(of: appearsActive) { _, active in
+            if active { storeSessionIfActive() }
+        }
     }
 
     private var documentReaders: some View {
         ZStack {
-            ForEach(tabs) { tab in
+            ForEach(tabs.filter { !$0.document.isLocked }) { tab in
                 let isSelected = tab.id == selectedTabID
                 DocumentReader(tab: tab, isActive: isSelected && !isHome,
                                folderAccess: folderAccess, openFile: { openPDF(.success($0)) },
@@ -144,6 +172,7 @@ struct ContentView: View {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         selectedTabIndex = index
         showsHome = false
+        if tab.document.isLocked { lockedPDF = tab }
     }
 
     private func requestClose(_ tab: OpenedPDF) {
@@ -166,25 +195,11 @@ struct ContentView: View {
         do {
             let url = try result.get()
             if let index = tabs.firstIndex(where: { $0.recentFile.url == url.standardizedFileURL }) {
-                selectedTabIndex = index
-                showsHome = false
+                selectTab(tabs[index])
                 return
             }
-            let hasAccess = url.startAccessingSecurityScopedResource()
-            defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
-
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
-            guard let document = PDFDocument(data: data) else {
-                openError = "“\(url.lastPathComponent)” could not be read as a PDF."
-                return
-            }
-
-            let previousState = previousURL.flatMap { PDFReadingState.load(for: $0) }
-            let readingState = PDFReadingState.load(for: url) ?? previousState ??
-                PDFReadingState(sidebar: selectedTab?.readingState.sidebar ?? ReaderSidebarLayout())
-            let pdf = OpenedPDF(recentFile: RecentPDF(url: url), document: document, data: data, url: url,
-                                readingState: readingState)
-            if document.isLocked {
+            let pdf = try loadPDF(at: url, previousURL: previousURL)
+            if pdf.document.isLocked {
                 lockedPDF = pdf
             } else {
                 showPDF(pdf)
@@ -194,19 +209,70 @@ struct ContentView: View {
         }
     }
 
+    private func loadPDF(at url: URL, previousURL: URL?) throws -> OpenedPDF {
+        let hasAccess = url.startAccessingSecurityScopedResource()
+        defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard let document = PDFDocument(data: data) else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [
+                NSLocalizedDescriptionKey: "“\(url.lastPathComponent)” could not be read as a PDF."
+            ])
+        }
+        let previousState = previousURL.flatMap { PDFReadingState.load(for: $0) }
+        let readingState = PDFReadingState.load(for: url) ?? previousState ??
+            PDFReadingState(sidebar: selectedTab?.readingState.sidebar ?? ReaderSidebarLayout())
+        return OpenedPDF(recentFile: RecentPDF(url: url), document: document, data: data, url: url,
+                         readingState: readingState)
+    }
+
+    private func restoreSession() {
+        guard !didLoadSession else { return }
+        defer { didLoadSession = true }
+        guard !didRestoreSession.wrappedValue else { return }
+        didRestoreSession.wrappedValue = true
+        guard let saved = try? JSONDecoder().decode(ReaderSession.self, from: sessionData) else { return }
+        var restored: [OpenedPDF] = []
+        var selectedIndex: Int?
+        for file in saved.files {
+            guard let url = try? file.resolveURL(),
+                  let pdf = try? loadPDF(at: url, previousURL: file.url),
+                  pdf.document.isLocked || pdf.document.pageCount > 0 else { continue }
+            if let index = restored.firstIndex(where: { $0.recentFile.url == pdf.recentFile.url }) {
+                if file.url == saved.selectedURL { selectedIndex = index }
+                continue
+            }
+            if file.url == saved.selectedURL { selectedIndex = restored.count }
+            if !pdf.document.isLocked { preparePDF(pdf) }
+            restored.append(pdf)
+        }
+        tabs = restored
+        selectedTabIndex = selectedIndex ?? 0
+        showsHome = saved.showsHome || restored.isEmpty
+        if !isHome, let selectedTab, selectedTab.document.isLocked { lockedPDF = selectedTab }
+    }
+
+    private func storeSessionIfActive() {
+        guard didLoadSession, appearsActive, let data = try? JSONEncoder().encode(readerSession) else { return }
+        if data != sessionData { sessionData = data }
+    }
+
     private func showPDF(_ pdf: OpenedPDF) {
         guard pdf.document.pageCount > 0 else {
             openError = "“\(pdf.filename)” has no pages to display."
             return
         }
-        pdf.readingState.page = min(max(1, pdf.readingState.page), pdf.document.pageCount)
-        pdf.readingState.zoomPercent = min(max(50, pdf.readingState.zoomPercent), 400)
-        pdf.readingState.store(for: pdf.recentFile.url)
+        preparePDF(pdf)
         let nextIndex = min(selectedTabIndex + 1, tabs.count)
         tabs.insert(pdf, at: nextIndex)
         selectedTabIndex = nextIndex
         showsHome = false
         recordRecent(pdf.recentFile)
+    }
+
+    private func preparePDF(_ pdf: OpenedPDF) {
+        pdf.readingState.page = min(max(1, pdf.readingState.page), pdf.document.pageCount)
+        pdf.readingState.zoomPercent = min(max(50, pdf.readingState.zoomPercent), 400)
+        pdf.readingState.store(for: pdf.recentFile.url)
     }
 
     @discardableResult
@@ -338,12 +404,14 @@ private struct DocumentReader: View {
     @State private var commentDraft = ""
     @State private var drawing = PDFDrawingSession()
     @State private var folderNavigation = FolderNavigation()
-    @State private var searchQuery = ""
     @State private var search = DocumentSearch()
     @FocusState private var isSearchFocused: Bool
 
     private var pageCount: Int { tab.document.pageCount }
-    private var query: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var searchQuery: Binding<String> {
+        Binding(get: { tab.readingState.searchQuery ?? "" }, set: { tab.readingState.searchQuery = $0 })
+    }
+    private var query: String { searchQuery.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var activeQuery: String? { isActive && tab.readingState.showsSearch ? query : nil }
     private var commentsMode: Bool { !drawing.enabled && tab.readingState.sidebar.isSelected(.comments) }
     private var sidebarAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
@@ -362,7 +430,7 @@ private struct DocumentReader: View {
         VStack(spacing: 0) {
             ReaderToolbar(pageCount: pageCount, currentPage: tab.readingState.page, zoomPercent: $tab.readingState.zoomPercent,
                           showsTwoPages: $tab.readingState.showsTwoPages, scrollsContinuously: $tab.readingState.scrollsContinuously,
-                          showsSearch: $tab.readingState.showsSearch, searchQuery: $searchQuery, isSearchFocused: $isSearchFocused,
+                          showsSearch: $tab.readingState.showsSearch, searchQuery: searchQuery, isSearchFocused: $isSearchFocused,
                           jumpToPage: {
                               drawing.close()
                               pageJump = PDFPageJump(target: .page($0))
@@ -533,7 +601,9 @@ private struct DocumentReader: View {
                              guard comment?.id == id, case .note = comment?.content else { return }
                              closeComment()
                          },
-                         onCommentAnchorChange: { commentPosition = $0 }, currentPage: currentPage)
+                         onCommentAnchorChange: { commentPosition = $0 }, currentPage: currentPage,
+                         initialViewport: tab.readingState.viewport,
+                         onViewportChange: { tab.readingState.viewport = $0 })
         return canvas
             .overlay {
                 if isActive, drawing.enabled, let edit = drawing.textEdit, let frame = drawing.textFrame {
@@ -759,7 +829,7 @@ private struct DocumentReader: View {
 
     private func find(_ selection: PDFSelection) {
         guard let text = selection.string else { return }
-        searchQuery = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        searchQuery.wrappedValue = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         tab.readingState.showsSearch = true
         isSearchFocused = true
         dismissTextSelection()
