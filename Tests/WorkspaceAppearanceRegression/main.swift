@@ -147,6 +147,39 @@ try MainActor.assumeIsolated {
             .defaultAppStorage(defaults).environment(\.colorScheme, scheme),
                        size: CGSize(width: 1280, height: 820), name: "document-tabs-\(scheme)")
     }
+    let ordered = DocumentTabOrdering.reordered(longTabs, moving: longTabs[0].id,
+                                                relativeTo: longTabs[1].id, after: true)
+    check(ordered.map(\.id) == longTabs.reversed().map(\.id), "Move a tab after its neighbor")
+    check(DocumentTabOrdering.reordered(ordered, moving: longTabs[0].id,
+        relativeTo: longTabs[1].id, after: false).map(\.id) == longTabs.map(\.id), "Move a tab before its neighbor")
+    check(DocumentTabOrdering.reordered(longTabs, moving: UUID(),
+        relativeTo: longTabs[0].id, after: true).map(\.id) == longTabs.map(\.id), "Ignore unknown dragged documents")
+    tab.readingState.sidebar.select(.thumbnails)
+    let reader = try render(ContentView.workspaceFixture(tabs: [tab], home: false, defaults: defaults)
+        .defaultAppStorage(defaults).environment(\.colorScheme, .dark),
+                            size: CGSize(width: 960, height: 600), name: "clickable-thumbnails")
+    click(CGPoint(x: 180, y: 310), in: reader)
+    check(tab.readingState.page == 2, "Clicking the second thumbnail must navigate to page 2")
+    let zoomView = descendants(reader).compactMap { $0 as? PDFCanvas.DocumentView }.first!
+    let center = CGPoint(x: zoomView.bounds.midX, y: zoomView.bounds.midY)
+    zoomView.magnify(by: 0.2, at: center)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    check(tab.readingState.zoomPercent == 120, "Pinching out must synchronize the zoom percentage")
+    let scale = zoomView.scaleFactor
+    zoomView.updateScale()
+    check(abs(zoomView.scaleFactor - scale) < 0.001, "Layout must retain pinch zoom")
+    zoomView.magnify(by: -0.25, at: center)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    check(tab.readingState.zoomPercent == 90, "Pinching in must reduce the zoom percentage")
+    zoomView.magnify(by: 100, at: center)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    check(tab.readingState.zoomPercent == 400, "Pinch zoom upper limit")
+    zoomView.magnify(by: -1, at: center)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    check(tab.readingState.zoomPercent == 50, "Pinch zoom lower limit")
+    tab.readingState.zoomPercent = 100
+    tab.readingState.sidebar.select(.outline)
+    print("PASS: thumbnail clicks, pinch zoom state and bounds, bidirectional tab ordering")
     let annotated = try render(ContentView.workspaceFixture(tabs: [tab], home: false, defaults: defaults)
         .defaultAppStorage(defaults).environment(\.colorScheme, .dark),
                                size: CGSize(width: 960, height: 600), name: "before-annotation")

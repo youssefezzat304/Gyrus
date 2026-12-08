@@ -19,6 +19,7 @@ struct PDFCanvas: NSViewRepresentable {
     let drawingSession: PDFDrawingSession
     let drawingBlockedByComment: Bool
     let zoomPercent: Int
+    let onZoomChange: (Int) -> Void
     let displayMode: PDFDisplayMode
     let isActive: Bool
     let layoutRevision: Int
@@ -55,7 +56,8 @@ struct PDFCanvas: NSViewRepresentable {
         view.backgroundColor = context.environment.workspaceStyled ?
             WorkspaceColors(dark: context.environment.colorScheme == .dark).canvas : .underPageBackgroundColor
         view.isActive = isActive
-        view.zoomPercent = zoomPercent
+        if !view.isMagnifying && !view.zoomPublishScheduled { view.zoomPercent = CGFloat(zoomPercent) }
+        view.onZoomChange = onZoomChange
         let dark = context.environment.colorScheme == .dark
         let appearanceChanged = view.usesDarkHighlightColors != dark
         view.usesDarkHighlightColors = dark
@@ -141,7 +143,10 @@ struct PDFCanvas: NSViewRepresentable {
 
     final class DocumentView: PDFView {
         var isActive = false
-        var zoomPercent = 100
+        var zoomPercent: CGFloat = 100
+        var isMagnifying = false
+        var onZoomChange: ((Int) -> Void)?
+        fileprivate var zoomPublishScheduled = false
         var layoutRevision = 0
         var annotationRevision = 0
         var usesDarkHighlightColors = false
@@ -205,8 +210,13 @@ struct PDFCanvas: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard window != nil else { return }
-            inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseUp]) { [weak self] event in
+            inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseUp, .magnify]) { [weak self] event in
                 guard let self, self.isActive, let window = self.window, event.window === window else { return event }
+                if event.type == .magnify {
+                    guard self.isMagnifying || self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
+                    self.magnify(with: event)
+                    return nil
+                }
                 if event.type == .keyDown {
                     return self.scrollWithArrowKey(event) ? nil : event
                 }
@@ -226,6 +236,7 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         func stopMonitoringInput() {
+            isMagnifying = false
             if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
             inputMonitor = nil
         }
@@ -431,6 +442,38 @@ struct PDFCanvas: NSViewRepresentable {
             guard let scrollView = documentView?.enclosingScrollView,
                   scrollView.scrollerStyle != .overlay else { return }
             scrollView.scrollerStyle = .overlay
+        }
+
+        override func magnify(with event: NSEvent) {
+            isMagnifying = true
+            magnify(by: event.magnification, at: convert(event.locationInWindow, from: nil))
+            isMagnifying = !event.phase.isEmpty && !event.phase.contains(.ended) && !event.phase.contains(.cancelled)
+        }
+
+        func magnify(by amount: CGFloat, at location: CGPoint) {
+            guard amount.isFinite, let page = page(for: location, nearest: true) else { return }
+            let anchor = convert(location, to: page)
+            let clip = documentView?.enclosingScrollView?.contentView
+            let cursor = clip.map { $0.convert(location, from: self) }
+            let offset = clip.flatMap { clip in cursor.map { CGPoint(x: $0.x - clip.bounds.minX, y: $0.y - clip.bounds.minY) } }
+            // Keep fractional gesture deltas until the gesture ends; the toolbar stores whole percentages.
+            zoomPercent = min(400, max(50, zoomPercent * max(0.01, 1 + amount)))
+            updateScale()
+            layoutDocumentView()
+            if let clip, let offset {
+                let point = clip.convert(convert(anchor, from: page), from: self)
+                var proposed = clip.bounds
+                proposed.origin = CGPoint(x: point.x - offset.x, y: point.y - offset.y)
+                clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+                documentView?.enclosingScrollView?.reflectScrolledClipView(clip)
+            }
+            guard !zoomPublishScheduled else { return }
+            zoomPublishScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.zoomPublishScheduled = false
+                self.onZoomChange?(Int(self.zoomPercent.rounded()))
+            }
         }
 
         func updateScale() {

@@ -157,7 +157,8 @@ struct ContentView: View {
                         WorkspaceDocumentTab(
                             tab: tab, selected: tab.id == selectedTabID && !isHome,
                             select: { selectTab(tab) },
-                            close: { requestClose(tab) }
+                            close: { requestClose(tab) },
+                            reorder: { id, after in reorderTab(id, relativeTo: tab.id, after: after) }
                         )
                         .id(tab.id)
                     }
@@ -174,6 +175,12 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private func reorderTab(_ id: UUID, relativeTo target: UUID, after: Bool) {
+        let selected = selectedTabID
+        tabs = DocumentTabOrdering.reordered(tabs, moving: id, relativeTo: target, after: after)
+        if let selected, let index = tabs.firstIndex(where: { $0.id == selected }) { selectedTabIndex = index }
     }
 
     private func selectTab(_ tab: OpenedPDF) {
@@ -359,6 +366,9 @@ private struct WorkspaceDocumentTab: View {
     let selected: Bool
     let select: () -> Void
     let close: () -> Void
+    let reorder: (UUID, Bool) -> Void
+    @State private var width: CGFloat = 1
+    @State private var dropTargeted = false
     @Environment(\.colorScheme) private var scheme
     @State private var hovered = false
 
@@ -417,6 +427,19 @@ private struct WorkspaceDocumentTab: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: 6))
         .onHover { hovered = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .draggable(DocumentTabDrag(id: tab.id))
+        .dropDestination(for: DocumentTabDrag.self) { items, location in
+            guard let item = items.first else { return false }
+            reorder(item.id, location.x > width / 2)
+            return true
+        } isTargeted: { dropTargeted = $0 }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 6).strokeBorder(colors.accent, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 

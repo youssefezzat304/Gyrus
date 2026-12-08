@@ -204,7 +204,8 @@ struct WorkspaceView: View {
         )
         let canvas = PDFCanvas(document: tab.document, drawingTab: tab, drawingSession: drawing,
                          drawingBlockedByComment: isCommentDraftOpen,
-                         zoomPercent: tab.readingState.zoomPercent, displayMode: displayMode,
+                         zoomPercent: tab.readingState.zoomPercent,
+                         onZoomChange: { tab.readingState.zoomPercent = $0 }, displayMode: displayMode,
                          isActive: isActive,
                          layoutRevision: tab.layoutRevision, annotationRevision: tab.annotationRevision,
                          pageJump: pageJump,
@@ -487,7 +488,9 @@ struct WorkspaceView: View {
     private func sidebarPanel(_ panel: SidebarPanel) -> some View {
         switch panel {
         case .thumbnails:
-            ThumbnailSidebar(pageCount: pageCount, currentPage: tab.readingState.page, tab: tab)
+            ThumbnailSidebar(pageCount: pageCount, currentPage: tab.readingState.page, tab: tab) {
+                pageJump = PDFPageJump(target: .page($0))
+            }
         case .outline:
             OutlineSidebar(document: tab.document, currentPage: tab.readingState.page,
                            disclosure: $tab.readingState.outlineDisclosure) {
@@ -1046,6 +1049,7 @@ private struct ThumbnailSidebar: View {
     let pageCount: Int
     let currentPage: Int
     let tab: OpenedPDF
+    let navigate: (Int) -> Void
     private let selectionColor = Color(nsColor: .systemTeal)
 
     var body: some View {
@@ -1066,29 +1070,32 @@ private struct ThumbnailSidebar: View {
     private func thumbnail(_ page: Int) -> some View {
         let isSelected = page == currentPage
 
-        return VStack(spacing: 5) {
-            Group {
-                if let pdfPage = tab.document.page(at: page - 1) {
-                    Image(nsImage: tab.thumbnail(for: pdfPage, size: CGSize(width: 192, height: 248)))
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 96, height: 124)
-                } else {
-                    Image(systemName: "doc")
-                        .frame(width: 96, height: 124)
+        return Button { navigate(page) } label: {
+            VStack(spacing: 5) {
+                Group {
+                    if let pdfPage = tab.document.page(at: page - 1) {
+                        Image(nsImage: tab.thumbnail(for: pdfPage, size: CGSize(width: 192, height: 248)))
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 96, height: 124)
+                    } else {
+                        Image(systemName: "doc")
+                            .frame(width: 96, height: 124)
+                    }
                 }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 5))
-            .overlay {
-                RoundedRectangle(cornerRadius: 5)
-                    .strokeBorder(isSelected ? selectionColor : .black.opacity(0.12),
-                                  lineWidth: isSelected ? 2 : 1)
-            }
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 5)
+                        .strokeBorder(isSelected ? selectionColor : .black.opacity(0.12),
+                                      lineWidth: isSelected ? 2 : 1)
+                }
 
-            Text("\(page)")
-                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                .monospacedDigit()
+                Text("\(page)")
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                    .monospacedDigit()
+            }
         }
+        .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Page \(page)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
