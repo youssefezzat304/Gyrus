@@ -172,6 +172,79 @@ try MainActor.assumeIsolated {
             .defaultAppStorage(defaults).environment(\.colorScheme, scheme),
                        size: CGSize(width: 1280, height: 820), name: "document-tabs-\(scheme)")
     }
+    let splitDocuments = longTabs.map { source in
+        var state = PDFReadingState()
+        state.sidebar.select(.outline)
+        state.sidebar.select(.thumbnails)
+        return OpenedPDF(recentFile: source.recentFile, document: PDFDocument(data: source.document.dataRepresentation()!)!,
+                         data: source.document.dataRepresentation()!, url: source.recentFile.url, readingState: state)
+    }
+    let splitHost = try render(ContentView.workspaceFixture(tabs: splitDocuments, home: false, defaults: defaults, split: true)
+        .defaultAppStorage(defaults).environment(\.colorScheme, .dark),
+                              size: CGSize(width: 1280, height: 820), name: "split-view")
+    let splitCanvases = descendants(splitHost).compactMap { $0 as? PDFCanvas.DocumentView }
+    check(splitCanvases.count == 2, "Split View must have exactly two PDF canvases")
+    let grip = descendants(splitHost).compactMap { $0 as? PDFSplitDivider.Grip }.first!
+    let originalWidth = splitCanvases[0].bounds.width
+    let gripCenter = splitHost.convert(CGPoint(x: grip.bounds.midX, y: grip.bounds.midY), from: grip)
+    drag(from: gripCenter, to: CGPoint(x: gripCenter.x + 70, y: gripCenter.y), in: splitHost)
+    check(abs(splitCanvases[0].bounds.width - originalWidth) > 30, "The visible splitter grip must resize the PDF panes")
+    print("PASS: thick divider grip resizes native PDF panes")
+    let secondCanvas = splitCanvases.first { $0.document === splitDocuments[1].document }!
+    click(splitHost.convert(CGPoint(x: secondCanvas.bounds.midX, y: secondCanvas.bounds.midY), from: secondCanvas), in: splitHost)
+    check(secondCanvas.isActive, "Clicking the right pane must activate its document")
+    check(descendants(splitHost).contains { $0 === secondCanvas }, "Activation must preserve the native PDF canvas")
+    click(CGPoint(x: 180, y: 310), in: splitHost)
+    check(splitDocuments[1].readingState.page == 2 && splitDocuments[0].readingState.page == 1,
+          "The shared thumbnail panel must navigate only the active PDF")
+    print("PASS: two PDF panes, native activation, stable canvas identity, active-document thumbnails")
+    let dropHost = try render(ContentView.workspaceFixture(tabs: splitDocuments, home: false, defaults: defaults)
+        .defaultAppStorage(defaults).environment(\.colorScheme, .dark),
+                             size: CGSize(width: 1280, height: 820), name: "before-split-drop")
+    drag(from: CGPoint(x: 400, y: 20), to: CGPoint(x: 1050, y: 350), in: dropHost)
+    let droppedCanvases = descendants(dropHost).compactMap { $0 as? PDFCanvas.DocumentView }
+    check(droppedCanvases.count == 2, "Dragging an open tab into the PDF area must create Split View")
+    check(droppedCanvases.contains { $0.document === splitDocuments[1].document && $0.isActive },
+          "The dropped PDF must become active")
+    print("PASS: native tab drag into the PDF area creates and activates a second pane")
+    drag(from: CGPoint(x: 400, y: 20), to: CGPoint(x: 430, y: 350), in: dropHost)
+    let movedCanvases = descendants(dropHost).compactMap { $0 as? PDFCanvas.DocumentView }
+    let movedRightPDF = movedCanvases.first { $0.document === splitDocuments[1].document }!
+    let movedLeftPDF = movedCanvases.first { $0.document === splitDocuments[0].document }!
+    check(dropHost.convert(movedRightPDF.bounds.origin, from: movedRightPDF).x <
+          dropHost.convert(movedLeftPDF.bounds.origin, from: movedLeftPDF).x,
+          "Dropping a visible PDF on the opposite side must swap panes without duplicates")
+    check(movedCanvases.count == 2, "Swapping must respect the two-document limit")
+    print("PASS: left-side drop swaps existing PDFs without creating duplicate panes")
+    let thirdURL = output.appendingPathComponent("Third.pdf")
+    let third = OpenedPDF(recentFile: RecentPDF(url: thirdURL), document: document,
+                          data: document.dataRepresentation()!, url: thirdURL, readingState: reading)
+    let grouped = [splitDocuments[0], splitDocuments[1], third]
+    let movedGroup = DocumentTabOrdering.reordered(grouped, moving: splitDocuments[1].id,
+        relativeTo: third.id, after: true, group: splitDocuments.map(\.id))
+    check(movedGroup.map(\.id) == [third.id, splitDocuments[0].id, splitDocuments[1].id], "Either member must move the entire connected group")
+    let movedSingle = DocumentTabOrdering.reordered(grouped, moving: third.id,
+        relativeTo: splitDocuments[1].id, after: false, group: splitDocuments.map(\.id))
+    check(movedSingle.map(\.id) == movedGroup.map(\.id), "A single tab cannot be inserted between connected PDFs")
+    let groupHost = try render(ContentView.workspaceFixture(tabs: grouped, home: false, defaults: defaults, split: true)
+        .defaultAppStorage(defaults).environment(\.colorScheme, .dark),
+                              size: CGSize(width: 1280, height: 820), name: "persistent-tab-group")
+    click(CGPoint(x: 590, y: 20), in: groupHost)
+    var groupCanvases = descendants(groupHost).compactMap { $0 as? PDFCanvas.DocumentView }
+    check(groupCanvases.count == 1 && groupCanvases[0].document === third.document, "Clicking an unrelated tab must open it alone")
+    click(CGPoint(x: 100, y: 20), in: groupHost)
+    groupCanvases = descendants(groupHost).compactMap { $0 as? PDFCanvas.DocumentView }
+    check(groupCanvases.count == 2, "Clicking a connected tab must restore its split group")
+    print("PASS: atomic group ordering, protected adjacency, standalone selection and split-group return")
+    let groupProbe = TabSlideProbe(tabs: grouped)
+    let groupedHost = try render(TabSlideHarness(probe: groupProbe, groupIDs: splitDocuments.map(\.id))
+        .modifier(WorkspaceScope(enabled: true)).environment(\.colorScheme, .dark),
+                                size: CGSize(width: 960, height: 40), name: "grouped-drag")
+    drag(from: CGPoint(x: 100, y: 20), to: CGPoint(x: 740, y: 20), in: groupedHost)
+    check(groupProbe.tabs.map(\.id) == movedGroup.map(\.id), "Native dragging the first group member must move both PDFs")
+    drag(from: CGPoint(x: 460, y: 20), to: CGPoint(x: 25, y: 20), in: groupedHost)
+    check(groupProbe.tabs.map(\.id) == grouped.map(\.id), "Native dragging the second group member must move both PDFs back")
+    print("PASS: native group dragging from either member retains adjacency in both directions")
     let tabProbe = TabSlideProbe(tabs: longTabs)
     let slidingHost = try render(TabSlideHarness(probe: tabProbe)
         .modifier(WorkspaceScope(enabled: true)).environment(\.colorScheme, .dark),
@@ -289,11 +362,13 @@ struct EditorHarness: View {
 }
 struct TabSlideHarness: View {
     let probe: TabSlideProbe
+    var groupIDs: [UUID] = []
     var body: some View {
         DocumentTabBar(tabs: probe.tabs, selectedID: probe.selectedID,
             select: { probe.selectedID = $0.id }, close: { tab in probe.tabs.removeAll { $0.id == tab.id } },
             reorder: { id, target, after in
-                probe.tabs = DocumentTabOrdering.reordered(probe.tabs, moving: id, relativeTo: target, after: after)
-            })
+                probe.tabs = DocumentTabOrdering.reordered(probe.tabs, moving: id, relativeTo: target, after: after, group: groupIDs)
+            }, splitIDs: groupIDs)
+            .coordinateSpace(name: "workspaceWindow")
     }
 }

@@ -7,6 +7,10 @@ struct DocumentTabBar: View {
     let select: (OpenedPDF) -> Void
     let close: (OpenedPDF) -> Void
     let reorder: (UUID, UUID, Bool) -> Void
+    var splitIDs: [UUID] = []
+    var dragIntoWorkspace: (UUID, CGPoint, Bool) -> Void = { _, _, _ in }
+    @State private var dragPoint: CGPoint?
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var widths: [UUID: CGFloat] = [:]
     @State private var sliding: DocumentTabSlide?
@@ -26,23 +30,55 @@ struct DocumentTabBar: View {
         return result
     }
 
+    private var units: [[UUID]] { DocumentTabOrdering.units(tabs.map(\.id), group: splitIDs) }
+
+    private var dragFrames: [UUID: CGRect] {
+        var result = frames
+        for unit in units {
+            let rect = unit.compactMap { frames[$0] }.reduce(CGRect.null) { $0.union($1) }
+            for id in unit { result[id] = rect }
+        }
+        return result
+    }
+
+    private func isSliding(_ id: UUID) -> Bool {
+        guard let sliding else { return false }
+        return sliding.id == id || (splitIDs.contains(sliding.id) && splitIDs.contains(id))
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
                 HStack(spacing: 4) {
                     ForEach(tabs) { tab in
-                        WorkspaceDocumentTab(tab: tab, selected: tab.id == selectedID,
+                        WorkspaceDocumentTab(tab: tab, selected: tab.id == selectedID, inSplit: splitIDs.contains(tab.id),
                             select: { if sliding == nil { select(tab) } }, close: { close(tab) },
                             slide: { updateSlide(tab, value: $0) }, endSlide: endSlide)
+                            .background {
+                                if splitIDs.contains(tab.id) {
+                                    let index = tabs.firstIndex { $0.id == tab.id }!
+                                    let joinedLeft = index > 0 && splitIDs.contains(tabs[index - 1].id)
+                                    let joinedRight = index + 1 < tabs.count && splitIDs.contains(tabs[index + 1].id)
+                                    UnevenRoundedRectangle(topLeadingRadius: joinedLeft ? 0 : 9,
+                                        bottomLeadingRadius: joinedLeft ? 0 : 9,
+                                        bottomTrailingRadius: joinedRight ? 0 : 9,
+                                        topTrailingRadius: joinedRight ? 0 : 9)
+                                        .fill(Color.black.opacity(colorScheme == .dark ? 0.65 : 0.06))
+                                        .frame(height: 36)
+                                        .padding(.leading, joinedLeft ? -2 : -3)
+                                        .padding(.trailing, joinedRight ? -2 : -3)
+                                        .allowsHitTesting(false)
+                                }
+                            }
                             .background {
                                 GeometryReader { geometry in
                                     Color.clear.preference(key: DocumentTabWidths.self, value: [tab.id: geometry.size.width])
                                 }
                             }
-                            .offset(x: sliding?.id == tab.id ? sliding!.offset(in: frames) : 0)
-                            .zIndex(sliding?.id == tab.id ? 1 : 0)
+                            .offset(x: isSliding(tab.id) ? sliding!.offset(in: dragFrames) : 0)
+                            .zIndex(isSliding(tab.id) ? 1 : 0)
                             // The held tab follows the pointer immediately while neighbors slide.
-                            .transaction { if sliding?.id == tab.id { $0.animation = nil } }
+                            .transaction { if isSliding(tab.id) { $0.animation = nil } }
                             .id(tab.id)
                             .accessibilityAction(named: Text("Move Tab Left")) { move(tab, by: -1) }
                             .accessibilityAction(named: Text("Move Tab Right")) { move(tab, by: 1) }
@@ -66,27 +102,30 @@ struct DocumentTabBar: View {
     }
 
     private func updateSlide(_ tab: OpenedPDF, value: DragGesture.Value) {
-        guard let frame = frames[tab.id] else { return }
+        guard let frame = dragFrames[tab.id] else { return }
         if sliding == nil {
             sliding = DocumentTabSlide(id: tab.id, origin: frame.minX, width: frame.width)
-            select(tab)
         }
         guard sliding?.id == tab.id else { return }
+        dragPoint = value.location
+        dragIntoWorkspace(tab.id, value.location, false)
+        guard value.location.y < 44 else { return }
         sliding?.translation = value.translation.width
         guard let sliding,
-              let destination = DocumentTabOrdering.destination(tabs.map(\.id), frames: frames,
-                  moving: tab.id, center: sliding.origin + sliding.translation + sliding.width / 2) else { return }
+              let destination = DocumentTabOrdering.destination(units.compactMap(\.first), frames: dragFrames,
+                  moving: units.first(where: { $0.contains(tab.id) })!.first!, center: sliding.origin + sliding.translation + sliding.width / 2) else { return }
         reorder(tab.id, destination.id, destination.after)
     }
 
     private func endSlide() {
-        withAnimation(animation) { sliding = nil }
+        if let sliding, let dragPoint { dragIntoWorkspace(sliding.id, dragPoint, true) }
+        withAnimation(animation) { sliding = nil; dragPoint = nil }
     }
 
     private func move(_ tab: OpenedPDF, by delta: Int) {
-        guard let index = tabs.firstIndex(where: { $0.id == tab.id }),
-              tabs.indices.contains(index + delta) else { return }
-        reorder(tab.id, tabs[index + delta].id, delta > 0)
+        guard let index = units.firstIndex(where: { $0.contains(tab.id) }),
+              units.indices.contains(index + delta), let target = units[index + delta].first else { return }
+        reorder(tab.id, target, delta > 0)
     }
 }
 
@@ -101,6 +140,7 @@ private struct DocumentTabWidths: PreferenceKey {
 private struct WorkspaceDocumentTab: View {
     let tab: OpenedPDF
     let selected: Bool
+    let inSplit: Bool
     let select: () -> Void
     let close: () -> Void
     let slide: (DragGesture.Value) -> Void
@@ -129,7 +169,7 @@ private struct WorkspaceDocumentTab: View {
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue(tab.hasChanges ? "Unsaved changes" : "")
+            .accessibilityValue([inSplit ? "Visible in Split View" : "", tab.hasChanges ? "Unsaved changes" : ""].filter { !$0.isEmpty }.joined(separator: ", "))
             .accessibilityAction(named: Text("Close Tab"), close)
             .help(tab.filename)
 
@@ -164,7 +204,7 @@ private struct WorkspaceDocumentTab: View {
         .contentShape(RoundedRectangle(cornerRadius: 6))
         .onHover { hovered = $0 }
         .simultaneousGesture(
-            DragGesture(minimumDistance: 4, coordinateSpace: .named("documentTabs"))
+            DragGesture(minimumDistance: 4, coordinateSpace: .named("workspaceWindow"))
                 .onChanged(slide)
                 .onEnded { _ in endSlide() }
         )

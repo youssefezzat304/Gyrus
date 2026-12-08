@@ -4,6 +4,7 @@ import SwiftUI
 @Observable
 final class OpenedPDF: Identifiable {
     let id = UUID()
+    let workspace = WorkspaceRuntime()
     let document: PDFDocument
     private(set) var searchIndex: PDFSearchIndex
     private(set) var recentFile: RecentPDF

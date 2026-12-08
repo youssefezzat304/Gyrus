@@ -13,18 +13,10 @@ struct WorkspaceView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @GestureState private var sidebarDragLocation: CGPoint?
-    @State private var pageJump: PDFPageJump?
-    @State private var textSelection: PDFSelection?
-    @State private var selectionDismissal: UUID?
-    @State private var emphasizedComment: CommentMarker?
-    @State private var commentCardFrame: CGRect?
-    @State private var commentIndex: [CommentMarker] = []
-    @State private var comment: PDFComment?
-    @State private var commentPosition: CGRect?
-    @State private var commentDraft = ""
-    @State private var drawing = PDFDrawingSession()
-    @State private var folderNavigation = FolderNavigation()
-    @State private var search = DocumentSearch()
+    @Bindable var runtime: WorkspaceRuntime
+    var paneContent: AnyView? = nil
+    var canvasOnly = false
+    var openSplit: () -> Void = {}
     @FocusState private var isSearchFocused: Bool
 
     private var pageCount: Int { tab.document.pageCount }
@@ -32,8 +24,8 @@ struct WorkspaceView: View {
         Binding(get: { tab.readingState.searchQuery ?? "" }, set: { tab.readingState.searchQuery = $0 })
     }
     private var query: String { searchQuery.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var activeQuery: String? { isActive && tab.readingState.showsSearch ? query : nil }
-    private var commentsMode: Bool { !drawing.enabled && tab.readingState.sidebar.isSelected(.comments) }
+    private var activeQuery: String? { !canvasOnly && isActive && tab.readingState.showsSearch ? query : nil }
+    private var commentsMode: Bool { !runtime.drawing.enabled && tab.readingState.sidebar.isSelected(.comments) }
     private var sidebarAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
     private var documentFolder: URL { tab.recentFile.url.deletingLastPathComponent() }
 
@@ -47,27 +39,32 @@ struct WorkspaceView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ReaderToolbar(pageCount: pageCount, currentPage: tab.readingState.page, zoomPercent: $tab.readingState.zoomPercent,
-                          showsTwoPages: $tab.readingState.showsTwoPages, scrollsContinuously: $tab.readingState.scrollsContinuously,
-                          showsSearch: $tab.readingState.showsSearch, searchQuery: searchQuery, isSearchFocused: $isSearchFocused,
-                          jumpToPage: {
-                              drawing.close()
-                              pageJump = PDFPageJump(target: .page($0))
-                          },
-                          rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90),
-                          nextMatch: {
-                              if let match = search.adjacent(by: 1) { jumpToMatch(match) }
-                          }, annotationTools: annotationTools)
-            WorkspaceDivider()
-            readerPanes
+        Group {
+            if canvasOnly { readingPane } else {
+                VStack(spacing: 0) {
+                    ReaderToolbar(pageCount: pageCount, currentPage: tab.readingState.page, zoomPercent: $tab.readingState.zoomPercent,
+                                  showsTwoPages: $tab.readingState.showsTwoPages, scrollsContinuously: $tab.readingState.scrollsContinuously,
+                                  showsSearch: $tab.readingState.showsSearch, searchQuery: searchQuery, isSearchFocused: $isSearchFocused,
+                                  jumpToPage: {
+                                      runtime.drawing.close()
+                                      runtime.pageJump = PDFPageJump(target: .page($0))
+                                  },
+                                  rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90),
+                                  nextMatch: {
+                                      if let match = runtime.search.adjacent(by: 1) { jumpToMatch(match) }
+                                  }, annotationTools: annotationTools, openSplit: openSplit)
+                    WorkspaceDivider()
+                    readerPanes
+                }
+            }
         }
         .contextMenu { Button(commentsMode ? "Hide Comments" : "View Comments", action: toggleCommentsMode) }
         .onChange(of: tab.annotationRevision) { _, _ in
-            drawing.restoreSelection()
-            guard case .note(let annotation) = comment?.content else { return }
+            guard canvasOnly else { return }
+            runtime.drawing.restoreSelection()
+            guard case .note(let annotation) = runtime.comment?.content else { return }
             if annotation.page == nil {
-                if let id = PDFDrawing.read(annotation)?.id, let page = comment?.anchor.regions.first?.page,
+                if let id = PDFDrawing.read(annotation)?.id, let page = runtime.comment?.anchor.regions.first?.page,
                    let replacement = page.annotations.first(where: { PDFDrawing.read($0)?.id == id }),
                    PDFMarkup.commentText(in: replacement) != nil {
                     openComment(.note(replacement, page: page, bounds: replacement.bounds))
@@ -76,20 +73,26 @@ struct WorkspaceView: View {
                 closeComment()
                 return
             }
-            if !commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            if !runtime.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let text = PDFMarkup.commentText(in: annotation) ?? annotation.contents,
-               commentDraft != text {
-                commentDraft = text
+               runtime.commentDraft != text {
+                runtime.commentDraft = text
             }
         }
         .onChange(of: isActive) { _, active in
-            if !active { drawing.close() }
+            if !active {
+                if runtime.drawing.textEdit != nil { saveDrawingText(runtime.drawing.textDraft) }
+            }
         }
-        .onChange(of: tab.readingState.sidebar) { _, _ in drawing.close() }
-        .onChange(of: documentFolder) { _, _ in folderNavigation = FolderNavigation() }
-        .task(id: activeQuery) {
+        .onChange(of: tab.readingState.sidebar) { _, _ in
+            if canvasOnly { runtime.drawing.close() }
+        }
+        .onChange(of: documentFolder) { _, _ in
+            if canvasOnly { runtime.folderNavigation = FolderNavigation() }
+        }
+        .task(id: "\(tab.id)-\(activeQuery ?? "")") {
             guard let activeQuery else { return }
-            await search.run(query: activeQuery, on: tab.searchIndex, pageCount: pageCount)
+            await runtime.search.run(query: activeQuery, on: tab.searchIndex, pageCount: pageCount)
         }
     }
 
@@ -98,15 +101,15 @@ struct WorkspaceView: View {
             let sidebarWidth = max(220, geometry.size.width * 0.2)
             let railWidth = ReaderSidebarLayout.railWidth
             let layout = tab.readingState.sidebar
-            let showsSidebar = drawing.enabled || layout.isExpanded
-            let leadingSidebarWidth = max(sidebarWidth, railWidth + (drawing.enabled ? 246 : 220))
+            let showsSidebar = runtime.drawing.enabled || layout.isExpanded
+            let leadingSidebarWidth = max(sidebarWidth, railWidth + (runtime.drawing.enabled ? 246 : 220))
             let dropArea = CGRect(x: railWidth, y: 0, width: leadingSidebarWidth - railWidth,
                                   height: geometry.size.height)
             HStack(spacing: 0) {
                 HStack(spacing: 0) {
                     SidebarRail(layout: $tab.readingState.sidebar, drag: { sidebarDrag($0, in: dropArea) },
-                                isAnnotating: drawing.enabled, toggleAnnotations: annotationAction,
-                                leaveAnnotations: drawing.close)
+                                isAnnotating: runtime.drawing.enabled, toggleAnnotations: annotationAction,
+                                leaveAnnotations: runtime.drawing.close)
                     WorkspaceDivider(vertical: true)
                 }
                 .background(WorkspaceColors(dark: colorScheme == .dark).rail)
@@ -116,7 +119,7 @@ struct WorkspaceView: View {
                         Group {
                             if !isActive {
                                 Color.clear
-                            } else if drawing.enabled {
+                            } else if runtime.drawing.enabled {
                                 drawingInspector
                             } else if let bottom = layout.bottom {
                                 VSplitView {
@@ -137,11 +140,11 @@ struct WorkspaceView: View {
                     }
                     .transition(.offset(x: -12).combined(with: .opacity))
                 }
-                readingPane
+                if let paneContent { paneContent } else { readingPane }
                 if tab.readingState.showsSearch {
                     HStack(spacing: 0) {
                         WorkspaceDivider(vertical: true)
-                        DocumentSearchResults(query: query, search: search, pageCount: pageCount,
+                        DocumentSearchResults(query: query, search: runtime.search, pageCount: pageCount,
                                               select: jumpToMatch)
                             .frame(width: sidebarWidth)
                             .modifier(WorkspacePanel())
@@ -167,24 +170,24 @@ struct WorkspaceView: View {
             .coordinateSpace(.named("Reader panes"))
             .animation(sidebarAnimation, value: showsSidebar)
             .animation(sidebarAnimation, value: tab.readingState.showsSearch)
-            .animation(sidebarAnimation, value: textSelection != nil)
+            .animation(sidebarAnimation, value: runtime.textSelection != nil)
         }
     }
 
     @ViewBuilder
     private var drawingInspector: some View {
-        let defaultKind = drawing.tool == .select && drawing.selection.isEmpty ? drawing.lastStyleKind : nil
-        if let kind = drawing.inspectorKind ?? defaultKind {
-            PDFDrawingInspectorHost(content: PDFDrawingInspector(kind: kind, style: drawing.isEditingNoteText ?
-                                drawing.textEdit?.drawing.resolvedTextStyle ?? drawing.style(for: .note) : drawing.selection.first?.inspectorStyle ?? drawing.style(for: kind),
-                                canArrange: drawing.selectedPage != nil,
+        let defaultKind = runtime.drawing.tool == .select && runtime.drawing.selection.isEmpty ? runtime.drawing.lastStyleKind : nil
+        if let kind = runtime.drawing.inspectorKind ?? defaultKind {
+            PDFDrawingInspectorHost(content: PDFDrawingInspector(kind: kind, style: runtime.drawing.isEditingNoteText ?
+                                runtime.drawing.textEdit?.drawing.resolvedTextStyle ?? runtime.drawing.style(for: .note) : runtime.drawing.selection.first?.inspectorStyle ?? runtime.drawing.style(for: kind),
+                                canArrange: runtime.drawing.selectedPage != nil,
                                 changeStyle: { changeDrawingStyle($0, kind: kind) },
                                 arrange: changeDrawingLayer,
                                 duplicate: duplicateDrawingSelection, delete: deleteDrawingSelection,
-                                noteLink: drawing.selection.first?.link, changeNoteLink: changeNoteLink,
-                                isEditingNoteText: drawing.isEditingNoteText))
+                                noteLink: runtime.drawing.selection.first?.link, changeNoteLink: changeNoteLink,
+                                isEditingNoteText: runtime.drawing.isEditingNoteText))
                 .id(kind)
-                .disabled(isCommentDraftOpen || (drawing.textEdit != nil && !drawing.isEditingNoteText))
+                .disabled(isCommentDraftOpen || (runtime.drawing.textEdit != nil && !runtime.drawing.isEditingNoteText))
         } else {
             Text("Choose a drawing tool or select an annotation to edit its style.")
                 .font(.callout)
@@ -199,52 +202,52 @@ struct WorkspaceView: View {
         let currentPage = Binding(
             get: { tab.readingState.page },
             set: { page in
-                if isActive { tab.readingState.page = page }
+                tab.readingState.page = page
             }
         )
-        let canvas = PDFCanvas(document: tab.document, drawingTab: tab, drawingSession: drawing,
+        let canvas = PDFCanvas(document: tab.document, drawingTab: tab, drawingSession: runtime.drawing,
                          drawingBlockedByComment: isCommentDraftOpen,
                          zoomPercent: tab.readingState.zoomPercent,
                          onZoomChange: { tab.readingState.zoomPercent = $0 }, displayMode: displayMode,
                          isActive: isActive,
                          layoutRevision: tab.layoutRevision, annotationRevision: tab.annotationRevision,
-                         pageJump: pageJump,
-                         searchMatches: searchIsVisible ? search.matches : [],
-                         selectedMatchID: searchIsVisible ? search.selectedMatch?.id : nil,
-                         selectionDismissal: selectionDismissal, commentsMode: commentsMode,
+                         pageJump: runtime.pageJump,
+                         searchMatches: searchIsVisible ? runtime.search.matches : [],
+                         selectedMatchID: searchIsVisible ? runtime.search.selectedMatch?.id : nil,
+                         selectionDismissal: runtime.selectionDismissal, commentsMode: commentsMode,
                          toggleComments: toggleCommentsMode,
-                         onCommentIndex: { commentIndex = $0 },
-                         commentAnchor: comment?.anchor, commentCardFrame: commentCardFrame,
-                         emphasizedComment: emphasizedComment,
+                         onCommentIndex: { runtime.commentIndex = $0 },
+                         commentAnchor: runtime.comment?.anchor, commentCardFrame: runtime.commentCardFrame,
+                         emphasizedComment: runtime.emphasizedComment,
                          onSelectionChange: updateTextSelection, onCommentOpen: openComment,
                          onClickOutsidePDF: { id in
-                             guard comment?.id == id, case .note = comment?.content else { return }
+                             guard runtime.comment?.id == id, case .note = runtime.comment?.content else { return }
                              closeComment()
                          },
-                         onCommentAnchorChange: { commentPosition = $0 }, currentPage: currentPage,
+                         onCommentAnchorChange: { runtime.commentPosition = $0 }, currentPage: currentPage,
                          initialViewport: tab.readingState.viewport,
                          onViewportChange: { tab.readingState.viewport = $0 })
         return canvas
             .overlay {
-                if isActive, drawing.enabled, let edit = drawing.textEdit, let frame = drawing.textFrame {
-                    PDFDrawingTextEditor(edit: edit, frame: frame, scale: drawing.textScale,
-                                         cancel: closeDrawingTextEditor, save: saveDrawingText, text: $drawing.textDraft)
+                if isActive, runtime.drawing.enabled, let edit = runtime.drawing.textEdit, let frame = runtime.drawing.textFrame {
+                    PDFDrawingTextEditor(edit: edit, frame: frame, scale: runtime.drawing.textScale,
+                                         cancel: closeDrawingTextEditor, save: saveDrawingText, text: $runtime.drawing.textDraft)
                         .id(edit.id)
                 }
             }
             .overlay {
-                if isActive, let comment, let commentPosition {
+                if isActive, let comment = runtime.comment, let commentPosition = runtime.commentPosition {
                     GeometryReader { geometry in
                         PDFCommentCard(comment: comment, anchor: commentPosition, viewport: geometry.size,
                                        submit: { contents, target in
                                            guard let annotation = tab.addPageComment(contents, to: target) else { return }
-                                           self.comment = PDFComment(anchor: comment.anchor, content: .note(annotation))
+                                           runtime.comment = PDFComment(anchor: comment.anchor, content: .note(annotation))
                                            dismissTextSelection()
                                            saveComment()
                                        },
                                        close: closeComment, canEdit: tab.canAnnotate,
                                        updateNote: updateOpenComment,
-                                       onFrameChange: { commentCardFrame = $0 }, draft: $commentDraft)
+                                       onFrameChange: { runtime.commentCardFrame = $0 }, draft: $runtime.commentDraft)
                             .id(comment.id)
                     }
                 }
@@ -252,16 +255,16 @@ struct WorkspaceView: View {
     }
 
     private var annotationTools: PDFDrawingToolbar? {
-        guard isActive, drawing.enabled, tab.canAnnotate else { return nil }
-        return PDFDrawingToolbar(session: drawing,
+        guard isActive, runtime.drawing.enabled, tab.canAnnotate else { return nil }
+        return PDFDrawingToolbar(session: runtime.drawing,
                                  duplicate: duplicateDrawingSelection, delete: deleteDrawingSelection,
                                  addComment: commentOnDrawingSelection,
-                                 isDisabled: isCommentDraftOpen || drawing.textEdit != nil)
+                                 isDisabled: isCommentDraftOpen || runtime.drawing.textEdit != nil)
     }
 
     @ViewBuilder
     private var selectionToolbar: some View {
-        if isActive, !drawing.enabled, comment == nil, let textSelection {
+        if isActive, !runtime.drawing.enabled, runtime.comment == nil, let textSelection = runtime.textSelection {
             PDFTextSelectionToolbar(copy: tab.document.allowsCopying ? { copy(textSelection) } : nil,
                                     searchSelection: tab.document.allowsCopying ? { find(textSelection) } : nil,
                                     canAnnotate: tab.canAnnotate,
@@ -285,44 +288,44 @@ struct WorkspaceView: View {
     }
 
     private func toggleCommentsMode() {
-        let wasAnnotating = drawing.enabled
-        drawing.close()
+        let wasAnnotating = runtime.drawing.enabled
+        runtime.drawing.close()
         if !wasAnnotating || !tab.readingState.sidebar.isSelected(.comments) {
             tab.readingState.sidebar.select(.comments)
         }
     }
 
     private var isCommentDraftOpen: Bool {
-        if case .draft = comment?.content { return true }
+        if case .draft = runtime.comment?.content { return true }
         return false
     }
 
     private var annotationAction: (() -> Void)? {
-        guard tab.canAnnotate, !drawing.enabled || drawing.textEdit == nil else { return nil }
+        guard tab.canAnnotate, !runtime.drawing.enabled || runtime.drawing.textEdit == nil else { return nil }
         return { toggleAnnotations() }
     }
 
     private func toggleAnnotations() {
-        if drawing.enabled {
-            drawing.close()
+        if runtime.drawing.enabled {
+            runtime.drawing.close()
         } else {
             dismissTextSelection()
-            drawing.enabled = true
-            drawing.choose(.select)
+            runtime.drawing.enabled = true
+            runtime.drawing.choose(.select)
         }
     }
 
     private func changeDrawingStyle(_ style: PDFDrawing.Style, kind: PDFDrawing.Kind) {
-        if drawing.isEditingNoteText {
-            drawing.updateNoteTextStyle(style)
+        if runtime.drawing.isEditingNoteText {
+            runtime.drawing.updateNoteTextStyle(style)
             return
         }
-        guard let page = drawing.selectedPage, let first = drawing.selection.first else {
-            drawing.styles[kind] = style
+        guard let page = runtime.drawing.selectedPage, let first = runtime.drawing.selection.first else {
+            runtime.drawing.styles[kind] = style
             return
         }
         let previous = first.inspectorStyle
-        let changed = drawing.selection.map { original in
+        let changed = runtime.drawing.selection.map { original in
             var next = original
             if previous.color != style.color {
                 next.style.color = style.color
@@ -352,39 +355,39 @@ struct WorkspaceView: View {
             }
             return next
         }
-        if tab.editDrawings(on: page, putting: changed) { drawing.select(changed, on: page) }
+        if tab.editDrawings(on: page, putting: changed) { runtime.drawing.select(changed, on: page) }
     }
 
     private func changeNoteLink(_ link: String?) {
-        guard let page = drawing.selectedPage else { return }
-        let changed = drawing.selection.map { original in
+        guard let page = runtime.drawing.selectedPage else { return }
+        let changed = runtime.drawing.selection.map { original in
             var next = original
             if next.kind == .note { next.link = link }
             return next
         }
-        if tab.editDrawings(on: page, putting: changed) { drawing.select(changed, on: page) }
+        if tab.editDrawings(on: page, putting: changed) { runtime.drawing.select(changed, on: page) }
     }
 
     private func changeDrawingLayer(_ direction: PDFDrawingLayer) {
-        guard let page = drawing.selectedPage else { return }
-        tab.changeDrawingLayer(on: page, selected: Set(drawing.selection.map(\.id)), direction: direction)
+        guard let page = runtime.drawing.selectedPage else { return }
+        tab.changeDrawingLayer(on: page, selected: Set(runtime.drawing.selection.map(\.id)), direction: direction)
     }
 
     private func duplicateDrawingSelection() {
-        guard let page = drawing.selectedPage else { return }
-        let duplicates = drawing.makeDuplicates(in: page.bounds(for: .cropBox))
-        if tab.editDrawings(on: page, putting: duplicates) { drawing.select(duplicates, on: page) }
-        drawing.focusCanvas = UUID()
+        guard let page = runtime.drawing.selectedPage else { return }
+        let duplicates = runtime.drawing.makeDuplicates(in: page.bounds(for: .cropBox))
+        if tab.editDrawings(on: page, putting: duplicates) { runtime.drawing.select(duplicates, on: page) }
+        runtime.drawing.focusCanvas = UUID()
     }
 
     private func deleteDrawingSelection() {
-        guard let page = drawing.selectedPage else { return }
-        if tab.editDrawings(on: page, removing: Set(drawing.selection.map(\.id))) { drawing.select([], on: nil) }
-        drawing.focusCanvas = UUID()
+        guard let page = runtime.drawing.selectedPage else { return }
+        if tab.editDrawings(on: page, removing: Set(runtime.drawing.selection.map(\.id))) { runtime.drawing.select([], on: nil) }
+        runtime.drawing.focusCanvas = UUID()
     }
 
     private func commentOnDrawingSelection() {
-        guard let page = drawing.selectedPage, drawing.selection.count == 1, let selected = drawing.selection.first,
+        guard let page = runtime.drawing.selectedPage, runtime.drawing.selection.count == 1, let selected = runtime.drawing.selection.first,
               let annotation = page.annotations.first(where: { PDFDrawing.read($0)?.id == selected.id }) else { return }
         if PDFMarkup.commentText(in: annotation) != nil {
             openComment(.note(annotation, page: page, bounds: annotation.bounds))
@@ -394,7 +397,7 @@ struct WorkspaceView: View {
     }
 
     private func saveDrawingText(_ text: String) {
-        guard let edit = drawing.textEdit else { return }
+        guard let edit = runtime.drawing.textEdit else { return }
         var updated = edit.drawing
         updated.text = text
         if updated.kind != .note, edit.isNew || updated.text != edit.drawing.text {
@@ -404,64 +407,64 @@ struct WorkspaceView: View {
                               CGPoint(x: bounds.minX + size.width, y: bounds.maxY)]
         }
         if tab.editDrawings(on: edit.page, putting: [updated]) || updated == edit.drawing {
-            drawing.finishPlacement(of: updated.kind)
-            if drawing.tool == .select { drawing.select([updated], on: edit.page) }
+            runtime.drawing.finishPlacement(of: updated.kind)
+            if runtime.drawing.tool == .select { runtime.drawing.select([updated], on: edit.page) }
             closeDrawingTextEditor()
         }
     }
 
     private func closeDrawingTextEditor() {
-        drawing.textEdit = nil
-        drawing.textDraft = ""
-        drawing.textFrame = nil
-        drawing.focusCanvas = UUID()
+        runtime.drawing.textEdit = nil
+        runtime.drawing.textDraft = ""
+        runtime.drawing.textFrame = nil
+        runtime.drawing.focusCanvas = UUID()
     }
 
     private func openComment(_ next: PDFComment) {
         guard isActive else { return }
-        if case .draft = comment?.content { return }
-        commentPosition = nil
-        commentCardFrame = nil
-        emphasizedComment = nil
-        commentDraft = ""
+        if case .draft = runtime.comment?.content { return }
+        runtime.commentPosition = nil
+        runtime.commentCardFrame = nil
+        runtime.emphasizedComment = nil
+        runtime.commentDraft = ""
         if case .note(let annotation) = next.content {
-            commentDraft = PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""
+            runtime.commentDraft = PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""
         }
-        comment = next
+        runtime.comment = next
     }
 
     private func openCommentMarker(_ marker: CommentMarker) {
-        if case .draft = comment?.content { return }
-        if case .note(let annotation) = comment?.content, annotation === marker.annotation {
+        if case .draft = runtime.comment?.content { return }
+        if case .note(let annotation) = runtime.comment?.content, annotation === marker.annotation {
             closeComment()
             return
         }
-        pageJump = PDFPageJump(target: .comment(marker.page, marker.bounds))
+        runtime.pageJump = PDFPageJump(target: .comment(marker.page, marker.bounds))
         openComment(.note(marker.annotation, page: marker.page, bounds: marker.bounds))
-        emphasizedComment = marker
+        runtime.emphasizedComment = marker
     }
 
     private func updateOpenComment(_ text: String) {
-        guard case .note(let annotation) = comment?.content,
+        guard case .note(let annotation) = runtime.comment?.content,
               tab.updateComment(annotation, text: text) else { return }
         saveComment()
     }
 
     private func closeComment() {
-        comment = nil
-        commentPosition = nil
-        commentCardFrame = nil
-        emphasizedComment = nil
-        commentDraft = ""
-        if drawing.enabled { drawing.focusCanvas = UUID() }
+        runtime.comment = nil
+        runtime.commentPosition = nil
+        runtime.commentCardFrame = nil
+        runtime.emphasizedComment = nil
+        runtime.commentDraft = ""
+        if runtime.drawing.enabled { runtime.drawing.focusCanvas = UUID() }
     }
 
     private func updateTextSelection(_ selection: PDFSelection?) {
         if let selection, let text = selection.string,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            textSelection = selection
+            runtime.textSelection = selection
         } else {
-            textSelection = nil
+            runtime.textSelection = nil
         }
     }
 
@@ -480,8 +483,8 @@ struct WorkspaceView: View {
     }
 
     private func dismissTextSelection() {
-        textSelection = nil
-        selectionDismissal = UUID()
+        runtime.textSelection = nil
+        runtime.selectionDismissal = UUID()
     }
 
     @ViewBuilder
@@ -489,22 +492,22 @@ struct WorkspaceView: View {
         switch panel {
         case .thumbnails:
             ThumbnailSidebar(pageCount: pageCount, currentPage: tab.readingState.page, tab: tab) {
-                pageJump = PDFPageJump(target: .page($0))
+                runtime.pageJump = PDFPageJump(target: .page($0))
             }
         case .outline:
             OutlineSidebar(document: tab.document, currentPage: tab.readingState.page,
                            disclosure: $tab.readingState.outlineDisclosure) {
-                pageJump = PDFPageJump(target: .destination($0))
+                runtime.pageJump = PDFPageJump(target: .destination($0))
             }
         case .files:
             filesSidebar
         case .comments:
-            CommentsSidebar(comments: commentIndex, selected: emphasizedComment, open: openCommentMarker)
+            CommentsSidebar(comments: runtime.commentIndex, selected: runtime.emphasizedComment, open: openCommentMarker)
         }
     }
 
     private var filesSidebar: some View {
-        FileBrowserSidebar(documentURL: tab.recentFile.url, navigation: $folderNavigation,
+        FileBrowserSidebar(documentURL: tab.recentFile.url, navigation: $runtime.folderNavigation,
                            folderAccess: folderAccess, favorites: favoriteFolders, openDocumentURLs: openDocumentURLs,
                            isSplit: tab.readingState.sidebar.isSplit,
                            toggleSplit: { tab.readingState.sidebar.toggleFilesSplit() }, openFile: openFile)
@@ -515,7 +518,7 @@ struct WorkspaceView: View {
             .updating($sidebarDragLocation) { value, location, _ in location = value.location }
             .onEnded { value in
                 guard dropArea.contains(value.location) else { return }
-                drawing.close()
+                runtime.drawing.close()
                 tab.readingState.sidebar.place(panel, onTop: value.location.y < dropArea.midY)
             }
     }
@@ -544,8 +547,8 @@ struct WorkspaceView: View {
     }
 
     private func jumpToMatch(_ match: PDFSearchMatch) {
-        search.select(match)
-        pageJump = PDFPageJump(target: .searchMatch(match))
+        runtime.search.select(match)
+        runtime.pageJump = PDFPageJump(target: .searchMatch(match))
     }
 
     private func rotationAction(by degrees: Int) -> (() -> Void)? {
@@ -671,6 +674,7 @@ private struct ReaderToolbar: View {
     let rotateRight: (() -> Void)?
     let nextMatch: () -> Void
     let annotationTools: PDFDrawingToolbar?
+    let openSplit: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
 
@@ -717,6 +721,10 @@ private struct ReaderToolbar: View {
                 scrollsContinuously.toggle()
             }
             .help(scrollsContinuously ? "Turn off continuous scrolling" : "Turn on continuous scrolling")
+
+            separator
+            ReaderButton("Open PDF in Split View", symbol: "text.page.and.line.vertical.and.text.page", action: openSplit)
+                .help("Open PDF in Split View")
 
             if let annotationTools {
                 separator

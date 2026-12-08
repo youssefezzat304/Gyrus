@@ -7,6 +7,7 @@ private struct ReaderSession: Codable, Equatable {
     let files: [RecentPDF]
     let selectedURL: URL?
     let showsHome: Bool
+    var splitURLs: [URL]? = nil
 }
 
 struct ContentView: View {
@@ -15,6 +16,12 @@ struct ContentView: View {
     @State private var didLoadSession = false
     @State private var tabs: [OpenedPDF] = []
     @State private var selectedTabIndex = 0
+    @State private var splitIDs: [UUID] = []
+    @State private var splitPicker = false
+    @State private var pendingSplit = false
+    @State private var tabDrop: (UUID, CGPoint)?
+    @State private var canvasFrame = CGRect.zero
+    @State private var splitHandle = PDFSplitHandle()
     @State private var documentHistory = DocumentNavigationHistory()
     @State private var lockedPDF: OpenedPDF?
     @State private var showsFilePicker = false
@@ -34,7 +41,7 @@ struct ContentView: View {
     private var selectedTabID: UUID? { selectedTab?.id }
     private var isHome: Bool { showsHome || tabs.isEmpty }
     private var readerSession: ReaderSession {
-        ReaderSession(files: tabs.map(\.recentFile), selectedURL: selectedTab?.recentFile.url, showsHome: isHome)
+        ReaderSession(files: tabs.map(\.recentFile), selectedURL: selectedTab?.recentFile.url, showsHome: isHome, splitURLs: splitIDs.compactMap { id in tabs.first { $0.id == id }?.recentFile.url })
     }
 
     private var recentFiles: [RecentPDF] {
@@ -62,6 +69,7 @@ struct ContentView: View {
                 }
             }
         }
+        .coordinateSpace(name: "workspaceWindow")
         .frame(minWidth: 960, minHeight: 600)
         .toolbar {
             if isHome {
@@ -80,8 +88,11 @@ struct ContentView: View {
                 )
             }
         }
+        .fileImporter(isPresented: $splitPicker, allowedContentTypes: [.pdf]) { result in
+            if case .success = result { pendingSplit = true; openPDF(result) }
+        }
         .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: [.pdf], onCompletion: { openPDF($0) })
-        .sheet(item: $lockedPDF) { pdf in
+        .sheet(item: $lockedPDF, onDismiss: { pendingSplit = false }) { pdf in
             PDFPasswordSheet(filename: pdf.filename) { password in
                 guard pdf.unlock(with: password) else { return false }
                 lockedPDF = nil
@@ -133,25 +144,99 @@ struct ContentView: View {
         }
     }
 
+    private func workspace(_ tab: OpenedPDF, canvasOnly: Bool = false, content: AnyView? = nil) -> some View {
+        WorkspaceView(tab: tab, isActive: tab.id == selectedTabID && !isHome,
+                      folderAccess: folderAccess, favoriteFolders: favoriteFolders,
+                      openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openPDF(.success($0)) },
+                      saveComment: { _ = save(tab) }, runtime: tab.workspace,
+                      paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true })
+    }
+
+    private var isSplitVisible: Bool {
+        splitIDs.count == 2 && selectedTabID.map { splitIDs.contains($0) } == true
+    }
+
+    private var visibleTabs: [OpenedPDF] {
+        let ids = isSplitVisible ? splitIDs : selectedTabID.map { [$0] } ?? []
+        return ids.compactMap { id in tabs.first { $0.id == id && !$0.document.isLocked } }
+    }
+
     private var documentReaders: some View {
-        ZStack {
-            ForEach(tabs.filter { !$0.document.isLocked }) { tab in
-                let isSelected = tab.id == selectedTabID
-                WorkspaceView(tab: tab, isActive: isSelected && !isHome,
-                               folderAccess: folderAccess, favoriteFolders: favoriteFolders,
-                               openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openPDF(.success($0)) },
-                               saveComment: { _ = save(tab) })
-                    .opacity(isSelected ? 1 : 0)
-                    .allowsHitTesting(isSelected)
-                    .accessibilityHidden(!isSelected)
-                    .disabled(!isSelected)
+        Group {
+            if let selectedTab, !selectedTab.document.isLocked {
+                workspace(selectedTab, content: AnyView(
+                    HSplitView {
+                        ForEach(visibleTabs) { tab in
+                            VStack(spacing: 0) {
+                                if isSplitVisible {
+                                    HStack {
+                                        Text(tab.filename).lineLimit(1).font(.system(size: 12, weight: tab.id == selectedTabID ? .medium : .regular))
+                                        Spacer()
+                                        Button { splitIDs = [] } label: { Image(systemName: "rectangle") }
+                                            .buttonStyle(.plain).help("Return to Single View")
+                                    }.padding(8).background(tab.id == selectedTabID ? Color.accentColor.opacity(0.1) : Color.clear)
+                                }
+                                workspace(tab, canvasOnly: true)
+                            }
+                            .padding(.horizontal, isSplitVisible ? 6 : 0)
+                            .frame(minWidth: 240)
+                            .accessibilityElement(children: .contain)
+                            .accessibilityLabel("PDF pane: \(tab.filename)")
+                            .accessibilityValue(tab.id == selectedTabID ? "Active" : "Inactive")
+                            .accessibilityAction(named: Text("Activate PDF")) { selectTab(tab) }
+                            .background(PaneActivation(activate: { selectTab(tab) }, splitViewFound: { splitHandle.view = $0 }))
+                        }
+                    }
+                    .overlay {
+                        if isSplitVisible { PDFSplitDivider(handle: splitHandle) }
+                    }
+                    .background(GeometryReader { geometry in
+                        Color.clear.onAppear { canvasFrame = geometry.frame(in: .named("workspaceWindow")) }
+                            .onChange(of: geometry.frame(in: .named("workspaceWindow"))) { _, frame in canvasFrame = frame }
+                    })
+                    .overlay {
+                        if let drop = tabDrop, canvasFrame.contains(drop.1) {
+                            HStack {
+                                dropTarget("View on Left", selected: drop.1.x < canvasFrame.midX)
+                                dropTarget("View on Right", selected: drop.1.x >= canvasFrame.midX)
+                            }.padding(12).allowsHitTesting(false)
+                        }
+                    }
+                ))
             }
         }
     }
 
+    private func dropTarget(_ title: String, selected: Bool) -> some View {
+        Text(title).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.accentColor.opacity(selected ? 0.22 : 0.06))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor.opacity(selected ? 0.8 : 0.2)))
+    }
+
+    private func placeInSplit(_ tab: OpenedPDF, right: Bool? = nil) {
+        guard let current = selectedTab else { pendingSplit = false; return }
+        if current.id == tab.id && (right == nil || splitIDs.count != 2) { pendingSplit = false; return }
+        if !isSplitVisible { splitIDs = [current.id, tab.id] }
+        let slot = right.map { $0 ? 1 : 0 } ?? (splitIDs.firstIndex(of: current.id) == 0 ? 1 : 0)
+        if splitIDs.contains(tab.id) {
+            if splitIDs[slot] != tab.id { splitIDs.swapAt(0, 1) }
+        } else { splitIDs[slot] = tab.id }
+        let active = selectedTabID
+        tabs = DocumentTabOrdering.connected(tabs, group: splitIDs)
+        if let active, let index = tabs.firstIndex(where: { $0.id == active }) { selectedTabIndex = index }
+        pendingSplit = false
+        selectTab(tab)
+    }
+
     private var documentBar: some View {
         DocumentTabBar(tabs: tabs, selectedID: isHome ? nil : selectedTabID,
-                       select: selectTab, close: requestClose, reorder: reorderTab)
+                       select: selectTab, close: requestClose, reorder: reorderTab, splitIDs: splitIDs,
+                       dragIntoWorkspace: { id, point, ended in
+                           tabDrop = ended ? nil : (id, point)
+                           if ended, canvasFrame.contains(point), let tab = tabs.first(where: { $0.id == id }) {
+                               placeInSplit(tab, right: point.x >= canvasFrame.midX)
+                           }
+                       })
             .onChange(of: selectedTabID, initial: true) { _, selectedID in
                 if let selectedID { documentHistory.visit(selectedID) }
             }
@@ -159,12 +244,13 @@ struct ContentView: View {
 
     private func reorderTab(_ id: UUID, relativeTo target: UUID, after: Bool) {
         let selected = selectedTabID
-        tabs = DocumentTabOrdering.reordered(tabs, moving: id, relativeTo: target, after: after)
+        tabs = DocumentTabOrdering.reordered(tabs, moving: id, relativeTo: target, after: after, group: splitIDs)
         if let selected, let index = tabs.firstIndex(where: { $0.id == selected }) { selectedTabIndex = index }
     }
 
     private func selectTab(_ tab: OpenedPDF) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        if pendingSplit { placeInSplit(tab); return }
         documentHistory.visit(tab.id)
         selectedTabIndex = index
         showsHome = false
@@ -207,6 +293,7 @@ struct ContentView: View {
                 showPDF(pdf)
             }
         } catch {
+            pendingSplit = false
             openError = error.localizedDescription
         }
     }
@@ -248,7 +335,11 @@ struct ContentView: View {
             restored.append(pdf)
         }
         tabs = restored
-        selectedTabIndex = selectedIndex ?? 0
+        splitIDs = (saved.splitURLs ?? []).compactMap { url in restored.first { $0.recentFile.url == url }?.id }
+        if splitIDs.count != 2 { splitIDs = [] }
+        let restoredSelection = selectedIndex.flatMap { restored.indices.contains($0) ? restored[$0].id : nil }
+        tabs = DocumentTabOrdering.connected(tabs, group: splitIDs)
+        selectedTabIndex = tabs.firstIndex { $0.id == restoredSelection } ?? 0
         showsHome = saved.showsHome || restored.isEmpty
         if !isHome, let selectedTab, selectedTab.document.isLocked { lockedPDF = selectedTab }
     }
@@ -260,9 +351,11 @@ struct ContentView: View {
 
     private func showPDF(_ pdf: OpenedPDF) {
         guard pdf.document.pageCount > 0 else {
+            pendingSplit = false
             openError = "“\(pdf.filename)” has no pages to display."
             return
         }
+        let splitAnchor = selectedTab
         preparePDF(pdf)
         let nextIndex = min(selectedTabIndex + 1, tabs.count)
         tabs.insert(pdf, at: nextIndex)
@@ -270,6 +363,13 @@ struct ContentView: View {
         selectedTabIndex = nextIndex
         showsHome = false
         recordRecent(pdf.recentFile)
+        let active = selectedTabID
+        tabs = DocumentTabOrdering.connected(tabs, group: splitIDs)
+        if let active, let index = tabs.firstIndex(where: { $0.id == active }) { selectedTabIndex = index }
+        if pendingSplit, let splitAnchor {
+            selectedTabIndex = tabs.firstIndex { $0.id == splitAnchor.id } ?? 0
+            placeInSplit(pdf)
+        }
     }
 
     private func preparePDF(_ pdf: OpenedPDF) {
@@ -327,6 +427,12 @@ struct ContentView: View {
 
     private func closeTab(_ tab: OpenedPDF) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        if splitIDs.contains(tab.id) {
+            let remaining = splitIDs.first { $0 != tab.id }
+            let wasVisible = isSplitVisible
+            splitIDs = []
+            if wasVisible, let remaining, let next = tabs.firstIndex(where: { $0.id == remaining }) { selectedTabIndex = next }
+        }
         tabs.remove(at: index)
         documentHistory.retainOpenDocuments(Set(tabs.map(\.id)))
         if tabs.isEmpty {
@@ -354,9 +460,10 @@ struct ContentView: View {
 #if DEBUG
 // Deterministic workspace rendering without restoring a user's session or favorites.
 extension ContentView {
-    static func workspaceFixture(tabs: [OpenedPDF], home: Bool, defaults: UserDefaults) -> Self {
+    static func workspaceFixture(tabs: [OpenedPDF], home: Bool, defaults: UserDefaults, split: Bool = false) -> Self {
         var view = Self()
         view._tabs = State(initialValue: tabs)
+        view._splitIDs = State(initialValue: split ? Array(tabs.prefix(2).map(\.id)) : [])
         view._showsHome = State(initialValue: home)
         view._didLoadSession = State(initialValue: true)
         view._favoriteFolders = State(initialValue: FavoriteFolders(defaults: defaults))

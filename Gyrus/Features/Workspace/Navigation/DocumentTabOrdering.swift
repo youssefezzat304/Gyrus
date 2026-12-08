@@ -33,13 +33,37 @@ enum DocumentTabOrdering {
         return nil
     }
 
-    static func reordered<T: Identifiable>(_ items: [T], moving id: T.ID, relativeTo target: T.ID, after: Bool) -> [T] {
-        guard id != target, let source = items.firstIndex(where: { $0.id == id }),
+    static func connected<T: Identifiable>(_ items: [T], group: [T.ID]) -> [T] {
+        guard group.count == 2, let first = items.firstIndex(where: { group.contains($0.id) }) else { return items }
+        let members = items.filter { group.contains($0.id) }
+        guard members.count == 2 else { return items }
+        var result = items.filter { !group.contains($0.id) }
+        result.insert(contentsOf: members, at: first)
+        return result
+    }
+
+    static func units<ID: Hashable>(_ ids: [ID], group: [ID]) -> [[ID]] {
+        var result: [[ID]] = []
+        for id in ids {
+            if group.contains(id) {
+                if !result.contains(where: { $0.contains(id) }) { result.append(ids.filter { group.contains($0) }) }
+            } else { result.append([id]) }
+        }
+        return result
+    }
+
+    static func reordered<T: Identifiable>(_ items: [T], moving id: T.ID, relativeTo target: T.ID,
+                                           after: Bool, group: [T.ID] = []) -> [T] {
+        let items = connected(items, group: group)
+        let moving = group.contains(id) ? group : [id]
+        guard !moving.contains(target), items.contains(where: { $0.id == id }),
               items.contains(where: { $0.id == target }) else { return items }
-        var result = items
-        let item = result.remove(at: source)
-        let destination = result.firstIndex(where: { $0.id == target })!
-        result.insert(item, at: destination + (after ? 1 : 0))
+        let moved = items.filter { moving.contains($0.id) }
+        var result = items.filter { !moving.contains($0.id) }
+        let targets = group.contains(target) ? group : [target]
+        let indices = result.indices.filter { targets.contains(result[$0].id) }
+        guard let destination = after ? indices.last : indices.first else { return items }
+        result.insert(contentsOf: moved, at: destination + (after ? 1 : 0))
         return result
     }
 }

@@ -1,0 +1,18 @@
+import SwiftUI
+import PDFKit
+
+@Observable
+final class WorkspaceRuntime {
+    var pageJump: PDFPageJump?
+    var textSelection: PDFSelection?
+    var selectionDismissal: UUID?
+    var emphasizedComment: CommentMarker?
+    var commentCardFrame: CGRect?
+    var commentIndex: [CommentMarker] = []
+    var comment: PDFComment?
+    var commentPosition: CGRect?
+    var commentDraft = ""
+    var drawing = PDFDrawingSession()
+    var folderNavigation = FolderNavigation()
+    var search = DocumentSearch()
+}
