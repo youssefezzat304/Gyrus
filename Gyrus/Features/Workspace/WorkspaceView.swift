@@ -14,6 +14,7 @@ struct WorkspaceView: View {
     @Environment(\.colorScheme) private var colorScheme
     @GestureState private var sidebarDragLocation: CGPoint?
     @Bindable var runtime: WorkspaceRuntime
+    @Bindable var sidebars: WorkspaceSidebarState
     var paneContent: AnyView? = nil
     var canvasOnly = false
     var openSplit: () -> Void = {}
@@ -24,8 +25,8 @@ struct WorkspaceView: View {
         Binding(get: { tab.readingState.searchQuery ?? "" }, set: { tab.readingState.searchQuery = $0 })
     }
     private var query: String { searchQuery.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var activeQuery: String? { !canvasOnly && isActive && tab.readingState.showsSearch ? query : nil }
-    private var commentsMode: Bool { !runtime.drawing.enabled && tab.readingState.sidebar.isSelected(.comments) }
+    private var activeQuery: String? { !canvasOnly && isActive && sidebars.showsSearch ? query : nil }
+    private var commentsMode: Bool { !runtime.drawing.enabled && sidebars.layout.isSelected(.comments) }
     private var sidebarAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
     private var documentFolder: URL { tab.recentFile.url.deletingLastPathComponent() }
 
@@ -44,7 +45,7 @@ struct WorkspaceView: View {
                 VStack(spacing: 0) {
                     ReaderToolbar(pageCount: pageCount, currentPage: tab.readingState.page, zoomPercent: $tab.readingState.zoomPercent,
                                   showsTwoPages: $tab.readingState.showsTwoPages, scrollsContinuously: $tab.readingState.scrollsContinuously,
-                                  showsSearch: $tab.readingState.showsSearch, searchQuery: searchQuery, isSearchFocused: $isSearchFocused,
+                                  showsSearch: $sidebars.showsSearch, searchQuery: searchQuery, isSearchFocused: $isSearchFocused,
                                   jumpToPage: {
                                       runtime.drawing.close()
                                       runtime.pageJump = PDFPageJump(target: .page($0))
@@ -84,7 +85,7 @@ struct WorkspaceView: View {
                 if runtime.drawing.textEdit != nil { saveDrawingText(runtime.drawing.textDraft) }
             }
         }
-        .onChange(of: tab.readingState.sidebar) { _, _ in
+        .onChange(of: sidebars.layout) { _, _ in
             if canvasOnly { runtime.drawing.close() }
         }
         .onChange(of: documentFolder) { _, _ in
@@ -100,14 +101,14 @@ struct WorkspaceView: View {
         GeometryReader { geometry in
             let sidebarWidth = max(220, geometry.size.width * 0.2)
             let railWidth = ReaderSidebarLayout.railWidth
-            let layout = tab.readingState.sidebar
+            let layout = sidebars.layout
             let showsSidebar = runtime.drawing.enabled || layout.isExpanded
             let leadingSidebarWidth = max(sidebarWidth, railWidth + (runtime.drawing.enabled ? 246 : 220))
             let dropArea = CGRect(x: railWidth, y: 0, width: leadingSidebarWidth - railWidth,
                                   height: geometry.size.height)
             HStack(spacing: 0) {
                 HStack(spacing: 0) {
-                    SidebarRail(layout: $tab.readingState.sidebar, drag: { sidebarDrag($0, in: dropArea) },
+                    SidebarRail(layout: $sidebars.layout, drag: { sidebarDrag($0, in: dropArea) },
                                 isAnnotating: runtime.drawing.enabled, toggleAnnotations: annotationAction,
                                 leaveAnnotations: runtime.drawing.close)
                     WorkspaceDivider(vertical: true)
@@ -141,7 +142,7 @@ struct WorkspaceView: View {
                     .transition(.offset(x: -12).combined(with: .opacity))
                 }
                 if let paneContent { paneContent } else { readingPane }
-                if tab.readingState.showsSearch {
+                if sidebars.showsSearch {
                     HStack(spacing: 0) {
                         WorkspaceDivider(vertical: true)
                         DocumentSearchResults(query: query, search: runtime.search, pageCount: pageCount,
@@ -155,7 +156,7 @@ struct WorkspaceView: View {
             .clipped()
             .overlay(alignment: .bottom) {
                 let leadingWidth = showsSidebar ? leadingSidebarWidth : railWidth + 1
-                let trailingWidth = tab.readingState.showsSearch ? sidebarWidth + 1 : 0
+                let trailingWidth = sidebars.showsSearch ? sidebarWidth + 1 : 0
                 selectionToolbar
                     .offset(x: (leadingWidth - trailingWidth) / 2)
             }
@@ -169,7 +170,7 @@ struct WorkspaceView: View {
             }
             .coordinateSpace(.named("Reader panes"))
             .animation(sidebarAnimation, value: showsSidebar)
-            .animation(sidebarAnimation, value: tab.readingState.showsSearch)
+            .animation(sidebarAnimation, value: sidebars.showsSearch)
             .animation(sidebarAnimation, value: runtime.textSelection != nil)
         }
     }
@@ -198,7 +199,7 @@ struct WorkspaceView: View {
     }
 
     private var readingPane: some View {
-        let searchIsVisible = tab.readingState.showsSearch && isActive
+        let searchIsVisible = sidebars.showsSearch && isActive
         let currentPage = Binding(
             get: { tab.readingState.page },
             set: { page in
@@ -290,8 +291,8 @@ struct WorkspaceView: View {
     private func toggleCommentsMode() {
         let wasAnnotating = runtime.drawing.enabled
         runtime.drawing.close()
-        if !wasAnnotating || !tab.readingState.sidebar.isSelected(.comments) {
-            tab.readingState.sidebar.select(.comments)
+        if !wasAnnotating || !sidebars.layout.isSelected(.comments) {
+            sidebars.layout.select(.comments)
         }
     }
 
@@ -477,7 +478,7 @@ struct WorkspaceView: View {
     private func find(_ selection: PDFSelection) {
         guard let text = selection.string else { return }
         searchQuery.wrappedValue = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        tab.readingState.showsSearch = true
+        sidebars.showsSearch = true
         isSearchFocused = true
         dismissTextSelection()
     }
@@ -509,8 +510,8 @@ struct WorkspaceView: View {
     private var filesSidebar: some View {
         FileBrowserSidebar(documentURL: tab.recentFile.url, navigation: $runtime.folderNavigation,
                            folderAccess: folderAccess, favorites: favoriteFolders, openDocumentURLs: openDocumentURLs,
-                           isSplit: tab.readingState.sidebar.isSplit,
-                           toggleSplit: { tab.readingState.sidebar.toggleFilesSplit() }, openFile: openFile)
+                           isSplit: sidebars.layout.isSplit,
+                           toggleSplit: { sidebars.layout.toggleFilesSplit() }, openFile: openFile)
     }
 
     private func sidebarDrag(_ panel: SidebarPanel, in dropArea: CGRect) -> some Gesture {
@@ -519,7 +520,7 @@ struct WorkspaceView: View {
             .onEnded { value in
                 guard dropArea.contains(value.location) else { return }
                 runtime.drawing.close()
-                tab.readingState.sidebar.place(panel, onTop: value.location.y < dropArea.midY)
+                sidebars.layout.place(panel, onTop: value.location.y < dropArea.midY)
             }
     }
 

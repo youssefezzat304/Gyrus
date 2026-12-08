@@ -8,6 +8,8 @@ private struct ReaderSession: Codable, Equatable {
     let selectedURL: URL?
     let showsHome: Bool
     var splitURLs: [URL]? = nil
+    var sidebarLayout: ReaderSidebarLayout? = nil
+    var showsSearch: Bool? = nil
 }
 
 struct ContentView: View {
@@ -22,6 +24,7 @@ struct ContentView: View {
     @State private var tabDrop: (UUID, CGPoint)?
     @State private var canvasFrame = CGRect.zero
     @State private var splitHandle = PDFSplitHandle()
+    @State private var sidebars = WorkspaceSidebarState()
     @State private var documentHistory = DocumentNavigationHistory()
     @State private var lockedPDF: OpenedPDF?
     @State private var showsFilePicker = false
@@ -41,7 +44,7 @@ struct ContentView: View {
     private var selectedTabID: UUID? { selectedTab?.id }
     private var isHome: Bool { showsHome || tabs.isEmpty }
     private var readerSession: ReaderSession {
-        ReaderSession(files: tabs.map(\.recentFile), selectedURL: selectedTab?.recentFile.url, showsHome: isHome, splitURLs: splitIDs.compactMap { id in tabs.first { $0.id == id }?.recentFile.url })
+        ReaderSession(files: tabs.map(\.recentFile), selectedURL: selectedTab?.recentFile.url, showsHome: isHome, splitURLs: splitIDs.compactMap { id in tabs.first { $0.id == id }?.recentFile.url }, sidebarLayout: sidebars.layout, showsSearch: sidebars.showsSearch)
     }
 
     private var recentFiles: [RecentPDF] {
@@ -148,7 +151,7 @@ struct ContentView: View {
         WorkspaceView(tab: tab, isActive: tab.id == selectedTabID && !isHome,
                       folderAccess: folderAccess, favoriteFolders: favoriteFolders,
                       openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openPDF(.success($0)) },
-                      saveComment: { _ = save(tab) }, runtime: tab.workspace,
+                      saveComment: { _ = save(tab) }, runtime: tab.workspace, sidebars: sidebars,
                       paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true })
     }
 
@@ -340,6 +343,8 @@ struct ContentView: View {
         let restoredSelection = selectedIndex.flatMap { restored.indices.contains($0) ? restored[$0].id : nil }
         tabs = DocumentTabOrdering.connected(tabs, group: splitIDs)
         selectedTabIndex = tabs.firstIndex { $0.id == restoredSelection } ?? 0
+        sidebars.layout = saved.sidebarLayout ?? selectedTab?.readingState.sidebar ?? ReaderSidebarLayout()
+        sidebars.showsSearch = saved.showsSearch ?? selectedTab?.readingState.showsSearch ?? false
         showsHome = saved.showsHome || restored.isEmpty
         if !isHome, let selectedTab, selectedTab.document.isLocked { lockedPDF = selectedTab }
     }
@@ -460,8 +465,10 @@ struct ContentView: View {
 #if DEBUG
 // Deterministic workspace rendering without restoring a user's session or favorites.
 extension ContentView {
-    static func workspaceFixture(tabs: [OpenedPDF], home: Bool, defaults: UserDefaults, split: Bool = false) -> Self {
+    static func workspaceFixture(tabs: [OpenedPDF], home: Bool, defaults: UserDefaults, split: Bool = false, sidebars: WorkspaceSidebarState? = nil) -> Self {
         var view = Self()
+        view._sidebars = State(initialValue: sidebars ?? WorkspaceSidebarState(layout: tabs.first?.readingState.sidebar ?? ReaderSidebarLayout(),
+            showsSearch: tabs.first?.readingState.showsSearch ?? false))
         view._tabs = State(initialValue: tabs)
         view._splitIDs = State(initialValue: split ? Array(tabs.prefix(2).map(\.id)) : [])
         view._showsHome = State(initialValue: home)

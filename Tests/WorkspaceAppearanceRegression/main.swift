@@ -245,6 +245,30 @@ try MainActor.assumeIsolated {
     drag(from: CGPoint(x: 460, y: 20), to: CGPoint(x: 25, y: 20), in: groupedHost)
     check(groupProbe.tabs.map(\.id) == grouped.map(\.id), "Native dragging the second group member must move both PDFs back")
     print("PASS: native group dragging from either member retains adjacency in both directions")
+    let sharedSidebars = WorkspaceSidebarState()
+    let sidebarHost = try render(ContentView.workspaceFixture(tabs: grouped, home: false, defaults: defaults,
+        sidebars: sharedSidebars).defaultAppStorage(defaults).environment(\.colorScheme, .dark),
+                                size: CGSize(width: 1280, height: 820), name: "shared-sidebar-layout")
+    click(CGPoint(x: 23, y: 156), in: sidebarHost)
+    check(sharedSidebars.layout.isSelected(.outline), "Outline rail button must update workspace panel selection")
+    sharedSidebars.showsSearch = true
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    let beforeSwitch = descendants(sidebarHost).compactMap { $0 as? PDFCanvas.DocumentView }.first!
+    let widthWithBothSidebars = beforeSwitch.bounds.width
+    click(CGPoint(x: 590, y: 20), in: sidebarHost)
+    let afterSwitch = descendants(sidebarHost).compactMap { $0 as? PDFCanvas.DocumentView }.first!
+    check(afterSwitch.document === third.document, "Standalone PDF must become active")
+    check(sharedSidebars.layout.isSelected(.outline) && sharedSidebars.showsSearch,
+          "Switching PDFs must preserve Outline and the right search panel")
+    check(abs(afterSwitch.bounds.width - widthWithBothSidebars) < 2, "Both sidebars must remain visibly open after switching")
+    click(CGPoint(x: 23, y: 156), in: sidebarHost)
+    check(!sharedSidebars.layout.isExpanded, "Outline rail button must collapse the shared sidebar")
+    let collapsedWidth = afterSwitch.bounds.width
+    click(CGPoint(x: 100, y: 20), in: sidebarHost)
+    let afterReturn = descendants(sidebarHost).compactMap { $0 as? PDFCanvas.DocumentView }.first!
+    check(!sharedSidebars.layout.isExpanded && abs(afterReturn.bounds.width - collapsedWidth) < 2,
+          "Collapsed left sidebar and open right sidebar must persist when returning to another PDF")
+    print("PASS: native Outline selection, shared search visibility, and persistent expanded/collapsed sidebars across PDFs")
     let tabProbe = TabSlideProbe(tabs: longTabs)
     let slidingHost = try render(TabSlideHarness(probe: tabProbe)
         .modifier(WorkspaceScope(enabled: true)).environment(\.colorScheme, .dark),
@@ -290,18 +314,19 @@ try MainActor.assumeIsolated {
     tab.readingState.zoomPercent = 100
     tab.readingState.sidebar.select(.outline)
     print("PASS: thumbnail clicks, pinch zoom state and bounds, bidirectional tab ordering")
-    let annotated = try render(ContentView.workspaceFixture(tabs: [tab], home: false, defaults: defaults)
+    let annotationSidebars = WorkspaceSidebarState(layout: tab.readingState.sidebar)
+    let annotated = try render(ContentView.workspaceFixture(tabs: [tab], home: false, defaults: defaults, sidebars: annotationSidebars)
         .defaultAppStorage(defaults).environment(\.colorScheme, .dark),
                                size: CGSize(width: 960, height: 600), name: "before-annotation")
     click(CGPoint(x: 23, y: 288), in: annotated)
     check(descendants(annotated).contains { $0 is PDFDrawingInspectorHostingView }, "Annotation rail button must open its inspector")
-    tab.readingState.showsSearch = true
+    annotationSidebars.showsSearch = true
     RunLoop.current.run(until: Date().addingTimeInterval(0.2))
     check(descendants(annotated).contains { $0 is PDFDrawingInspectorHostingView }, "Opening search must retain annotation mode")
     let bitmap = annotated.bitmapImageRepForCachingDisplay(in: annotated.bounds)!
     annotated.cacheDisplay(in: annotated.bounds, to: bitmap)
     try bitmap.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent("annotation-with-search.png"))
-    tab.readingState.showsSearch = false
+    annotationSidebars.showsSearch = false
     print("PASS: workspace size/appearance matrix, native PDF background, Home fixtures, unchanged document, annotation with search")
     var note = PDFDrawing(kind: .note, style: .standard(for: .note),
                           points: [CGPoint(x: 0, y: 0), CGPoint(x: 300, y: 300)])
