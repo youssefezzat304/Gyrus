@@ -7,6 +7,7 @@ struct FolderNavigation {
     private var backHistory: [URL] = []
     private var forwardHistory: [URL] = []
     var expandedFolders: Set<URL> = []
+    var selectedFolder: URL?
 
     var canGoBack: Bool { !backHistory.isEmpty }
     var canGoForward: Bool { !forwardHistory.isEmpty }
@@ -16,18 +17,21 @@ struct FolderNavigation {
         backHistory.append(current)
         forwardHistory.removeAll()
         directory = destination
+        selectedFolder = nil
     }
 
     mutating func goBack(from current: URL) {
         guard let previous = backHistory.popLast() else { return }
         forwardHistory.append(current)
         directory = previous
+        selectedFolder = nil
     }
 
     mutating func goForward(from current: URL) {
         guard let next = forwardHistory.popLast() else { return }
         backHistory.append(current)
         directory = next
+        selectedFolder = nil
     }
 }
 
@@ -87,6 +91,7 @@ struct FileBrowserSidebar: View {
             ScrollView {
                 FolderListing(directory: directory, depth: 0, revision: folderAccess.revision,
                               currentDocument: documentURL, expandedFolders: $navigation.expandedFolders,
+                              selectedFolder: $navigation.selectedFolder,
                               visit: { navigation.visit($0, from: directory) }, openFile: openFile,
                               requestAccess: chooseFolder)
                     .padding(6)
@@ -96,6 +101,7 @@ struct FileBrowserSidebar: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Files")
+        .onChange(of: directory) { _, _ in navigation.selectedFolder = nil }
     }
 
     private var header: some View {
@@ -150,6 +156,7 @@ private struct FolderListing: View {
     let revision: Int
     let currentDocument: URL
     @Binding var expandedFolders: Set<URL>
+    @Binding var selectedFolder: URL?
     let visit: (URL) -> Void
     let openFile: (URL) -> Void
     let requestAccess: (URL) -> Void
@@ -164,6 +171,7 @@ private struct FolderListing: View {
                     if expandedFolders.contains(entry.url), entry.kind == .folder {
                         FolderListing(directory: entry.url, depth: depth + 1, revision: revision,
                                       currentDocument: currentDocument, expandedFolders: $expandedFolders,
+                                      selectedFolder: $selectedFolder,
                                       visit: visit, openFile: openFile, requestAccess: requestAccess)
                     }
                 }
@@ -214,6 +222,7 @@ private struct FolderListing: View {
 
     private func row(_ entry: FolderEntry) -> some View {
         let isCurrent = currentDocument == entry.url
+        let isSelected = selectedFolder == entry.url || (selectedFolder == nil && isCurrent)
         let isExpanded = expandedFolders.contains(entry.url)
         let unavailable = entry.kind == .unavailable
 
@@ -239,8 +248,10 @@ private struct FolderListing: View {
 
             Button {
                 switch entry.kind {
-                case .folder: visit(entry.url)
-                case .pdf: openFile(entry.url)
+                case .folder: selectedFolder = entry.url
+                case .pdf:
+                    selectedFolder = nil
+                    openFile(entry.url)
                 case .unavailable: break
                 }
             } label: {
@@ -258,11 +269,21 @@ private struct FolderListing: View {
                 .padding(.horizontal, 4)
                 .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
             }
-            .buttonStyle(ReaderButtonStyle(isSelected: isCurrent, selectionColor: Color(nsColor: .systemTeal)))
+            .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: Color(nsColor: .systemTeal)))
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                if entry.kind == .folder { visit(entry.url) }
+            })
             .disabled(unavailable)
             .accessibilityLabel(entry.name)
-            .accessibilityAddTraits(isCurrent ? .isSelected : [])
-            .help(entry.name)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityAction(named: Text("Open")) {
+                switch entry.kind {
+                case .folder: visit(entry.url)
+                case .pdf: openFile(entry.url)
+                case .unavailable: break
+                }
+            }
+            .help(entry.kind == .folder ? "\(entry.name) · Double-click to open" : entry.name)
         }
     }
 }
