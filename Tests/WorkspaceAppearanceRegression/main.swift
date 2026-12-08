@@ -179,7 +179,8 @@ try MainActor.assumeIsolated {
         return OpenedPDF(recentFile: source.recentFile, document: PDFDocument(data: source.document.dataRepresentation()!)!,
                          data: source.document.dataRepresentation()!, url: source.recentFile.url, readingState: state)
     }
-    let splitHost = try render(ContentView.workspaceFixture(tabs: splitDocuments, home: false, defaults: defaults, split: true)
+    let splitSidebars = WorkspaceSidebarState(layout: splitDocuments[0].readingState.sidebar)
+    let splitHost = try render(ContentView.workspaceFixture(tabs: splitDocuments, home: false, defaults: defaults, split: true, sidebars: splitSidebars)
         .defaultAppStorage(defaults).environment(\.colorScheme, .dark),
                               size: CGSize(width: 1280, height: 820), name: "split-view")
     let splitCanvases = descendants(splitHost).compactMap { $0 as? PDFCanvas.DocumentView }
@@ -194,6 +195,20 @@ try MainActor.assumeIsolated {
     click(splitHost.convert(CGPoint(x: secondCanvas.bounds.midX, y: secondCanvas.bounds.midY), from: secondCanvas), in: splitHost)
     check(secondCanvas.isActive, "Clicking the right pane must activate its document")
     check(descendants(splitHost).contains { $0 === secondCanvas }, "Activation must preserve the native PDF canvas")
+    let splitSizes = splitCanvases.map { $0.bounds.size }
+    let splitScales = splitCanvases.map { $0.scaleFactor }
+    splitSidebars.showsSearch = true
+    RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+    check(splitCanvases.map { $0.bounds.size } == splitSizes, "Opening overlays must not resize either split PDF")
+    check(zip(splitCanvases, splitScales).allSatisfy { abs($0.0.scaleFactor - $0.1) < 0.001 }, "Opening overlays must preserve both PDF scales")
+    let firstCanvas = splitCanvases.first { $0.document === splitDocuments[0].document }!
+    click(splitHost.convert(CGPoint(x: firstCanvas.bounds.midX, y: firstCanvas.bounds.midY), from: firstCanvas), in: splitHost)
+    check(firstCanvas.isActive, "Uncovered left PDF must activate normally")
+    click(CGPoint(x: 1170, y: 170), in: splitHost)
+    check(firstCanvas.isActive && !secondCanvas.isActive, "Interacting with the right sidebar must not activate the PDF below it")
+    click(splitHost.convert(CGPoint(x: secondCanvas.bounds.midX, y: secondCanvas.bounds.midY), from: secondCanvas), in: splitHost)
+    splitSidebars.showsSearch = false
+    RunLoop.current.run(until: Date().addingTimeInterval(0.4))
     let inactivePageBeforeThumbnail = splitDocuments[0].readingState.page
     click(CGPoint(x: 180, y: 310), in: splitHost)
     check(splitDocuments[1].readingState.page == 2 && splitDocuments[0].readingState.page == inactivePageBeforeThumbnail,
@@ -210,6 +225,9 @@ try MainActor.assumeIsolated {
     check(droppedCanvases.contains { $0.document === splitDocuments[1].document && $0.isActive },
           "The dropped PDF must become active")
     print("PASS: native tab drag into the PDF area creates and activates a second pane")
+    let dropRegions = droppedCanvases[0].overlayRegions!
+    check(!dropRegions.acceptsDrop(at: CGPoint(x: 120, y: 140)), "An overlay-covered PDF area must not accept a split drop")
+
     drag(from: CGPoint(x: 400, y: 20), to: CGPoint(x: 430, y: 350), in: dropHost)
     let movedCanvases = descendants(dropHost).compactMap { $0 as? PDFCanvas.DocumentView }
     let movedRightPDF = movedCanvases.first { $0.document === splitDocuments[1].document }!
@@ -223,6 +241,17 @@ try MainActor.assumeIsolated {
     let third = OpenedPDF(recentFile: RecentPDF(url: thirdURL), document: document,
                           data: document.dataRepresentation()!, url: thirdURL, readingState: reading)
     let grouped = [splitDocuments[0], splitDocuments[1], third]
+    let reversedPaneOrder = [splitDocuments[1].id, splitDocuments[0].id]
+    let screenOrdered = DocumentTabOrdering.connected(grouped, group: reversedPaneOrder)
+    check(screenOrdered.map(\.id) == reversedPaneOrder + [third.id],
+          "Connected tabs must follow left/right pane order rather than their earlier tab positions")
+    check(DocumentTabOrdering.units(grouped.map(\.id), group: reversedPaneOrder)[0] == reversedPaneOrder,
+          "Group drag units must use the same left/right order as the screen")
+    let movedScreenOrdered = DocumentTabOrdering.reordered(grouped, moving: splitDocuments[0].id,
+        relativeTo: third.id, after: true, group: reversedPaneOrder)
+    check(movedScreenOrdered.map(\.id) == [third.id] + reversedPaneOrder,
+          "Moving the group must preserve the pane-aligned tab order")
+    print("PASS: grouped tabs and drag units follow pane order, including reversed split placement")
     let movedGroup = DocumentTabOrdering.reordered(grouped, moving: splitDocuments[1].id,
         relativeTo: third.id, after: true, group: splitDocuments.map(\.id))
     check(movedGroup.map(\.id) == [third.id, splitDocuments[0].id, splitDocuments[1].id], "Either member must move the entire connected group")
@@ -290,6 +319,11 @@ try MainActor.assumeIsolated {
     let sidebarHost = try render(ContentView.workspaceFixture(tabs: grouped, home: false, defaults: defaults,
         sidebars: sharedSidebars).defaultAppStorage(defaults).environment(\.colorScheme, .dark),
                                 size: CGSize(width: 1280, height: 820), name: "shared-sidebar-layout")
+    let fullCanvas = descendants(sidebarHost).compactMap { $0 as? PDFCanvas.DocumentView }.first!
+    let fullBounds = fullCanvas.bounds.size
+    let initialScale = fullCanvas.scaleFactor
+    let initialZoom = grouped[0].readingState.zoomPercent
+    let initialPage = grouped[0].readingState.page
     click(CGPoint(x: 23, y: 156), in: sidebarHost)
     check(sharedSidebars.layout.isSelected(.outline), "Outline rail button must update workspace panel selection")
     sharedSidebars.showsSearch = true
@@ -297,15 +331,25 @@ try MainActor.assumeIsolated {
     RunLoop.current.run(until: Date().addingTimeInterval(0.4))
     let beforeSwitch = descendants(sidebarHost).compactMap { $0 as? PDFCanvas.DocumentView }.first!
     let widthWithBothSidebars = beforeSwitch.bounds.width
+    check(beforeSwitch === fullCanvas && beforeSwitch.bounds.size == fullBounds,
+          "Opening sidebars must retain the PDF canvas and its full viewport size")
+    check(abs(beforeSwitch.scaleFactor - initialScale) < 0.001 && grouped[0].readingState.zoomPercent == initialZoom && grouped[0].readingState.page == initialPage,
+          "Opening sidebars must preserve PDF zoom and reading position")
+    let panelPoint = sidebarHost.convert(CGPoint(x: 180, y: 310), to: nil)
+    check(beforeSwitch.overlayRegions!.contains(windowPoint: panelPoint, window: window), "Sidebar cards must register native input exclusions")
+    check(!beforeSwitch.overlayRegions!.acceptsDrop(at: CGPoint(x: 180, y: 310)), "Sidebar cards must reject PDF split drops")
+    check(beforeSwitch.overlayRegions!.acceptsDrop(at: CGPoint(x: 640, y: 400)), "Uncovered PDF areas must accept split drops")
+
     click(CGPoint(x: 590, y: 20), in: sidebarHost)
     let afterSwitch = descendants(sidebarHost).compactMap { $0 as? PDFCanvas.DocumentView }.first!
     check(afterSwitch.document === third.document, "Standalone PDF must become active")
     check(sharedSidebars.layout.isSelected(.outline) && sharedSidebars.showsSearch,
           "Switching PDFs must preserve Outline and the right search panel")
-    check(abs(afterSwitch.bounds.width - widthWithBothSidebars) < 2, "Both sidebars must remain visibly open after switching: before \(widthWithBothSidebars), after \(afterSwitch.bounds.width)")
+    check(abs(afterSwitch.bounds.width - widthWithBothSidebars) < 2, "Floating sidebars must preserve viewport width across document switching")
     click(CGPoint(x: 23, y: 156), in: sidebarHost)
     check(!sharedSidebars.layout.isExpanded, "Outline rail button must collapse the shared sidebar")
     let collapsedWidth = afterSwitch.bounds.width
+    check(abs(collapsedWidth - widthWithBothSidebars) < 2, "Collapsing a sidebar must not resize the PDF")
     click(CGPoint(x: 100, y: 20), in: sidebarHost)
     let afterReturn = descendants(sidebarHost).compactMap { $0 as? PDFCanvas.DocumentView }.first!
     check(!sharedSidebars.layout.isExpanded && abs(afterReturn.bounds.width - collapsedWidth) < 2,

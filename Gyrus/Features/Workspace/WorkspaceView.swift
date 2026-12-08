@@ -15,9 +15,11 @@ struct WorkspaceView: View {
     @GestureState private var sidebarDragLocation: CGPoint?
     @Bindable var runtime: WorkspaceRuntime
     @Bindable var sidebars: WorkspaceSidebarState
+    let overlayRegions: WorkspaceOverlayRegions
     var paneContent: AnyView? = nil
     var canvasOnly = false
     var openSplit: () -> Void = {}
+    var closeSplit: (() -> Void)? = nil
     @FocusState private var isSearchFocused: Bool
 
     private var pageCount: Int { tab.document.pageCount }
@@ -53,13 +55,16 @@ struct WorkspaceView: View {
                                   rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90),
                                   nextMatch: {
                                       if let match = runtime.search.adjacent(by: 1) { jumpToMatch(match) }
-                                  }, annotationTools: annotationTools, openSplit: openSplit)
+                                  }, annotationTools: annotationTools, openSplit: openSplit, closeSplit: closeSplit)
                     WorkspaceDivider()
                     readerPanes
                 }
             }
         }
-        .contextMenu { Button(commentsMode ? "Hide Comments" : "View Comments", action: toggleCommentsMode) }
+        .contextMenu {
+            Button(commentsMode ? "Hide Comments" : "View Comments", action: toggleCommentsMode)
+            if let closeSplit { Button("Return to Single View", systemImage: "rectangle", action: closeSplit) }
+        }
         .onChange(of: tab.annotationRevision) { _, _ in
             guard canvasOnly else { return }
             runtime.drawing.restoreSelection()
@@ -108,7 +113,11 @@ struct WorkspaceView: View {
             let dropArea = CGRect(x: railWidth + inset, y: inset,
                                   width: leadingSidebarWidth - railWidth,
                                   height: max(0, geometry.size.height - inset * 2))
-            HStack(spacing: 0) {
+            ZStack {
+                Group { if let paneContent { paneContent } else { readingPane } }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .overlay(alignment: .leading) {
                 HStack(spacing: 0) {
                     HStack(spacing: 0) {
                         SidebarRail(layout: $sidebars.layout, drag: { sidebarDrag($0, in: dropArea) },
@@ -142,13 +151,16 @@ struct WorkspaceView: View {
                     }
                 }
                 .modifier(WorkspaceFloatingSidebar())
+                .background(OverlayRegionAnchor(regions: overlayRegions))
                 .padding(inset)
-                if let paneContent { paneContent } else { readingPane }
+            }
+            .overlay(alignment: .trailing) {
                 if sidebars.showsSearch {
                     DocumentSearchResults(query: query, search: runtime.search, pageCount: pageCount,
                                           select: jumpToMatch)
                         .frame(width: sidebarWidth)
                         .modifier(WorkspaceFloatingSidebar())
+                        .background(OverlayRegionAnchor(regions: overlayRegions))
                         .padding(inset)
                         .transition(.offset(x: 12).combined(with: .opacity))
                 }
@@ -156,10 +168,7 @@ struct WorkspaceView: View {
             .background(Color(nsColor: WorkspaceColors(dark: colorScheme == .dark).canvas))
             .clipped()
             .overlay(alignment: .bottom) {
-                let leadingWidth = (showsSidebar ? leadingSidebarWidth : railWidth) + inset * 2
-                let trailingWidth = sidebars.showsSearch ? sidebarWidth + inset * 2 : 0
                 selectionToolbar
-                    .offset(x: (leadingWidth - trailingWidth) / 2)
             }
             .overlay(alignment: .leading) {
                 if let location = sidebarDragLocation, dropArea.contains(location) {
@@ -212,7 +221,7 @@ struct WorkspaceView: View {
                          drawingBlockedByComment: isCommentDraftOpen,
                          zoomPercent: tab.readingState.zoomPercent,
                          onZoomChange: { tab.readingState.zoomPercent = $0 }, displayMode: displayMode,
-                         isActive: isActive,
+                         isActive: isActive, overlayRegions: overlayRegions,
                          layoutRevision: tab.layoutRevision, annotationRevision: tab.annotationRevision,
                          pageJump: runtime.pageJump,
                          searchMatches: searchIsVisible ? runtime.search.matches : [],
@@ -284,7 +293,7 @@ struct WorkspaceView: View {
                                     erase: tab.canEraseMarkup(in: textSelection) ? {
                                         tab.eraseMarkup(in: textSelection)
                                         dismissTextSelection()
-                                    } : nil)
+                                    } : nil, overlayRegions: overlayRegions)
                 .padding(.bottom, 18)
                 .transition(.opacity)
         }
@@ -678,6 +687,7 @@ private struct ReaderToolbar: View {
     let nextMatch: () -> Void
     let annotationTools: PDFDrawingToolbar?
     let openSplit: () -> Void
+    let closeSplit: (() -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
 
@@ -728,6 +738,9 @@ private struct ReaderToolbar: View {
             separator
             ReaderButton("Open PDF in Split View", symbol: "text.page.and.line.vertical.and.text.page", action: openSplit)
                 .help("Open PDF in Split View")
+                .contextMenu {
+                    if let closeSplit { Button("Return to Single View", systemImage: "rectangle", action: closeSplit) }
+                }
 
             if let annotationTools {
                 separator
@@ -743,11 +756,15 @@ private struct ReaderToolbar: View {
                          action: zoomAction(to: zoomLevels.first { $0 > zoomPercent }))
             HStack(spacing: 3) {
                 zoomMenu
-                ReaderNumberField(label: "Zoom percentage", value: zoomPercent, range: 50...400,
-                                  width: 40, acceptsPercentSign: true,
-                                  apply: { zoomPercent = $0 })
-                Text("%")
-                    .accessibilityHidden(true)
+                HStack(spacing: 3) {
+                    ReaderNumberField(label: "Zoom percentage", value: zoomPercent, range: 50...400,
+                                      width: 40, acceptsPercentSign: true,
+                                      apply: { zoomPercent = $0 })
+                    Text("%")
+                        .accessibilityHidden(true)
+                }
+                .background(ZoomScrollControl(value: $zoomPercent))
+                .help("Scroll up to zoom in, down to zoom out")
             }
             .fixedSize()
         }
@@ -849,7 +866,7 @@ private struct ReaderNumberField: View {
             .modifier(ReaderFieldBackground())
             .modifier(WorkspaceFocus(focused: isFocused))
             .onChange(of: value, initial: true) { oldValue, value in
-                if !isFocused || draft == String(oldValue) { draft = String(value) }
+                if acceptsPercentSign || !isFocused || draft == String(oldValue) { draft = String(value) }
             }
             .onChange(of: isFocused) { _, focused in
                 if !focused { draft = String(value) }

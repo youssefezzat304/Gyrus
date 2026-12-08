@@ -49,10 +49,3 @@ Run the hosted appearance and interaction checks (optionally provide an output d
 ```sh
 Tests/run-workspace-appearance.sh /tmp/gyrus-appearance-artifacts
 ```
-
-The runner discovers Swift sources recursively and excludes the app entry point. Run the independent navigation checks with:
-
-```sh
-swiftc Gyrus/Features/Workspace/Navigation/DocumentNavigationHistory.swift Tests/DocumentNavigationHistory/main.swift -o /tmp/gyrus-navigation-tests
-/tmp/gyrus-navigation-tests
-```

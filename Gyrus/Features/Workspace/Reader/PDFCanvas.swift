@@ -22,6 +22,7 @@ struct PDFCanvas: NSViewRepresentable {
     let onZoomChange: (Int) -> Void
     let displayMode: PDFDisplayMode
     let isActive: Bool
+    let overlayRegions: WorkspaceOverlayRegions
     let layoutRevision: Int
     let annotationRevision: Int
     let pageJump: PDFPageJump?
@@ -55,6 +56,8 @@ struct PDFCanvas: NSViewRepresentable {
     func updateNSView(_ view: DocumentView, context: Context) {
         view.backgroundColor = context.environment.workspaceStyled ?
             WorkspaceColors(dark: context.environment.colorScheme == .dark).canvas : .underPageBackgroundColor
+        view.overlayRegions = overlayRegions
+        overlayRegions.registerPDF(view)
         view.isActive = isActive
         if !view.isMagnifying && !view.zoomPublishScheduled { view.zoomPercent = CGFloat(zoomPercent) }
         view.onZoomChange = onZoomChange
@@ -143,6 +146,7 @@ struct PDFCanvas: NSViewRepresentable {
 
     final class DocumentView: PDFView {
         var isActive = false
+        var overlayRegions: WorkspaceOverlayRegions?
         var zoomPercent: CGFloat = 100
         var isMagnifying = false
         var onZoomChange: ((Int) -> Void)?
@@ -212,6 +216,7 @@ struct PDFCanvas: NSViewRepresentable {
             guard window != nil else { return }
             inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseUp, .magnify]) { [weak self] event in
                 guard let self, self.isActive, let window = self.window, event.window === window else { return event }
+                if event.type == .magnify, self.overlayRegions?.contains(windowPoint: event.locationInWindow, window: event.window) == true { return event }
                 if event.type == .magnify {
                     guard self.isMagnifying || self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
                     self.magnify(with: event)
@@ -228,6 +233,7 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         private func isOutsidePDF(at windowPoint: CGPoint) -> Bool {
+            if overlayRegions?.contains(windowPoint: windowPoint, window: window) == true { return true }
             let point = convert(windowPoint, from: nil)
             let overlayPoint = CGPoint(x: point.x - bounds.minX,
                                        y: isFlipped ? point.y - bounds.minY : bounds.maxY - point.y)

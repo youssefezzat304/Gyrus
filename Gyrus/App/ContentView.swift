@@ -26,6 +26,7 @@ struct ContentView: View {
     @State private var tabDrop: (UUID, CGPoint)?
     @State private var canvasFrame = CGRect.zero
     @State private var splitHandle = PDFSplitHandle()
+    @State private var overlayRegions = WorkspaceOverlayRegions()
     @State private var sidebars = WorkspaceSidebarState()
     @State private var documentHistory = DocumentNavigationHistory()
     @State private var lockedPDF: OpenedPDF?
@@ -75,6 +76,7 @@ struct ContentView: View {
                 }
             }
         }
+        .background(OverlayRegionAnchor(regions: overlayRegions, workspace: true))
         .coordinateSpace(name: "workspaceWindow")
         .frame(minWidth: 960, minHeight: 600)
         .toolbar {
@@ -157,8 +159,9 @@ struct ContentView: View {
         WorkspaceView(tab: tab, isActive: tab.id == selectedTabID && !isHome,
                       folderAccess: folderAccess, favoriteFolders: favoriteFolders,
                       openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openPDF(.success($0)) },
-                      saveComment: { _ = save(tab) }, runtime: tab.workspace, sidebars: sidebars,
-                      paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true })
+                      saveComment: { _ = save(tab) }, runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
+                      paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true },
+                      closeSplit: isSplitVisible ? { selectTab(tab); splitIDs = [] } : nil)
     }
 
     private var isSplitVisible: Bool {
@@ -177,16 +180,6 @@ struct ContentView: View {
                     HSplitView {
                         ForEach(visibleTabs) { tab in
                             VStack(spacing: 0) {
-                                if isSplitVisible {
-                                    HStack {
-                                        Text(tab.filename).lineLimit(1).font(.system(size: 12, weight: tab.id == selectedTabID ? .medium : .regular))
-                                        Spacer()
-                                        Button { splitIDs = [] } label: { Image(systemName: "rectangle") }
-                                            .buttonStyle(.plain).help("Return to Single View")
-                                    }.padding(8)
-                                    .foregroundStyle(tab.id == selectedTabID ? Color(white: 0.12) : WorkspaceColors(dark: colorScheme == .dark).text)
-                                    .background(tab.id == selectedTabID ? Color(white: 0.82) : Color.clear)
-                                }
                                 workspace(tab, canvasOnly: true)
                             }
                             .padding(.horizontal, isSplitVisible ? 6 : 0)
@@ -195,7 +188,7 @@ struct ContentView: View {
                             .accessibilityLabel("PDF pane: \(tab.filename)")
                             .accessibilityValue(tab.id == selectedTabID ? "Active" : "Inactive")
                             .accessibilityAction(named: Text("Activate PDF")) { selectTab(tab) }
-                            .background(PaneActivation(activate: { selectTab(tab) }, splitViewFound: { splitHandle.view = $0 }))
+                            .background(PaneActivation(overlayRegions: overlayRegions, activate: { selectTab(tab) }, splitViewFound: { splitHandle.view = $0 }))
                         }
                     }
                     .overlay {
@@ -206,7 +199,7 @@ struct ContentView: View {
                             .onChange(of: geometry.frame(in: .named("workspaceWindow"))) { _, frame in canvasFrame = frame }
                     })
                     .overlay {
-                        if let drop = tabDrop, canvasFrame.contains(drop.1) {
+                        if let drop = tabDrop, !isHome, overlayRegions.acceptsDrop(at: drop.1) {
                             HStack {
                                 dropTarget("View on Left", selected: drop.1.x < canvasFrame.midX)
                                 dropTarget("View on Right", selected: drop.1.x >= canvasFrame.midX)
@@ -247,7 +240,7 @@ struct ContentView: View {
                        select: selectTab, close: requestClose, reorder: reorderTab, splitIDs: splitIDs,
                        dragIntoWorkspace: { id, point, ended in
                            tabDrop = ended ? nil : (id, point)
-                           if ended, canvasFrame.contains(point), let tab = tabs.first(where: { $0.id == id }) {
+                           if ended, !isHome, overlayRegions.acceptsDrop(at: point), let tab = tabs.first(where: { $0.id == id }) {
                                placeInSplit(tab, right: point.x >= canvasFrame.midX)
                            }
                        })

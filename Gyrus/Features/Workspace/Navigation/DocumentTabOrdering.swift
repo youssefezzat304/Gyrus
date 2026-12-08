@@ -34,8 +34,9 @@ enum DocumentTabOrdering {
     }
 
     static func connected<T: Identifiable>(_ items: [T], group: [T.ID]) -> [T] {
-        guard group.count == 2, let first = items.firstIndex(where: { group.contains($0.id) }) else { return items }
-        let members = items.filter { group.contains($0.id) }
+        guard group.count == 2, Set(group).count == 2, let first = items.firstIndex(where: { group.contains($0.id) }) else { return items }
+        // The group order is the screen order: left pane first, right pane second.
+        let members = group.compactMap { id in items.first { $0.id == id } }
         guard members.count == 2 else { return items }
         var result = items.filter { !group.contains($0.id) }
         result.insert(contentsOf: members, at: first)
@@ -46,7 +47,7 @@ enum DocumentTabOrdering {
         var result: [[ID]] = []
         for id in ids {
             if group.contains(id) {
-                if !result.contains(where: { $0.contains(id) }) { result.append(ids.filter { group.contains($0) }) }
+                if !result.contains(where: { $0.contains(id) }) { result.append(group.filter { ids.contains($0) }) }
             } else { result.append([id]) }
         }
         return result

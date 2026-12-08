@@ -128,6 +128,13 @@ struct WorkspaceFloatingSidebar: ViewModifier {
             .frame(maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .background { WorkspaceSurface(kind: .floating, radius: 16, drawsBorder: false) }
+            .background {
+                // Catch clicks on empty card space without competing with its controls.
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(.clear)
+                    .contentShape(RoundedRectangle(cornerRadius: 16))
+                    .onTapGesture { }
+            }
             .overlay {
                 // The card border must sit above opaque scroll views and inspector content.
                 RoundedRectangle(cornerRadius: 16)

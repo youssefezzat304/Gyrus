@@ -10,6 +10,7 @@ struct PDFTextSelectionToolbar: View {
     let applyMarkup: (PDFTextMarkup, PDFMarkupStyle, Bool) -> Void
     let comment: () -> Void
     let erase: (() -> Void)?
+    var overlayRegions: WorkspaceOverlayRegions? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -66,6 +67,9 @@ struct PDFTextSelectionToolbar: View {
         .accessibilityLabel("Selected text actions")
         .onExitCommand {
             if showsOptions { closeOptions() }
+        }
+        .background {
+            if let overlayRegions { OverlayRegionAnchor(regions: overlayRegions, radius: 12) }
         }
         .scaleEffect(1.2, anchor: .bottom)
     }
