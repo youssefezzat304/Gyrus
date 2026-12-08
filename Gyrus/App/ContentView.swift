@@ -150,31 +150,11 @@ struct ContentView: View {
     }
 
     private var documentBar: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal) {
-                HStack(spacing: 4) {
-                    ForEach(tabs) { tab in
-                        WorkspaceDocumentTab(
-                            tab: tab, selected: tab.id == selectedTabID && !isHome,
-                            select: { selectTab(tab) },
-                            close: { requestClose(tab) },
-                            reorder: { id, after in reorderTab(id, relativeTo: tab.id, after: after) }
-                        )
-                        .id(tab.id)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 40)
-            }
-            .scrollIndicators(.hidden)
-            .accessibilityLabel("Document tabs")
+        DocumentTabBar(tabs: tabs, selectedID: isHome ? nil : selectedTabID,
+                       select: selectTab, close: requestClose, reorder: reorderTab)
             .onChange(of: selectedTabID, initial: true) { _, selectedID in
-                if let selectedID {
-                    documentHistory.visit(selectedID)
-                    proxy.scrollTo(selectedID)
-                }
+                if let selectedID { documentHistory.visit(selectedID) }
             }
-        }
     }
 
     private func reorderTab(_ id: UUID, relativeTo target: UUID, after: Bool) {
@@ -356,89 +336,6 @@ struct ContentView: View {
             selectedTabIndex -= 1
         } else if index == selectedTabIndex {
             selectedTabIndex = min(index, tabs.count - 1)
-        }
-    }
-}
-
-// Flat document navigation; elevation and lighting belong to the navigation rail.
-private struct WorkspaceDocumentTab: View {
-    let tab: OpenedPDF
-    let selected: Bool
-    let select: () -> Void
-    let close: () -> Void
-    let reorder: (UUID, Bool) -> Void
-    @State private var width: CGFloat = 1
-    @State private var dropTargeted = false
-    @Environment(\.colorScheme) private var scheme
-    @State private var hovered = false
-
-    private var showsClose: Bool { selected || hovered }
-    private var colors: WorkspaceColors { WorkspaceColors(dark: scheme == .dark) }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Button(action: select) {
-                HStack(spacing: 6) {
-                    Text(tab.filename)
-                        .font(.system(size: 13, weight: selected ? .medium : .regular))
-                        .foregroundStyle(selected ? colors.text : colors.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if tab.hasChanges {
-                        Circle().fill(colors.secondary).frame(width: 5, height: 5)
-                    }
-                }
-                .frame(minWidth: 80, maxWidth: 260, minHeight: 32, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue(tab.hasChanges ? "Unsaved changes" : "")
-            .accessibilityAction(named: Text("Close Tab"), close)
-            .help(tab.filename)
-
-            Button(action: close) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(colors.secondary)
-                    .frame(width: 20, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .opacity(showsClose ? 1 : 0)
-            .allowsHitTesting(showsClose)
-            .disabled(!showsClose)
-            .accessibilityHidden(!showsClose)
-            .accessibilityLabel("Close \(tab.filename)")
-            .help("Close \(tab.filename)")
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 6)
-        .background {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(selected ? colors.panel : colors.text.opacity(hovered ? 0.025 : 0))
-                .overlay(alignment: .top) {
-                    if selected {
-                        Color.white.opacity(scheme == .dark ? 0.06 : 0.7)
-                            .frame(height: 1).padding(.horizontal, 6)
-                    }
-                }
-                .allowsHitTesting(false)
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 6))
-        .onHover { hovered = $0 }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-        .draggable(DocumentTabDrag(id: tab.id))
-        .dropDestination(for: DocumentTabDrag.self) { items, location in
-            guard let item = items.first else { return false }
-            reorder(item.id, location.x > width / 2)
-            return true
-        } isTargeted: { dropTargeted = $0 }
-        .overlay {
-            if dropTargeted {
-                RoundedRectangle(cornerRadius: 6).strokeBorder(colors.accent, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
         }
     }
 }

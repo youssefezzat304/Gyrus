@@ -64,6 +64,31 @@ func click(_ point: CGPoint, in host: NSView) {
     if let event = app.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { app.sendEvent(event) }
     RunLoop.current.run(until: Date().addingTimeInterval(0.2))
 }
+func drag(from start: CGPoint, to end: CGPoint, in host: NSView) {
+    func event(_ type: NSEvent.EventType, point: CGPoint, time: TimeInterval) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: host.convert(point, to: nil), modifierFlags: [],
+            timestamp: time, windowNumber: window.windowNumber, context: nil,
+            eventNumber: Int(time * 1000), clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+    }
+    for step in 1...8 {
+        let progress = CGFloat(step) / 8
+        let point = CGPoint(x: start.x + (end.x - start.x) * progress,
+                            y: start.y + (end.y - start.y) * progress)
+        let moved = event(.leftMouseDragged, point: point, time: Double(step) * 0.03)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(step) * 0.03) { app.postEvent(moved, atStart: false) }
+    }
+    let up = event(.leftMouseUp, point: end, time: 0.3)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { app.postEvent(up, atStart: false) }
+    app.sendEvent(event(.leftMouseDown, point: start, time: 0))
+    let deadline = Date().addingTimeInterval(0.7)
+    while Date() < deadline {
+        if let next = app.nextEvent(matching: [.leftMouseDragged, .leftMouseUp],
+                                    until: Date().addingTimeInterval(0.03), inMode: .default, dequeue: true) {
+            app.sendEvent(next)
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+    }
+}
 func contrast(_ foreground: Color, _ background: Color) -> Double {
     func luminance(_ color: Color) -> Double {
         let rgb = NSColor(color).usingColorSpace(.sRGB)!
@@ -147,6 +172,18 @@ try MainActor.assumeIsolated {
             .defaultAppStorage(defaults).environment(\.colorScheme, scheme),
                        size: CGSize(width: 1280, height: 820), name: "document-tabs-\(scheme)")
     }
+    let tabProbe = TabSlideProbe(tabs: longTabs)
+    let slidingHost = try render(TabSlideHarness(probe: tabProbe)
+        .modifier(WorkspaceScope(enabled: true)).environment(\.colorScheme, .dark),
+                                size: CGSize(width: 960, height: 40), name: "sliding-tabs-before")
+    drag(from: CGPoint(x: 100, y: 20), to: CGPoint(x: 590, y: 20), in: slidingHost)
+    check(tabProbe.tabs.map(\.id) == longTabs.reversed().map(\.id), "A real tab drag must retain the new order after release")
+    check(tabProbe.selectedID == longTabs[0].id, "Dragging must retain the held document selection")
+    drag(from: CGPoint(x: 450, y: 20), to: CGPoint(x: 35, y: 20), in: slidingHost)
+    check(tabProbe.tabs.map(\.id) == longTabs.map(\.id), "A real reverse drag must slide the tab back")
+    click(CGPoint(x: 400, y: 20), in: slidingHost)
+    check(tabProbe.selectedID == longTabs[1].id, "Ordinary tab clicks must still select documents")
+    print("PASS: native mouse drags slide tabs in both directions and retain order on release")
     let ordered = DocumentTabOrdering.reordered(longTabs, moving: longTabs[0].id,
                                                 relativeTo: longTabs[1].id, after: true)
     check(ordered.map(\.id) == longTabs.reversed().map(\.id), "Move a tab after its neighbor")
@@ -242,5 +279,21 @@ struct EditorHarness: View {
                 text: Binding(get: { session.textDraft }, set: { session.textDraft = $0 }))
                 .frame(width: 600, height: 600)
         }
+    }
+}
+
+@Observable final class TabSlideProbe {
+    var tabs: [OpenedPDF]
+    var selectedID: UUID?
+    init(tabs: [OpenedPDF]) { self.tabs = tabs; selectedID = tabs.first?.id }
+}
+struct TabSlideHarness: View {
+    let probe: TabSlideProbe
+    var body: some View {
+        DocumentTabBar(tabs: probe.tabs, selectedID: probe.selectedID,
+            select: { probe.selectedID = $0.id }, close: { tab in probe.tabs.removeAll { $0.id == tab.id } },
+            reorder: { id, target, after in
+                probe.tabs = DocumentTabOrdering.reordered(probe.tabs, moving: id, relativeTo: target, after: after)
+            })
     }
 }
