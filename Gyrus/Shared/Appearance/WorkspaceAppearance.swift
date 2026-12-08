@@ -26,6 +26,7 @@ struct WorkspaceColors {
     var text: Color { color(0xF2F4F4, 0x1C2427) }
     var secondary: Color { color(0xA7AFB2, 0x526168) }
     var accent: Color { color(0x62B8B0, 0x237C75) }
+    var tabGroupWell: Color { .black }
     var canvas: NSColor { native(dark ? 0x121516 : 0xDCE2E4) }
     var edge: Color { (dark ? Color.white : .black).opacity(dark ? 0.08 : 0.10) }
 }
@@ -104,6 +105,16 @@ struct WorkspacePanel: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     func body(content: Content) -> some View {
         content.background(styled ? WorkspaceColors(dark: scheme == .dark).panel : .clear)
+    }
+}
+
+/// Inset sidebar card. Clip contents before adding the surface so its shadow stays outside.
+struct WorkspaceFloatingSidebar: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .frame(maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .background { WorkspaceSurface(kind: .floating, radius: 16) }
     }
 }
 

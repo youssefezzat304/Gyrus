@@ -19,7 +19,6 @@ struct PaneActivation: NSViewRepresentable {
                 var ancestor = self?.superview
                 while let view = ancestor {
                     if let split = view as? NSSplitView {
-                        if split.autosaveName != "GyrusPDFSplit" { split.autosaveName = "GyrusPDFSplit" }
                         self?.splitViewFound?(split)
                         break
                     }

@@ -59,11 +59,12 @@ struct DocumentTabBar: View {
                                     let index = tabs.firstIndex { $0.id == tab.id }!
                                     let joinedLeft = index > 0 && splitIDs.contains(tabs[index - 1].id)
                                     let joinedRight = index + 1 < tabs.count && splitIDs.contains(tabs[index + 1].id)
-                                    UnevenRoundedRectangle(topLeadingRadius: joinedLeft ? 0 : 9,
+                                    let groupShape = UnevenRoundedRectangle(topLeadingRadius: joinedLeft ? 0 : 9,
                                         bottomLeadingRadius: joinedLeft ? 0 : 9,
                                         bottomTrailingRadius: joinedRight ? 0 : 9,
                                         topTrailingRadius: joinedRight ? 0 : 9)
-                                        .fill(Color.black.opacity(colorScheme == .dark ? 0.65 : 0.06))
+                                    groupShape
+                                        .fill(WorkspaceColors(dark: colorScheme == .dark).tabGroupWell)
                                         .frame(height: 36)
                                         .padding(.leading, joinedLeft ? -2 : -3)
                                         .padding(.trailing, joinedRight ? -2 : -3)
@@ -73,6 +74,16 @@ struct DocumentTabBar: View {
                             .background {
                                 GeometryReader { geometry in
                                     Color.clear.preference(key: DocumentTabWidths.self, value: [tab.id: geometry.size.width])
+                                }
+                            }
+                            .overlay(alignment: .leading) {
+                                if splitIDs.contains(tab.id), let index = tabs.firstIndex(where: { $0.id == tab.id }),
+                                   index > 0, splitIDs.contains(tabs[index - 1].id) {
+                                    Color(white: 0.45)
+                                        .frame(width: 1, height: 22)
+                                        .offset(x: -2)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
                                 }
                             }
                             .offset(x: isSliding(tab.id) ? sliding!.offset(in: dragFrames) : 0)
@@ -157,7 +168,7 @@ private struct WorkspaceDocumentTab: View {
                 HStack(spacing: 6) {
                     Text(tab.filename)
                         .font(.system(size: 13, weight: selected ? .medium : .regular))
-                        .foregroundStyle(selected ? colors.text : colors.secondary)
+                        .foregroundStyle(inSplit ? Color.white.opacity(selected ? 0.96 : 0.72) : selected ? colors.text : colors.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if tab.hasChanges {
@@ -176,7 +187,7 @@ private struct WorkspaceDocumentTab: View {
             Button(action: close) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(colors.secondary)
+                    .foregroundStyle(inSplit ? Color.white.opacity(0.65) : colors.secondary)
                     .frame(width: 20, height: 24)
                     .contentShape(Rectangle())
             }
@@ -191,15 +202,30 @@ private struct WorkspaceDocumentTab: View {
         .padding(.leading, 12)
         .padding(.trailing, 6)
         .background {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(selected ? colors.panel : colors.text.opacity(hovered ? 0.025 : 0))
-                .overlay(alignment: .top) {
-                    if selected {
-                        Color.white.opacity(scheme == .dark ? 0.06 : 0.7)
-                            .frame(height: 1).padding(.horizontal, 6)
+            if inSplit {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(LinearGradient(colors: selected
+                        ? [Color(white: 0.19), Color(white: 0.15)]
+                        : [.white.opacity(hovered ? 0.035 : 0), .clear],
+                        startPoint: .top, endPoint: .bottom))
+                    .overlay {
+                        if selected {
+                            RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.08), lineWidth: 1)
+                        }
                     }
-                }
-                .allowsHitTesting(false)
+                    .shadow(color: .black.opacity(selected ? 0.3 : 0), radius: 2, y: 1)
+                    .allowsHitTesting(false)
+            } else {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(selected ? colors.panel : colors.text.opacity(hovered ? 0.025 : 0))
+                    .overlay(alignment: .top) {
+                        if selected {
+                            Color.white.opacity(scheme == .dark ? 0.06 : 0.7)
+                                .frame(height: 1).padding(.horizontal, 6)
+                        }
+                    }
+                    .allowsHitTesting(false)
+            }
         }
         .contentShape(RoundedRectangle(cornerRadius: 6))
         .onHover { hovered = $0 }

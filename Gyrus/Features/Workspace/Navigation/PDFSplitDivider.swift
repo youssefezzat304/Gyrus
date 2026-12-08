@@ -1,17 +1,32 @@
 import AppKit
 import SwiftUI
 
+@Observable
 final class PDFSplitHandle {
+    var ratio: CGFloat = 0.5
+    @ObservationIgnored
     weak var view: NSSplitView? {
         didSet {
             NotificationCenter.default.post(name: NSSplitView.didResizeSubviewsNotification, object: view)
             scheduleBalance()
         }
     }
-    private var balanceRequested = false
-    private var balanceScheduled = false
+    @ObservationIgnored private var balanceRequested = false
+    @ObservationIgnored private var balanceScheduled = false
 
     func equalizeNextSplit() {
+        ratio = 0.5
+        restoreSplit()
+    }
+
+    func rememberRatio() {
+        guard !balanceRequested, let view, view.arrangedSubviews.count == 2 else { return }
+        let available = view.bounds.width - view.dividerThickness
+        guard available > 0 else { return }
+        ratio = min(0.95, max(0.05, view.arrangedSubviews[0].frame.width / available))
+    }
+
+    func restoreSplit() {
         balanceRequested = true
         scheduleBalance()
     }
@@ -27,7 +42,7 @@ final class PDFSplitHandle {
                   split.arrangedSubviews.count == 2, split.bounds.width >= 480 else { return }
             split.layoutSubtreeIfNeeded()
             self.balanceRequested = false
-            split.setPosition((split.bounds.width - split.dividerThickness) / 2, ofDividerAt: 0)
+            split.setPosition((split.bounds.width - split.dividerThickness) * self.ratio, ofDividerAt: 0)
         }
     }
 
@@ -86,6 +101,7 @@ struct PDFSplitDivider: NSViewRepresentable {
         }
         override func mouseDown(with event: NSEvent) {
             guard let split = handle?.view, split.arrangedSubviews.count == 2, let window else { return }
+            defer { handle?.rememberRatio() }
             let start = event.locationInWindow.x
             let initial = split.arrangedSubviews[0].frame.maxX
             while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {

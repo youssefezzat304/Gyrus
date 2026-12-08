@@ -8,12 +8,14 @@ private struct ReaderSession: Codable, Equatable {
     let selectedURL: URL?
     let showsHome: Bool
     var splitURLs: [URL]? = nil
+    var splitRatio: Double? = nil
     var sidebarLayout: ReaderSidebarLayout? = nil
     var showsSearch: Bool? = nil
 }
 
 struct ContentView: View {
     var didRestoreSession: Binding<Bool> = .constant(false)
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appearsActive) private var appearsActive
     @State private var didLoadSession = false
     @State private var tabs: [OpenedPDF] = []
@@ -44,7 +46,7 @@ struct ContentView: View {
     private var selectedTabID: UUID? { selectedTab?.id }
     private var isHome: Bool { showsHome || tabs.isEmpty }
     private var readerSession: ReaderSession {
-        ReaderSession(files: tabs.map(\.recentFile), selectedURL: selectedTab?.recentFile.url, showsHome: isHome, splitURLs: splitIDs.compactMap { id in tabs.first { $0.id == id }?.recentFile.url }, sidebarLayout: sidebars.layout, showsSearch: sidebars.showsSearch)
+        ReaderSession(files: tabs.map(\.recentFile), selectedURL: selectedTab?.recentFile.url, showsHome: isHome, splitURLs: splitIDs.compactMap { id in tabs.first { $0.id == id }?.recentFile.url }, splitRatio: Double(splitHandle.ratio), sidebarLayout: sidebars.layout, showsSearch: sidebars.showsSearch)
     }
 
     private var recentFiles: [RecentPDF] {
@@ -55,6 +57,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             if !tabs.isEmpty {
                 documentBar
+                    .modifier(WorkspacePanel())
                 WorkspaceDivider()
             }
             ZStack {
@@ -141,6 +144,9 @@ struct ContentView: View {
         }
         .modifier(WorkspaceScope(enabled: true))
         .onAppear(perform: restoreSession)
+        .onChange(of: isSplitVisible, initial: true) { _, visible in
+            if visible { splitHandle.restoreSplit() }
+        }
         .onChange(of: readerSession) { _, _ in storeSessionIfActive() }
         .onChange(of: appearsActive) { _, active in
             if active { storeSessionIfActive() }
@@ -177,7 +183,9 @@ struct ContentView: View {
                                         Spacer()
                                         Button { splitIDs = [] } label: { Image(systemName: "rectangle") }
                                             .buttonStyle(.plain).help("Return to Single View")
-                                    }.padding(8).background(tab.id == selectedTabID ? Color.accentColor.opacity(0.1) : Color.clear)
+                                    }.padding(8)
+                                    .foregroundStyle(tab.id == selectedTabID ? Color(white: 0.12) : WorkspaceColors(dark: colorScheme == .dark).text)
+                                    .background(tab.id == selectedTabID ? Color(white: 0.82) : Color.clear)
                                 }
                                 workspace(tab, canvasOnly: true)
                             }
@@ -257,6 +265,7 @@ struct ContentView: View {
     private func selectTab(_ tab: OpenedPDF) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         if pendingSplit { placeInSplit(tab); return }
+        if isSplitVisible && !splitIDs.contains(tab.id) { splitHandle.rememberRatio() }
         documentHistory.visit(tab.id)
         selectedTabIndex = index
         showsHome = false
@@ -346,6 +355,7 @@ struct ContentView: View {
         let restoredSelection = selectedIndex.flatMap { restored.indices.contains($0) ? restored[$0].id : nil }
         tabs = DocumentTabOrdering.connected(tabs, group: splitIDs)
         selectedTabIndex = tabs.firstIndex { $0.id == restoredSelection } ?? 0
+        splitHandle.ratio = CGFloat(min(0.95, max(0.05, saved.splitRatio ?? 0.5)))
         sidebars.layout = saved.sidebarLayout ?? selectedTab?.readingState.sidebar ?? ReaderSidebarLayout()
         sidebars.showsSearch = saved.showsSearch ?? selectedTab?.readingState.showsSearch ?? false
         showsHome = saved.showsHome || restored.isEmpty
@@ -363,6 +373,7 @@ struct ContentView: View {
             openError = "“\(pdf.filename)” has no pages to display."
             return
         }
+        if isSplitVisible { splitHandle.rememberRatio() }
         let splitAnchor = selectedTab
         preparePDF(pdf)
         let nextIndex = min(selectedTabIndex + 1, tabs.count)

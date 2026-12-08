@@ -104,19 +104,21 @@ struct WorkspaceView: View {
             let layout = sidebars.layout
             let showsSidebar = runtime.drawing.enabled || layout.isExpanded
             let leadingSidebarWidth = max(sidebarWidth, railWidth + (runtime.drawing.enabled ? 246 : 220))
-            let dropArea = CGRect(x: railWidth, y: 0, width: leadingSidebarWidth - railWidth,
-                                  height: geometry.size.height)
+            let inset: CGFloat = 10
+            let dropArea = CGRect(x: railWidth + inset, y: inset,
+                                  width: leadingSidebarWidth - railWidth,
+                                  height: max(0, geometry.size.height - inset * 2))
             HStack(spacing: 0) {
                 HStack(spacing: 0) {
-                    SidebarRail(layout: $sidebars.layout, drag: { sidebarDrag($0, in: dropArea) },
-                                isAnnotating: runtime.drawing.enabled, toggleAnnotations: annotationAction,
-                                leaveAnnotations: runtime.drawing.close)
-                    WorkspaceDivider(vertical: true)
-                }
-                .background(WorkspaceColors(dark: colorScheme == .dark).rail)
-                .zIndex(1)
-                if showsSidebar {
                     HStack(spacing: 0) {
+                        SidebarRail(layout: $sidebars.layout, drag: { sidebarDrag($0, in: dropArea) },
+                                    isAnnotating: runtime.drawing.enabled, toggleAnnotations: annotationAction,
+                                    leaveAnnotations: runtime.drawing.close)
+                        if showsSidebar { WorkspaceDivider(vertical: true) }
+                    }
+                    .background(WorkspaceColors(dark: colorScheme == .dark).rail)
+                    .zIndex(1)
+                    if showsSidebar {
                         Group {
                             if !isActive {
                                 Color.clear
@@ -137,26 +139,26 @@ struct WorkspaceView: View {
                         }
                         .frame(width: max(0, leadingSidebarWidth - railWidth - 1))
                         .modifier(WorkspacePanel())
-                        WorkspaceDivider(vertical: true)
+                        .transition(.offset(x: -12).combined(with: .opacity))
                     }
-                    .transition(.offset(x: -12).combined(with: .opacity))
                 }
+                .modifier(WorkspaceFloatingSidebar())
+                .padding(inset)
                 if let paneContent { paneContent } else { readingPane }
                 if sidebars.showsSearch {
-                    HStack(spacing: 0) {
-                        WorkspaceDivider(vertical: true)
-                        DocumentSearchResults(query: query, search: runtime.search, pageCount: pageCount,
-                                              select: jumpToMatch)
-                            .frame(width: sidebarWidth)
-                            .modifier(WorkspacePanel())
-                    }
-                    .transition(.offset(x: 12).combined(with: .opacity))
+                    DocumentSearchResults(query: query, search: runtime.search, pageCount: pageCount,
+                                          select: jumpToMatch)
+                        .frame(width: sidebarWidth)
+                        .modifier(WorkspaceFloatingSidebar())
+                        .padding(inset)
+                        .transition(.offset(x: 12).combined(with: .opacity))
                 }
             }
+            .background(Color(nsColor: WorkspaceColors(dark: colorScheme == .dark).canvas))
             .clipped()
             .overlay(alignment: .bottom) {
-                let leadingWidth = showsSidebar ? leadingSidebarWidth : railWidth + 1
-                let trailingWidth = sidebars.showsSearch ? sidebarWidth + 1 : 0
+                let leadingWidth = (showsSidebar ? leadingSidebarWidth : railWidth) + inset * 2
+                let trailingWidth = sidebars.showsSearch ? sidebarWidth + inset * 2 : 0
                 selectionToolbar
                     .offset(x: (leadingWidth - trailingWidth) / 2)
             }
@@ -164,6 +166,7 @@ struct WorkspaceView: View {
                 if let location = sidebarDragLocation, dropArea.contains(location) {
                     sidebarDropTargets(in: dropArea, location: location)
                         .padding(.leading, dropArea.minX)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }

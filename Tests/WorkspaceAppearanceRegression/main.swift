@@ -238,6 +238,18 @@ try MainActor.assumeIsolated {
     click(CGPoint(x: 100, y: 20), in: groupHost)
     groupCanvases = descendants(groupHost).compactMap { $0 as? PDFCanvas.DocumentView }
     check(groupCanvases.count == 2, "Clicking a connected tab must restore its split group")
+    check(abs(groupCanvases[0].bounds.width - groupCanvases[1].bounds.width) < 3,
+          "The 50/50 group ratio must survive switching to a single PDF and back")
+    let ratioGrip = descendants(groupHost).compactMap { $0 as? PDFSplitDivider.Grip }.first!
+    let ratioGripCenter = groupHost.convert(CGPoint(x: ratioGrip.bounds.midX, y: ratioGrip.bounds.midY), from: ratioGrip)
+    drag(from: ratioGripCenter, to: CGPoint(x: ratioGripCenter.x + 90, y: ratioGripCenter.y), in: groupHost)
+    let customWidth = groupCanvases[0].bounds.width
+    click(CGPoint(x: 590, y: 20), in: groupHost)
+    click(CGPoint(x: 100, y: 20), in: groupHost)
+    let restoredCustom = descendants(groupHost).compactMap { $0 as? PDFCanvas.DocumentView }
+    check(abs(restoredCustom[0].bounds.width - customWidth) < 3,
+          "A custom divider ratio must survive switching to a single PDF and back")
+    print("PASS: 50/50 and manually resized group ratios survive standalone PDF round trips")
     print("PASS: atomic group ordering, protected adjacency, standalone selection and split-group return")
     let groupProbe = TabSlideProbe(tabs: grouped)
     let groupedHost = try render(TabSlideHarness(probe: groupProbe, groupIDs: splitDocuments.map(\.id))
@@ -255,7 +267,8 @@ try MainActor.assumeIsolated {
     click(CGPoint(x: 23, y: 156), in: sidebarHost)
     check(sharedSidebars.layout.isSelected(.outline), "Outline rail button must update workspace panel selection")
     sharedSidebars.showsSearch = true
-    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    // Let the floating panel transition finish before comparing native PDF view widths.
+    RunLoop.current.run(until: Date().addingTimeInterval(0.4))
     let beforeSwitch = descendants(sidebarHost).compactMap { $0 as? PDFCanvas.DocumentView }.first!
     let widthWithBothSidebars = beforeSwitch.bounds.width
     click(CGPoint(x: 590, y: 20), in: sidebarHost)
@@ -263,7 +276,7 @@ try MainActor.assumeIsolated {
     check(afterSwitch.document === third.document, "Standalone PDF must become active")
     check(sharedSidebars.layout.isSelected(.outline) && sharedSidebars.showsSearch,
           "Switching PDFs must preserve Outline and the right search panel")
-    check(abs(afterSwitch.bounds.width - widthWithBothSidebars) < 2, "Both sidebars must remain visibly open after switching")
+    check(abs(afterSwitch.bounds.width - widthWithBothSidebars) < 2, "Both sidebars must remain visibly open after switching: before \(widthWithBothSidebars), after \(afterSwitch.bounds.width)")
     click(CGPoint(x: 23, y: 156), in: sidebarHost)
     check(!sharedSidebars.layout.isExpanded, "Outline rail button must collapse the shared sidebar")
     let collapsedWidth = afterSwitch.bounds.width
