@@ -28,6 +28,7 @@ final class PDFDrawingOverlay: NSView {
 
     private weak var pdfView: PDFView?
     private weak var tab: OpenedPDF?
+    private var acceptsDrawingInput = false
     private var session: PDFDrawingSession?
     private var commentBlocked = false
     private var onComment: ((PDFCommentDraftTarget) -> Void)?
@@ -55,6 +56,7 @@ final class PDFDrawingOverlay: NSView {
     func update(tab: OpenedPDF, session: PDFDrawingSession, active: Bool, commentBlocked: Bool,
                 onComment: @escaping (PDFCommentDraftTarget) -> Void, onOpenComment: @escaping (PDFComment) -> Void) {
         let reset = self.tab !== tab || revision != tab.annotationRevision
+        if self.tab !== tab { stopVectorDisplay() }
         self.tab = tab
         self.session = session
         self.commentBlocked = commentBlocked
@@ -64,7 +66,8 @@ final class PDFDrawingOverlay: NSView {
         if reset { cache.removeAll() }
 
         let enabled = active && tab.canAnnotate && session.enabled
-        isHidden = !enabled
+        acceptsDrawingInput = enabled
+        isHidden = !active
         if session.tool != .line || reset { pendingLine = nil }
         if !enabled || commentBlocked || session.textEdit != nil {
             pendingLine = nil
@@ -79,6 +82,7 @@ final class PDFDrawingOverlay: NSView {
             focusToken = nil
             if window?.firstResponder === self { window?.makeFirstResponder(pdfView) }
         }
+        syncVectorDisplay()
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
         updateTextFrame()
@@ -92,12 +96,12 @@ final class PDFDrawingOverlay: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, !commentBlocked, session?.textEdit == nil else { return nil }
+        guard acceptsDrawingInput, !commentBlocked, session?.textEdit == nil else { return nil }
         return super.hitTest(point)
     }
 
     override func resetCursorRects() {
-        guard !isHidden, !commentBlocked, let session, session.textEdit == nil else { return }
+        guard acceptsDrawingInput, !commentBlocked, let session, session.textEdit == nil else { return }
         let cursor: NSCursor
         if panStart != nil {
             cursor = .closedHand
@@ -452,13 +456,28 @@ final class PDFDrawingOverlay: NSView {
     }
 
     func viewDidScrollOrLayout() {
-        if let pdfView {
-            let visible = Set(pdfView.visiblePages)
-            cache = cache.filter { visible.contains($0.key) }
-        }
+        syncVectorDisplay()
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
         updateTextFrame()
+    }
+
+    func stopVectorDisplay() {
+        isHidden = true
+        syncVectorDisplay()
+    }
+
+    private func syncVectorDisplay() {
+        guard let pdfView, let tab else { return }
+        if revision != tab.annotationRevision {
+            revision = tab.annotationRevision
+            cache.removeAll()
+        }
+        let visible = isHidden ? [] : Set(pdfView.visiblePages)
+        cache = cache.filter { visible.contains($0.key) }
+        let annotations = Set(visible.flatMap { hits(on: $0).map(\.annotation) })
+        let changedPages = tab.setVectorDisplayedAnnotations(annotations)
+        for page in changedPages where visible.contains(page) { pdfView.annotationsChanged(on: page) }
     }
 
     private func updateTextFrame() {
@@ -563,7 +582,19 @@ final class PDFDrawingOverlay: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let session, let pdfView, let context = NSGraphicsContext.current?.cgContext else { return }
+        guard let session, let pdfView, let tab, let context = NSGraphicsContext.current?.cgContext else { return }
+        for page in pdfView.visiblePages {
+            let pageFrame = pdfView.convert(page.bounds(for: pdfView.displayBox), from: page)
+            guard pageFrame.intersects(dirtyRect) else { continue }
+            context.saveGState()
+            context.clip(to: pageFrame)
+            context.concatenate(pageTransform(for: page))
+            for hit in hits(on: page) where tab.isVectorDisplayed(hit.annotation) {
+                hit.drawing.drawAppearance(in: context)
+            }
+            context.restoreGState()
+        }
+        guard acceptsDrawingInput else { return }
         if let gesture {
             let page = gesture.page
             context.saveGState()
@@ -605,14 +636,17 @@ final class PDFDrawingOverlay: NSView {
     }
 
     private func drawPreview(_ drawing: PDFDrawing, on page: PDFPage, in context: CGContext) {
+        context.saveGState()
+        context.concatenate(pageTransform(for: page))
+        drawing.drawAppearance(in: context)
+        context.restoreGState()
+    }
+
+    private func pageTransform(for page: PDFPage) -> CGAffineTransform {
         let origin = viewPoint(.zero, on: page)
         let x = viewPoint(CGPoint(x: 1, y: 0), on: page)
         let y = viewPoint(CGPoint(x: 0, y: 1), on: page)
-        context.saveGState()
-        context.concatenate(CGAffineTransform(a: x.x - origin.x, b: x.y - origin.y,
-                                               c: y.x - origin.x, d: y.y - origin.y,
-                                               tx: origin.x, ty: origin.y))
-        drawing.drawAppearance(in: context)
-        context.restoreGState()
+        return CGAffineTransform(a: x.x - origin.x, b: x.y - origin.y,
+                                 c: y.x - origin.x, d: y.y - origin.y, tx: origin.x, ty: origin.y)
     }
 }

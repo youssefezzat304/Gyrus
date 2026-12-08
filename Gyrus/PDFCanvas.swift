@@ -19,6 +19,8 @@ final class OpenedPDF: Identifiable {
     private var savedEditID: UUID?
     private var undoStack: [Edit] = []
     private var redoStack: [Edit] = []
+    // These annotations are rendered by the reader overlay while their native display is suppressed.
+    @ObservationIgnored private var vectorDisplayedAnnotations: Set<PDFAnnotation> = []
 
     var filename: String { recentFile.filename }
     var canEdit: Bool { document.allowsDocumentChanges && !document.isEncrypted }
@@ -268,6 +270,32 @@ final class OpenedPDF: Identifiable {
         }
     }
 
+    func setVectorDisplayedAnnotations(_ candidates: Set<PDFAnnotation>) -> Set<PDFPage> {
+        let next = candidates.filter { $0.shouldDisplay || vectorDisplayedAnnotations.contains($0) }
+        let restored = vectorDisplayedAnnotations.subtracting(next)
+        let suppressed = next.subtracting(vectorDisplayedAnnotations)
+        vectorDisplayedAnnotations = next
+        for annotation in restored { annotation.shouldDisplay = true }
+        for annotation in suppressed { annotation.shouldDisplay = false }
+        return Set(restored.union(suppressed).compactMap(\.page))
+    }
+
+    func isVectorDisplayed(_ annotation: PDFAnnotation) -> Bool {
+        vectorDisplayedAnnotations.contains(annotation)
+    }
+
+    func thumbnail(for page: PDFPage, size: CGSize) -> NSImage {
+        withNativeDrawingVisibility(on: page) { page.thumbnail(of: size, for: .cropBox) }
+    }
+
+    private func withNativeDrawingVisibility<Result>(on page: PDFPage? = nil, _ operation: () -> Result) -> Result {
+        // The visibility flag is part of the PDF annotation, so restore it during native rendering and saving.
+        let annotations = vectorDisplayedAnnotations.filter { page == nil || $0.page === page }
+        for annotation in annotations { annotation.shouldDisplay = true }
+        defer { for annotation in annotations { annotation.shouldDisplay = false } }
+        return operation()
+    }
+
     private func dataWithStandardHighlightColors() -> Data? {
         var viewedColors: [(PDFAnnotation, NSColor)] = []
         for index in 0..<document.pageCount {
@@ -282,7 +310,7 @@ final class OpenedPDF: Identifiable {
         defer {
             for (annotation, color) in viewedColors { annotation.color = color }
         }
-        return document.dataRepresentation()
+        return withNativeDrawingVisibility { document.dataRepresentation() }
     }
 
     private func perform(_ action: Edit.Action) {
@@ -517,6 +545,7 @@ struct PDFCanvas: NSViewRepresentable {
 
     static func dismantleNSView(_ view: DocumentView, coordinator: ()) {
         view.stopMonitoringInput()
+        view.stopVectorDisplay()
     }
 
     final class DocumentView: PDFView {
@@ -642,7 +671,7 @@ struct PDFCanvas: NSViewRepresentable {
         func updateDrawingOverlay(tab: OpenedPDF, session: PDFDrawingSession, active: Bool, commentBlocked: Bool,
                                   onComment: @escaping (PDFCommentDraftTarget) -> Void,
                                   onOpenComment: @escaping (PDFComment) -> Void) {
-            if active && session.enabled && tab.canAnnotate {
+            if active {
                 if drawingOverlay.superview == nil {
                     drawingOverlay.frame = bounds
                     addSubview(drawingOverlay, positioned: .above, relativeTo: nil)
@@ -653,6 +682,10 @@ struct PDFCanvas: NSViewRepresentable {
                 drawingOverlay.update(tab: tab, session: session, active: active, commentBlocked: commentBlocked,
                                       onComment: onComment, onOpenComment: onOpenComment)
             }
+        }
+
+        func stopVectorDisplay() {
+            drawingOverlay.stopVectorDisplay()
         }
 
         func restoreInitialPage() {

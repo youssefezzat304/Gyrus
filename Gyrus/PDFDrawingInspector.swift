@@ -148,7 +148,7 @@ struct PDFDrawingInspector: View {
             Text("Opacity").font(.subheadline.weight(.medium))
             Slider(value: Binding(get: { opacityDraft ?? style.opacity }, set: { value in
                 if opacityDraft != nil { opacityDraft = value } else { update(\.opacity, value) }
-            }), in: 0...1, step: 0.01, onEditingChanged: { editing in
+            }), in: 0...1, onEditingChanged: { editing in
                 if editing {
                     opacityDraft = style.opacity
                 } else if let value = opacityDraft {

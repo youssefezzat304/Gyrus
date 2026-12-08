@@ -774,7 +774,7 @@ private struct DocumentReader: View {
     private func sidebarPanel(_ panel: SidebarPanel) -> some View {
         switch panel {
         case .thumbnails:
-            ThumbnailSidebar(pageCount: pageCount, currentPage: tab.readingState.page, document: tab.document)
+            ThumbnailSidebar(pageCount: pageCount, currentPage: tab.readingState.page, tab: tab)
         case .outline:
             OutlineSidebar(document: tab.document, disclosure: $tab.readingState.outlineDisclosure) {
                 pageJump = PDFPageJump(target: .destination($0))
@@ -1370,7 +1370,7 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
 private struct ThumbnailSidebar: View {
     let pageCount: Int
     let currentPage: Int
-    let document: PDFDocument
+    let tab: OpenedPDF
     private let selectionColor = Color(nsColor: .systemTeal)
 
     var body: some View {
@@ -1393,8 +1393,8 @@ private struct ThumbnailSidebar: View {
 
         return VStack(spacing: 5) {
             Group {
-                if let pdfPage = document.page(at: page - 1) {
-                    Image(nsImage: pdfPage.thumbnail(of: CGSize(width: 192, height: 248), for: .cropBox))
+                if let pdfPage = tab.document.page(at: page - 1) {
+                    Image(nsImage: tab.thumbnail(for: pdfPage, size: CGSize(width: 192, height: 248)))
                         .resizable()
                         .scaledToFit()
                         .frame(width: 96, height: 124)
