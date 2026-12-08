@@ -22,6 +22,7 @@ struct ContentView: View {
     @State private var showsHome = true
     @State private var tabToClose: OpenedPDF?
     @State private var folderAccess = FolderAccess()
+    @State private var favoriteFolders = FavoriteFolders()
     @AppStorage("recentPDFs") private var recentPDFData = Data()
     @AppStorage("readerSession") private var sessionData = Data()
 
@@ -134,7 +135,8 @@ struct ContentView: View {
             ForEach(tabs.filter { !$0.document.isLocked }) { tab in
                 let isSelected = tab.id == selectedTabID
                 DocumentReader(tab: tab, isActive: isSelected && !isHome,
-                               folderAccess: folderAccess, openFile: { openPDF(.success($0)) },
+                               folderAccess: folderAccess, favoriteFolders: favoriteFolders,
+                               openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openPDF(.success($0)) },
                                saveComment: { _ = save(tab) })
                     .opacity(isSelected ? 1 : 0)
                     .allowsHitTesting(isSelected)
@@ -388,6 +390,8 @@ private struct DocumentReader: View {
     @Bindable var tab: OpenedPDF
     let isActive: Bool
     let folderAccess: FolderAccess
+    let favoriteFolders: FavoriteFolders
+    let openDocumentURLs: [URL]
     let openFile: (URL) -> Void
     let saveComment: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -880,7 +884,8 @@ private struct DocumentReader: View {
 
     private var filesSidebar: some View {
         FileBrowserSidebar(documentURL: tab.recentFile.url, navigation: $folderNavigation,
-                           folderAccess: folderAccess, isSplit: tab.readingState.sidebar.isSplit,
+                           folderAccess: folderAccess, favorites: favoriteFolders, openDocumentURLs: openDocumentURLs,
+                           isSplit: tab.readingState.sidebar.isSplit,
                            toggleSplit: { tab.readingState.sidebar.toggleFilesSplit() }, openFile: openFile)
     }
 

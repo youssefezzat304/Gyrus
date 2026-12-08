@@ -74,79 +74,248 @@ final class FolderAccess {
 }
 
 struct FileBrowserSidebar: View {
+    private enum Section: String, CaseIterable { case folders = "Folders", favorites = "Favorites" }
+
     let documentURL: URL
     @Binding var navigation: FolderNavigation
     let folderAccess: FolderAccess
+    let favorites: FavoriteFolders
+    let openDocumentURLs: [URL]
     let isSplit: Bool
     let toggleSplit: () -> Void
     let openFile: (URL) -> Void
+    @State private var section = Section.folders
+    @State private var collapsedRoots: Set<URL> = []
 
-    private var documentFolder: URL { documentURL.deletingLastPathComponent() }
+    private var documentFolder: URL { documentURL.deletingLastPathComponent().standardizedFileURL }
     private var directory: URL { navigation.directory ?? documentFolder }
+    private var selectedFolder: URL { navigation.selectedFolder ?? directory }
+
+    private var roots: [URL] {
+        if section == .favorites { return favorites.folders }
+        var roots = [directory]
+        for url in openDocumentURLs {
+            let parent = url.deletingLastPathComponent().standardizedFileURL
+            guard parent != documentFolder, !roots.contains(where: {
+                parent.pathComponents.starts(with: $0.pathComponents) ||
+                    $0.pathComponents.starts(with: parent.pathComponents)
+            }) else { continue }
+            roots.append(parent)
+        }
+        return roots
+    }
 
     var body: some View {
+        let counts = FolderOpenFileCounts(openDocumentURLs: openDocumentURLs)
         VStack(spacing: 0) {
-            header
-            Divider()
-            ScrollView {
-                FolderListing(directory: directory, depth: 0, revision: folderAccess.revision,
-                              currentDocument: documentURL, expandedFolders: $navigation.expandedFolders,
-                              selectedFolder: $navigation.selectedFolder,
-                              visit: { navigation.visit($0, from: directory) }, openFile: openFile,
-                              requestAccess: chooseFolder)
-                    .padding(6)
-                    .background { SidebarScrollbarStyle() }
+            HStack(spacing: 0) {
+                ForEach(Section.allCases, id: \.self) { item in
+                    Button { section = item } label: {
+                        Text(item.rawValue)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(section == item ? Color.white.opacity(0.94) : Color.white.opacity(0.62))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 32)
+                            .background {
+                                if section == item {
+                                    RoundedRectangle(cornerRadius: 7)
+                                        .fill(Color(white: 0.16))
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 7)
+                                                .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+                                        }
+                                        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(section == item ? .isSelected : [])
+                }
             }
-            .id(directory)
+            .padding(3)
+            .background {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.black)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+                    }
+                    .shadow(color: .black.opacity(0.45), radius: 2, y: -1)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Folder browser")
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+            navigationControls
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    if roots.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("No favorite folders").font(.callout)
+                            Text("Use the star or a folder’s context menu to add a favorite.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(8)
+                    }
+                    ForEach(roots, id: \.self) { root in
+                        let expanded = !collapsedRoots.contains(root) && (root == directory || navigation.expandedFolders.contains(root))
+                        VStack(alignment: .leading, spacing: 1) {
+                            FolderTreeRow(name: root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent,
+                                          symbol: expanded ? "folder.fill" : "folder", count: counts[root],
+                                          selected: selectedFolder == root, isFolder: true, expanded: expanded,
+                                          unavailable: false, isCurrentDocument: false,
+                                          select: { navigation.selectedFolder = root }, open: { visit(root) },
+                                          toggle: {
+                                              if expanded {
+                                                  collapsedRoots.insert(root)
+                                              } else {
+                                                  collapsedRoots.remove(root)
+                                                  navigation.expandedFolders.insert(root)
+                                              }
+                                          })
+                                .contextMenu { favoriteAction(root) }
+                                .help(root.path)
+                            if expanded {
+                                FolderListing(directory: root, depth: 0, revision: folderAccess.revision,
+                                              currentDocument: documentURL, counts: counts, favorites: favorites,
+                                              expandedFolders: $navigation.expandedFolders,
+                                              selectedFolder: $navigation.selectedFolder,
+                                              visit: visit, openFile: openFile, requestAccess: chooseFolder)
+                                    .padding(.leading, 14)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background { SidebarScrollbarStyle() }
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Files")
-        .onChange(of: directory) { _, _ in navigation.selectedFolder = nil }
+        .onChange(of: directory) { _, _ in
+            navigation.selectedFolder = nil
+            collapsedRoots.remove(directory)
+        }
     }
 
-    private var header: some View {
-        let current = directory
-        let parent = current.deletingLastPathComponent().standardizedFileURL
-        let name = current.lastPathComponent.isEmpty ? current.path : current.lastPathComponent
-        let splitTitle = isSplit ? "Unsplit Sidebar" : "Split Sidebar"
-
-        return VStack(spacing: 2) {
-            HStack(spacing: 0) {
-                ReaderButton("Back", symbol: "chevron.left", action: navigation.canGoBack ? {
-                    navigation.goBack(from: current)
-                } : nil)
-                .help("Back")
-                ReaderButton("Forward", symbol: "chevron.right", action: navigation.canGoForward ? {
-                    navigation.goForward(from: current)
-                } : nil)
-                .help("Forward")
-                ReaderButton("Parent Folder", symbol: "arrow.up", action: parent != current ? {
-                    navigation.visit(parent, from: current)
-                } : nil)
+    private var navigationControls: some View {
+        let parent = directory.deletingLastPathComponent().standardizedFileURL
+        return HStack(spacing: 1) {
+            ReaderButton("Back", symbol: "chevron.left", action: navigation.canGoBack ? {
+                navigation.goBack(from: directory)
+            } : nil).help("Back")
+            ReaderButton("Forward", symbol: "chevron.right", action: navigation.canGoForward ? {
+                navigation.goForward(from: directory)
+            } : nil).help("Forward")
+            ReaderButton("Parent Folder", symbol: "arrow.up", action: parent != directory ? { visit(parent) } : nil)
                 .help("Parent Folder")
-                Spacer(minLength: 0)
-                ReaderButton("Choose Folder…", symbol: "folder.badge.plus") { chooseFolder(current) }
-                    .help("Choose Folder…")
-            }
-            HStack(spacing: 4) {
-                Label(name, systemImage: "folder")
-                    .font(.callout.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-                    .help(current.path)
-                ReaderButton(splitTitle, symbol: "rectangle.split.1x2", isSelected: isSplit, action: toggleSplit)
-                    .help(splitTitle)
-            }
-            .padding(.leading, 4)
+            Spacer(minLength: 0)
+            ReaderButton(favorites.contains(selectedFolder) ? "Remove Favorite" : "Add Favorite",
+                         symbol: favorites.contains(selectedFolder) ? "star.fill" : "star") {
+                favorites.toggle(selectedFolder)
+            }.help(favorites.contains(selectedFolder) ? "Remove Favorite" : "Add Favorite")
+            ReaderButton("Choose Folder…", symbol: "folder.badge.plus") { chooseFolder(directory) }
+                .help("Choose Folder…")
+            ReaderButton(isSplit ? "Unsplit Sidebar" : "Split Sidebar", symbol: "rectangle.split.1x2",
+                         isSelected: isSplit, action: toggleSplit)
+                .help(isSplit ? "Unsplit Sidebar" : "Split Sidebar")
         }
-        .padding(6)
+        .padding(.horizontal, 7)
+        .padding(.bottom, 6)
+    }
+
+    private func favoriteAction(_ url: URL) -> some View {
+        Button(favorites.contains(url) ? "Remove from Favorites" : "Add to Favorites",
+               systemImage: favorites.contains(url) ? "star.slash" : "star") { favorites.toggle(url) }
+    }
+
+    private func visit(_ url: URL) {
+        navigation.visit(url, from: directory)
+        section = .folders
     }
 
     private func chooseFolder(_ start: URL) {
-        let current = directory
-        folderAccess.chooseFolder(at: start) { navigation.visit($0, from: current) }
+        folderAccess.chooseFolder(at: start) {
+            favorites.refreshBookmark(for: $0)
+            visit($0)
+        }
+    }
+}
+
+private struct FolderTreeRow: View {
+    let name: String
+    let symbol: String
+    let count: Int
+    let selected: Bool
+    let isFolder: Bool
+    let expanded: Bool
+    let unavailable: Bool
+    let isCurrentDocument: Bool
+    let select: () -> Void
+    let open: () -> Void
+    let toggle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if isFolder {
+                Button(action: toggle) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 11, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(expanded ? "Collapse \(name)" : "Expand \(name)")
+            } else {
+                Color.clear.frame(width: 11).accessibilityHidden(true)
+            }
+            Button(action: select) {
+                HStack(spacing: 7) {
+                    Image(systemName: symbol)
+                        .foregroundStyle(selected ? .primary : .secondary)
+                        .frame(width: 15)
+                        .accessibilityHidden(true)
+                    Text(name)
+                        .font(.system(size: 12, weight: selected || isCurrentDocument ? .medium : .regular))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if isFolder && count > 0 {
+                        Text("\(count)")
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                }
+                .foregroundStyle(unavailable ? .tertiary : .primary)
+                .padding(.trailing, 6)
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .simultaneousGesture(TapGesture(count: 2).onEnded { if isFolder { open() } })
+            .disabled(unavailable)
+            .accessibilityLabel(name)
+            .accessibilityValue(isFolder ? "\(count) open files" : "")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityAction(named: Text("Open"), open)
+            .help(isFolder ? "\(name) · \(count) open files · Double-click to open" : name)
+        }
+        .padding(.horizontal, 4)
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 6).fill(.primary.opacity(0.08))
+                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(0.06)) }
+            }
+        }
     }
 }
 
@@ -155,6 +324,8 @@ private struct FolderListing: View {
     let depth: Int
     let revision: Int
     let currentDocument: URL
+    let counts: FolderOpenFileCounts
+    let favorites: FavoriteFolders
     @Binding var expandedFolders: Set<URL>
     @Binding var selectedFolder: URL?
     let visit: (URL) -> Void
@@ -167,48 +338,38 @@ private struct FolderListing: View {
             switch listing {
             case .success(let entries) where !entries.isEmpty:
                 ForEach(entries) { entry in
-                    row(entry)
-                    if expandedFolders.contains(entry.url), entry.kind == .folder {
-                        FolderListing(directory: entry.url, depth: depth + 1, revision: revision,
-                                      currentDocument: currentDocument, expandedFolders: $expandedFolders,
-                                      selectedFolder: $selectedFolder,
-                                      visit: visit, openFile: openFile, requestAccess: requestAccess)
+                    VStack(alignment: .leading, spacing: 1) {
+                        row(entry)
+                        if expandedFolders.contains(entry.url), entry.kind == .folder {
+                            FolderListing(directory: entry.url, depth: depth + 1, revision: revision,
+                                          currentDocument: currentDocument, counts: counts, favorites: favorites,
+                                          expandedFolders: $expandedFolders, selectedFolder: $selectedFolder,
+                                          visit: visit, openFile: openFile, requestAccess: requestAccess)
+                                .padding(.leading, depth < 8 ? 18 : 0)
+                        }
+                    }
+                    .padding(.leading, 13)
+                    .background(alignment: .leading) {
+                        FolderBranchGuide(last: entry.id == entries.last?.id)
+                            .stroke(.primary.opacity(0.08), style: StrokeStyle(lineWidth: 1, lineCap: .round))
+                            .frame(width: 12)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
             case .success:
-                Text("This folder is empty.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(6)
+                Text("This folder is empty.").font(.caption).foregroundStyle(.secondary).padding(8)
             case .failure:
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("This folder couldn’t be read.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Button("Allow Folder Access…") { requestAccess(directory) }
-                        .controlSize(.small)
-                }
-                .padding(6)
+                    Text("This folder couldn’t be read.").font(.callout).foregroundStyle(.secondary)
+                    Button("Allow Folder Access…") { requestAccess(directory) }.controlSize(.small)
+                }.padding(8)
             case nil:
-                ProgressView()
-                    .controlSize(.small)
-                    .padding(6)
-                    .accessibilityLabel("Loading folder")
+                ProgressView().controlSize(.small).padding(8).accessibilityLabel("Loading folder")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, depth > 0 && depth <= 4 ? 12 : 0)
-        .background(alignment: .leading) {
-            if depth > 0 && depth <= 4 {
-                Rectangle()
-                    .fill(.quaternary)
-                    .frame(width: 1)
-                    .padding(.leading, 5)
-                    .accessibilityHidden(true)
-            }
-        }
         .task(id: revision) {
-            // A lazy subtree can reappear when scrolled back into view.
             do {
                 let entries = try await FolderEntry.read(directory)
                 guard !Task.isCancelled else { return }
@@ -221,73 +382,54 @@ private struct FolderListing: View {
     }
 
     private func row(_ entry: FolderEntry) -> some View {
-        let isCurrent = currentDocument == entry.url
-        let isSelected = selectedFolder == entry.url || (selectedFolder == nil && isCurrent)
-        let isExpanded = expandedFolders.contains(entry.url)
-        let unavailable = entry.kind == .unavailable
-
-        return HStack(spacing: 1) {
-            if entry.kind == .folder {
-                Button {
-                    if isExpanded {
-                        expandedFolders.remove(entry.url)
-                    } else {
-                        expandedFolders.insert(entry.url)
-                    }
-                } label: {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 24)
-                }
-                .buttonStyle(ReaderButtonStyle(isSelected: false))
-                .accessibilityLabel(isExpanded ? "Collapse \(entry.name)" : "Expand \(entry.name)")
-            } else {
-                Spacer().frame(width: 18)
-            }
-
-            Button {
-                switch entry.kind {
-                case .folder: selectedFolder = entry.url
-                case .pdf:
-                    selectedFolder = nil
-                    openFile(entry.url)
-                case .unavailable: break
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: entry.kind.symbol)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 14)
-                        .accessibilityHidden(true)
-                    Text(entry.name)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .font(.callout.weight(isCurrent ? .semibold : .regular))
-                .foregroundStyle(unavailable ? .tertiary : .primary)
-                .padding(.horizontal, 4)
-                .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
-            }
-            .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: Color(nsColor: .systemTeal)))
-            .simultaneousGesture(TapGesture(count: 2).onEnded {
-                if entry.kind == .folder { visit(entry.url) }
-            })
-            .disabled(unavailable)
-            .accessibilityLabel(entry.name)
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
-            .accessibilityAction(named: Text("Open")) {
-                switch entry.kind {
-                case .folder: visit(entry.url)
-                case .pdf: openFile(entry.url)
-                case .unavailable: break
+        let expanded = expandedFolders.contains(entry.url)
+        return FolderTreeRow(name: entry.name, symbol: entry.kind == .folder && expanded ? "folder.fill" : entry.kind.symbol,
+                             count: counts[entry.url], selected: selectedFolder == entry.url,
+                             isFolder: entry.kind == .folder, expanded: expanded, unavailable: entry.kind == .unavailable,
+                             isCurrentDocument: currentDocument == entry.url,
+                             select: {
+                                 switch entry.kind {
+                                 case .folder: selectedFolder = entry.url
+                                 case .pdf:
+                                     selectedFolder = nil
+                                     openFile(entry.url)
+                                 case .unavailable: break
+                                 }
+                             }, open: {
+                                 switch entry.kind {
+                                 case .folder: visit(entry.url)
+                                 case .pdf: openFile(entry.url)
+                                 case .unavailable: break
+                                 }
+                             }, toggle: {
+                                 if expanded { expandedFolders.remove(entry.url) } else { expandedFolders.insert(entry.url) }
+                             })
+            .contextMenu {
+                if entry.kind == .folder {
+                    Button(favorites.contains(entry.url) ? "Remove from Favorites" : "Add to Favorites",
+                           systemImage: favorites.contains(entry.url) ? "star.slash" : "star") { favorites.toggle(entry.url) }
                 }
             }
-            .help(entry.kind == .folder ? "\(entry.name) · Double-click to open" : entry.name)
-        }
     }
 }
 
+private struct FolderBranchGuide: Shape {
+    let last: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let middle: CGFloat = 14
+        path.move(to: CGPoint(x: 4, y: 0))
+        path.addLine(to: CGPoint(x: 4, y: middle - 4))
+        path.addQuadCurve(to: CGPoint(x: 8, y: middle), control: CGPoint(x: 4, y: middle))
+        path.addLine(to: CGPoint(x: rect.maxX, y: middle))
+        if !last {
+            path.move(to: CGPoint(x: 4, y: middle - 4))
+            path.addLine(to: CGPoint(x: 4, y: rect.maxY))
+        }
+        return path
+    }
+}
 private nonisolated struct FolderEntry: Identifiable, Sendable {
     enum Kind: Sendable {
         case folder
