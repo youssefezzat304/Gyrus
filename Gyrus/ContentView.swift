@@ -867,7 +867,8 @@ private struct DocumentReader: View {
         case .thumbnails:
             ThumbnailSidebar(pageCount: pageCount, currentPage: tab.readingState.page, tab: tab)
         case .outline:
-            OutlineSidebar(document: tab.document, disclosure: $tab.readingState.outlineDisclosure) {
+            OutlineSidebar(document: tab.document, currentPage: tab.readingState.page,
+                           disclosure: $tab.readingState.outlineDisclosure) {
                 pageJump = PDFPageJump(target: .destination($0))
             }
         case .files:
@@ -1524,114 +1525,6 @@ private struct ThumbnailSidebar: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Page \(page)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-private struct OutlineSidebar: View {
-    let document: PDFDocument
-    @Binding var disclosure: [IndexPath: Bool]
-    let navigate: (PDFDestination) -> Void
-
-    var body: some View {
-        let entries = document.outlineRoot.map { OutlineEntry.children(of: $0, path: IndexPath()) } ?? []
-
-        if entries.isEmpty {
-            Text("No document outline")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(entries) { entry in
-                        OutlineRow(entry: entry, disclosure: $disclosure, navigate: navigate)
-                    }
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background { SidebarScrollbarStyle() }
-            }
-            .accessibilityLabel("Document outline")
-        }
-    }
-
-    private struct OutlineEntry: Identifiable {
-        let id: IndexPath
-        let outline: PDFOutline
-
-        var title: String { outline.label ?? "Untitled" }
-        var hasChildren: Bool { outline.numberOfChildren > 0 }
-        var destination: PDFDestination? {
-            guard let destination = outline.destination, destination.page != nil else { return nil }
-            return destination
-        }
-
-        static func children(of outline: PDFOutline, path: IndexPath) -> [Self] {
-            (0..<outline.numberOfChildren).compactMap { index in
-                guard let child = outline.child(at: index) else { return nil }
-                return Self(id: path.appending(index), outline: child)
-            }
-        }
-    }
-
-    private struct OutlineRow: View {
-        let entry: OutlineEntry
-        @Binding var disclosure: [IndexPath: Bool]
-        let navigate: (PDFDestination) -> Void
-
-        private var isExpanded: Bool { disclosure[entry.id] ?? entry.outline.isOpen }
-
-        var body: some View {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 2) {
-                    if entry.hasChildren {
-                        Button(action: toggle) {
-                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                                .frame(width: 18, height: 24)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isExpanded ? "Collapse \(entry.title)" : "Expand \(entry.title)")
-                    } else {
-                        Color.clear
-                            .frame(width: 18, height: 24)
-                            .accessibilityHidden(true)
-                    }
-
-                    if let destination = entry.destination {
-                        Button { navigate(destination) } label: { title }
-                            .buttonStyle(.plain)
-                    } else if entry.hasChildren {
-                        Button(action: toggle) { title }
-                            .buttonStyle(.plain)
-                    } else {
-                        title.foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.leading, CGFloat(min(entry.id.count - 1, 6)) * 12)
-
-                if isExpanded {
-                    ForEach(OutlineEntry.children(of: entry.outline, path: entry.id)) { child in
-                        OutlineRow(entry: child, disclosure: $disclosure, navigate: navigate)
-                    }
-                }
-            }
-        }
-
-        private var title: some View {
-            Text(entry.title)
-                .font(.callout)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 4)
-                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
-                .contentShape(Rectangle())
-        }
-
-        private func toggle() {
-            disclosure[entry.id] = !isExpanded
-        }
     }
 }
 
