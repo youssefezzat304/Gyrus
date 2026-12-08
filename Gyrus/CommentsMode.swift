@@ -37,6 +37,8 @@ struct CommentsSidebar: View {
     let comments: [CommentMarker]
     let selected: CommentMarker?
     let open: (CommentMarker) -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    private var accent: Color { WorkspaceColors(dark: colorScheme == .dark).accent }
     private let cardShape = RoundedRectangle(cornerRadius: 9)
 
     var body: some View {
@@ -58,7 +60,7 @@ struct CommentsSidebar: View {
                                     .monospacedDigit()
                                     .padding(.horizontal, 6)
                                     .frame(minWidth: 24, minHeight: 24)
-                                    .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                    .background(accent.opacity(0.16), in: Capsule())
                                 Text("On page \(marker.pageNumber)")
                                     .font(.callout.weight(.semibold))
                             }
@@ -71,11 +73,11 @@ struct CommentsSidebar: View {
                         .padding(10)
                     }
                     .buttonStyle(ReaderButtonStyle(isSelected: false))
-                    .background(isSelected ? Color.accentColor.opacity(0.10) : .primary.opacity(0.035),
+                    .background(isSelected ? accent.opacity(0.10) : .primary.opacity(0.035),
                                 in: cardShape)
                     .clipShape(cardShape)
                     .overlay {
-                        cardShape.strokeBorder(isSelected ? Color.accentColor.opacity(0.35) : .primary.opacity(0.12))
+                        cardShape.strokeBorder(isSelected ? accent.opacity(0.35) : .primary.opacity(0.12))
                             .allowsHitTesting(false)
                     }
                     .accessibilityLabel("Comment \(marker.number). On page \(marker.pageNumber). \(marker.text)")

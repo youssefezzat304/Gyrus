@@ -44,7 +44,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             if !tabs.isEmpty {
                 documentBar
-                Divider()
+                if isHome { Divider() } else { WorkspaceDivider() }
             }
             ZStack {
                 if !tabs.isEmpty {
@@ -61,7 +61,6 @@ struct ContentView: View {
                 }
             }
         }
-        .background(Color(nsColor: .controlBackgroundColor))
         .frame(minWidth: 960, minHeight: 600)
         .toolbar {
             if isHome {
@@ -123,6 +122,7 @@ struct ContentView: View {
         } message: { tab in
             Text("“\(tab.filename)” has unsaved changes.")
         }
+        .modifier(WorkspaceScope(enabled: !isHome))
         .onAppear(perform: restoreSession)
         .onChange(of: readerSession) { _, _ in storeSessionIfActive() }
         .onChange(of: appearsActive) { _, active in
@@ -149,7 +149,7 @@ struct ContentView: View {
     private var documentBar: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                HStack(spacing: 8) {
+                HStack(spacing: isHome ? 8 : 4) {
                     ForEach(tabs) { tab in
                         DocumentTabButton(
                             tab: tab, isSelected: tab.id == selectedTabID && !isHome,
@@ -160,7 +160,7 @@ struct ContentView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .frame(height: 52)
+                .frame(height: isHome ? 52 : 40)
             }
             .scrollIndicators(.hidden)
             .accessibilityLabel("Document tabs")
@@ -344,12 +344,21 @@ private struct DocumentTabButton: View {
     let hasMultipleTabs: Bool
     let select: () -> Void
     let close: () -> Void
+    @Environment(\.workspaceStyled) private var workspaceStyled
     @State private var isHovered = false
 
     var body: some View {
+        if workspaceStyled {
+            WorkspaceDocumentTab(tab: tab, selected: isSelected, select: select, close: close)
+        } else {
+            legacyTab
+        }
+    }
+
+    private var legacyTab: some View {
         let showsClose = isSelected || isHovered
 
-        HStack(spacing: 4) {
+        return HStack(spacing: 4) {
             ReaderButton("Close \(tab.filename)", symbol: "xmark", action: close)
                 .opacity(showsClose ? 1 : 0)
                 .allowsHitTesting(showsClose)
@@ -379,10 +388,78 @@ private struct DocumentTabButton: View {
             .help(tab.filename)
         }
         .padding(.leading, 3)
-        .background(isSelected && hasMultipleTabs ? Color.primary.opacity(0.12) : .clear,
-                    in: RoundedRectangle(cornerRadius: 6))
+        .background {
+            if isSelected && hasMultipleTabs { RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.12)) }
+        }
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
+    }
+}
+
+// Flat document navigation; elevation and lighting belong to the navigation rail.
+private struct WorkspaceDocumentTab: View {
+    let tab: OpenedPDF
+    let selected: Bool
+    let select: () -> Void
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovered = false
+
+    private var showsClose: Bool { selected || hovered }
+    private var colors: WorkspaceColors { WorkspaceColors(dark: scheme == .dark) }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: select) {
+                HStack(spacing: 6) {
+                    Text(tab.filename)
+                        .font(.system(size: 13, weight: selected ? .medium : .regular))
+                        .foregroundStyle(selected ? colors.text : colors.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if tab.hasChanges {
+                        Circle().fill(colors.secondary).frame(width: 5, height: 5)
+                    }
+                }
+                .frame(minWidth: 80, maxWidth: 260, minHeight: 32, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityValue(tab.hasChanges ? "Unsaved changes" : "")
+            .accessibilityAction(named: Text("Close Tab"), close)
+            .help(tab.filename)
+
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(colors.secondary)
+                    .frame(width: 20, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(showsClose ? 1 : 0)
+            .allowsHitTesting(showsClose)
+            .disabled(!showsClose)
+            .accessibilityHidden(!showsClose)
+            .accessibilityLabel("Close \(tab.filename)")
+            .help("Close \(tab.filename)")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .background {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(selected ? colors.panel : colors.text.opacity(hovered ? 0.025 : 0))
+                .overlay(alignment: .top) {
+                    if selected {
+                        Color.white.opacity(scheme == .dark ? 0.06 : 0.7)
+                            .frame(height: 1).padding(.horizontal, 6)
+                    }
+                }
+                .allowsHitTesting(false)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 6))
+        .onHover { hovered = $0 }
     }
 }
 
@@ -443,7 +520,7 @@ private struct DocumentReader: View {
                           nextMatch: {
                               if let match = search.adjacent(by: 1) { jumpToMatch(match) }
                           }, annotationTools: annotationTools)
-            Divider()
+            WorkspaceDivider()
             readerPanes
         }
         .contextMenu { Button(commentsMode ? "Hide Comments" : "View Comments", action: toggleCommentsMode) }
@@ -479,11 +556,11 @@ private struct DocumentReader: View {
 
     private var readerPanes: some View {
         GeometryReader { geometry in
-            let sidebarWidth = geometry.size.width * 0.2
+            let sidebarWidth = max(220, geometry.size.width * 0.2)
             let railWidth = ReaderSidebarLayout.railWidth
             let layout = tab.readingState.sidebar
             let showsSidebar = drawing.enabled || layout.isExpanded
-            let leadingSidebarWidth = drawing.enabled ? max(sidebarWidth, railWidth + 246) : sidebarWidth
+            let leadingSidebarWidth = max(sidebarWidth, railWidth + (drawing.enabled ? 246 : 220))
             let dropArea = CGRect(x: railWidth, y: 0, width: leadingSidebarWidth - railWidth,
                                   height: geometry.size.height)
             HStack(spacing: 0) {
@@ -491,9 +568,9 @@ private struct DocumentReader: View {
                     SidebarRail(layout: $tab.readingState.sidebar, drag: { sidebarDrag($0, in: dropArea) },
                                 isAnnotating: drawing.enabled, toggleAnnotations: annotationAction,
                                 leaveAnnotations: drawing.close)
-                    Divider()
+                    WorkspaceDivider(vertical: true)
                 }
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(WorkspaceColors(dark: colorScheme == .dark).rail)
                 .zIndex(1)
                 if showsSidebar {
                     HStack(spacing: 0) {
@@ -516,17 +593,19 @@ private struct DocumentReader: View {
                             }
                         }
                         .frame(width: max(0, leadingSidebarWidth - railWidth - 1))
-                        Divider()
+                        .modifier(WorkspacePanel())
+                        WorkspaceDivider(vertical: true)
                     }
                     .transition(.offset(x: -12).combined(with: .opacity))
                 }
                 readingPane
                 if tab.readingState.showsSearch {
                     HStack(spacing: 0) {
-                        Divider()
+                        WorkspaceDivider(vertical: true)
                         DocumentSearchResults(query: query, search: search, pageCount: pageCount,
                                               select: jumpToMatch)
                             .frame(width: sidebarWidth)
+                            .modifier(WorkspacePanel())
                     }
                     .transition(.offset(x: 12).combined(with: .opacity))
                 }
@@ -993,25 +1072,18 @@ private struct ReaderWindowToolbar: ToolbarContent {
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .principal) {
-            HStack(spacing: 4) {
-                ReaderButton("Document Privacy", symbol: "shield.lefthalf.filled")
-
-                ZStack(alignment: .trailing) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "lock.fill")
-                            .accessibilityHidden(true)
-                        Text("Gyrus")
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-
-                    ReaderButton("Reload Document", symbol: "arrow.clockwise")
-                        .padding(.trailing, 3)
+            HStack(spacing: 6) {
+                Text(tab.filename)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if tab.hasChanges {
+                    Circle().fill(.secondary).frame(width: 5, height: 5)
+                        .accessibilityLabel("Unsaved changes")
                 }
-                .frame(width: 472, height: 28)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
             }
+            .frame(maxWidth: 320)
+            .help(tab.filename)
         }
         .sharedBackgroundVisibility(.hidden)
 
@@ -1019,7 +1091,6 @@ private struct ReaderWindowToolbar: ToolbarContent {
             HStack(spacing: 4) {
                 ReaderButton("Open PDF", symbol: "plus", action: openPDF)
                     .help("Open PDF")
-                ReaderButton("Show All Tabs", symbol: "square.on.square")
             }
         }
         .sharedBackgroundVisibility(.hidden)
@@ -1113,6 +1184,7 @@ private struct ReaderToolbar: View {
         .font(.system(size: 13))
         .padding(.horizontal, 16)
         .frame(height: 48)
+        .modifier(WorkspacePanel())
     }
 
     private var searchControl: some View {
@@ -1144,6 +1216,7 @@ private struct ReaderToolbar: View {
         .padding(.horizontal, showsSearch ? 2 : 0)
         .frame(height: 32)
         .modifier(ReaderFieldBackground(isVisible: showsSearch))
+        .modifier(WorkspaceFocus(focused: isSearchFocused && showsSearch))
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: showsSearch)
     }
 
@@ -1204,6 +1277,7 @@ private struct ReaderNumberField: View {
             .frame(width: width)
             .frame(height: 26)
             .modifier(ReaderFieldBackground())
+            .modifier(WorkspaceFocus(focused: isFocused))
             .onChange(of: value, initial: true) { oldValue, value in
                 if !isFocused || draft == String(oldValue) { draft = String(value) }
             }
@@ -1230,17 +1304,18 @@ private struct ReaderNumberField: View {
 
 private struct ReaderFieldBackground: ViewModifier {
     var isVisible = true
+    @Environment(\.workspaceStyled) private var workspaceStyled
 
     func body(content: Content) -> some View {
         content
             .background {
                 if isVisible {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(.quaternary.opacity(0.25))
+                    if workspaceStyled { WorkspaceSurface(kind: .field, radius: 8) }
+                    else { RoundedRectangle(cornerRadius: 4).fill(.quaternary.opacity(0.25)) }
                 }
             }
             .overlay {
-                if isVisible {
+                if isVisible && !workspaceStyled {
                     RoundedRectangle(cornerRadius: 4)
                         .strokeBorder(.quaternary)
                         .allowsHitTesting(false)
@@ -1250,6 +1325,7 @@ private struct ReaderFieldBackground: ViewModifier {
 }
 
 struct ReaderButton: View {
+    @Environment(\.workspaceStyled) private var workspaceStyled
     let title: String
     let symbol: String
     let isSelected: Bool
@@ -1272,7 +1348,8 @@ struct ReaderButton: View {
             Image(systemName: symbol)
                 .font(.system(size: 14))
                 .padding(.horizontal, 5)
-                .frame(minWidth: 28, minHeight: 28)
+                .frame(minWidth: workspaceStyled ? 32 : 28, minHeight: workspaceStyled ? 32 : 28)
+                .symbolRenderingMode(.monochrome)
                 .fixedSize()
         }
         .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: selectionColor))
@@ -1302,15 +1379,36 @@ struct ReaderButtonBackground: ViewModifier {
     var showsHover = true
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
+    @Environment(\.workspaceStyled) private var workspaceStyled
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
             .background {
-                RoundedRectangle(cornerRadius: 5)
-                    .fill((isSelected ? selectionColor : .primary).opacity(backgroundOpacity))
+                if workspaceStyled {
+                    let colors = WorkspaceColors(dark: scheme == .dark)
+                    if isSelected {
+                        WorkspaceSurface()
+                            .overlay {
+                                if selectionColor != .primary {
+                                    RoundedRectangle(cornerRadius: 6).fill(colors.accent.opacity(0.12))
+                                }
+                            }
+                            .allowsHitTesting(false)
+                    } else {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(colors.text.opacity(isEnabled && (isPressed || (showsHover && isHovered)) ? (isPressed ? 0.08 : 0.04) : 0))
+                    }
+                } else {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill((isSelected ? selectionColor : .primary).opacity(backgroundOpacity))
+                }
             }
             .contentShape(Rectangle())
             .onHover { isHovered = $0 }
+            .animation(workspaceStyled && !reduceMotion ? .easeOut(duration: isSelected ? 0.16 : 0.12) : nil, value: isHovered)
+            .animation(workspaceStyled && !reduceMotion ? .easeOut(duration: 0.16) : nil, value: isSelected)
     }
 
     private var backgroundOpacity: Double {
@@ -1447,8 +1545,10 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
                     .help(!isAnnotating && layout.isSelected(panel) ? "Hide \(panel.rawValue)" : "Show \(panel.rawValue)")
             }
             Divider().frame(width: 24)
-            ReaderButton("Annotate", symbol: "pencil.and.outline", isSelected: isAnnotating,
+            ReaderButton("Annotate", symbol: "pencil.and.outline", isSelected: false,
                          selectionColor: Color(nsColor: .systemTeal), action: toggleAnnotations)
+                .modifier(WorkspaceRailSelection(selected: isAnnotating))
+                .accessibilityAddTraits(isAnnotating ? .isSelected : [])
                 .help(isAnnotating ? "Hide Annotation Tools" : "Annotate")
             Spacer(minLength: 0)
         }
@@ -1470,11 +1570,12 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
             if !isAnnotating || !layout.isSelected(panel) { layout.select(panel) }
         } label: {
             Image(systemName: panel.symbol)
-                .font(.system(size: 16, weight: .medium))
+                .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(isSelected ? .primary : .secondary)
                 .frame(width: 34, height: 36)
         }
-        .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: Color(nsColor: .systemTeal)))
+        .buttonStyle(ReaderButtonStyle(isSelected: false))
+        .modifier(WorkspaceRailSelection(selected: isSelected))
         .accessibilityLabel(panel.rawValue)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -1560,3 +1661,17 @@ struct SidebarScrollbarStyle: NSViewRepresentable {
         .frame(width: 960, height: 600)
         .preferredColorScheme(.light)
 }
+
+#if DEBUG
+// Deterministic workspace rendering without restoring a user's session or favorites.
+extension ContentView {
+    static func workspaceFixture(tabs: [OpenedPDF], home: Bool, defaults: UserDefaults) -> Self {
+        var view = Self()
+        view._tabs = State(initialValue: tabs)
+        view._showsHome = State(initialValue: home)
+        view._didLoadSession = State(initialValue: true)
+        view._favoriteFolders = State(initialValue: FavoriteFolders(defaults: defaults))
+        return view
+    }
+}
+#endif

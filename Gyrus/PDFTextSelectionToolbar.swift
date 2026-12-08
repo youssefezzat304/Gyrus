@@ -60,14 +60,8 @@ struct PDFTextSelectionToolbar: View {
         }
         .padding(5)
         .fixedSize()
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.9), in: shape)
-        .background(.regularMaterial, in: shape)
         .clipShape(shape)
-        .overlay {
-            shape.strokeBorder(.primary.opacity(0.14))
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+        .background { WorkspaceSurface(kind: .floating, radius: 12) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Selected text actions")
         .onExitCommand {

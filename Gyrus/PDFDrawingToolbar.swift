@@ -9,7 +9,7 @@ struct PDFDrawingToolbar: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(PDFDrawingTool.allCases, id: \.self) { tool in
-                if [.pen, .line, .text, .eraser].contains(tool) {
+                if [.pen, .text, .eraser].contains(tool) {
                     separator
                 }
                 ReaderButton(tool.title, symbol: tool.symbol, isSelected: session.tool == tool,

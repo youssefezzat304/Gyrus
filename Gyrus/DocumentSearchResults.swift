@@ -69,11 +69,13 @@ struct DocumentSearchResults: View {
     let search: DocumentSearch
     let pageCount: Int
     let select: (PDFSearchMatch) -> Void
+    @Environment(\.colorScheme) private var scheme
+    private var accent: Color { WorkspaceColors(dark: scheme == .dark).accent }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            Divider()
+            WorkspaceDivider()
 
             if !query.isEmpty && search.isSearching {
                 ProgressView(value: Double(search.indexedPages), total: Double(pageCount))
@@ -174,13 +176,13 @@ struct DocumentSearchResults: View {
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: Color(nsColor: .systemTeal)))
+        .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: accent))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func highlightedSnippet(_ snippet: PDFSearchMatch.Snippet) -> AttributedString {
         var match = AttributedString(snippet.match)
-        match.backgroundColor = Color(nsColor: .systemTeal).opacity(0.26)
+        match.backgroundColor = accent.opacity(0.26)
         match.font = .callout.weight(.semibold)
         return AttributedString(snippet.leading) + match + AttributedString(snippet.trailing)
     }

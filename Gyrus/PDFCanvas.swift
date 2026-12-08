@@ -467,6 +467,8 @@ struct PDFCanvas: NSViewRepresentable {
     }
 
     func updateNSView(_ view: DocumentView, context: Context) {
+        view.backgroundColor = context.environment.workspaceStyled ?
+            WorkspaceColors(dark: context.environment.colorScheme == .dark).canvas : .underPageBackgroundColor
         view.isActive = isActive
         view.zoomPercent = zoomPercent
         let dark = context.environment.colorScheme == .dark

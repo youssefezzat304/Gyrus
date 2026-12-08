@@ -40,6 +40,7 @@ struct OutlineSidebar: View {
     @Binding var disclosure: [IndexPath: Bool]
     let navigate: (PDFDestination) -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var searchFocused: Bool
     @State private var query = ""
     @State private var selectedEntry: IndexPath?
     @State private var searchDisclosure: [IndexPath: Bool] = [:]
@@ -104,6 +105,7 @@ struct OutlineSidebar: View {
                 TextField("Search outline", text: $query)
                     .textFieldStyle(.plain)
                     .accessibilityLabel("Search outline")
+                    .focused($searchFocused)
                     .onExitCommand { query = "" }
                 if !query.isEmpty {
                     Button { query = "" } label: {
@@ -116,9 +118,13 @@ struct OutlineSidebar: View {
             .font(.system(size: 13))
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(.primary.opacity(colorScheme == .dark ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 7))
+            .background { WorkspaceSurface(kind: .field, radius: 8) }
             .overlay {
-                RoundedRectangle(cornerRadius: 7).strokeBorder(.primary.opacity(0.10), lineWidth: 1)
+                if searchFocused {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(WorkspaceColors(dark: colorScheme == .dark).accent, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
@@ -239,8 +245,7 @@ struct OutlineSidebar: View {
                 .padding(.trailing, 9)
                 .background {
                     if isSelected {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color(nsColor: .systemTeal).opacity(colorScheme == .dark ? 0.23 : 0.18))
+                        WorkspaceSurface()
                     }
                 }
                 .padding(.top, entry.id.count == 1 && entry.id.last != 0 ? 10 : 0)

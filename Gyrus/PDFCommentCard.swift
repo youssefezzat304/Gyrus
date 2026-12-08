@@ -128,8 +128,7 @@ struct PDFCommentCard: View {
         }
         let panel = content
             .frame(width: size.width, height: size.height)
-            .glassEffect(.regular.tint(Color(nsColor: .windowBackgroundColor).opacity(0.35)),
-                         in: RoundedRectangle(cornerRadius: 18))
+            .background { WorkspaceSurface(kind: .floating, radius: 12) }
             .overlay(alignment: .topLeading) {
                 resizeHandle(at: .topLeading, cursor: .topLeading, frame: restingFrame)
             }

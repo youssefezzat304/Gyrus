@@ -84,6 +84,8 @@ struct FileBrowserSidebar: View {
     let isSplit: Bool
     let toggleSplit: () -> Void
     let openFile: (URL) -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    private var colors: WorkspaceColors { WorkspaceColors(dark: colorScheme == .dark) }
     @State private var section = Section.folders
     @State private var collapsedRoots: Set<URL> = []
 
@@ -113,18 +115,18 @@ struct FileBrowserSidebar: View {
                     Button { section = item } label: {
                         Text(item.rawValue)
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(section == item ? Color.white.opacity(0.94) : Color.white.opacity(0.62))
+                            .foregroundStyle(section == item ? colors.text : colors.secondary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 32)
                             .background {
                                 if section == item {
                                     RoundedRectangle(cornerRadius: 7)
-                                        .fill(Color(white: 0.16))
+                                        .fill(colors.raised)
                                         .overlay {
                                             RoundedRectangle(cornerRadius: 7)
-                                                .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+                                                .strokeBorder(colors.edge, lineWidth: 1)
                                         }
-                                        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+                                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 2, y: 1)
                                 }
                             }
                             .contentShape(Rectangle())
@@ -136,12 +138,12 @@ struct FileBrowserSidebar: View {
             .padding(3)
             .background {
                 RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.black)
+                    .fill(colors.field)
                     .overlay {
                         RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+                            .strokeBorder(colors.edge, lineWidth: 1)
                     }
-                    .shadow(color: .black.opacity(0.45), radius: 2, y: -1)
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.20 : 0.04), radius: 2, y: -1)
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Folder browser")
@@ -312,8 +314,7 @@ private struct FolderTreeRow: View {
         .padding(.horizontal, 4)
         .background {
             if selected {
-                RoundedRectangle(cornerRadius: 6).fill(.primary.opacity(0.08))
-                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(0.06)) }
+                WorkspaceSurface()
             }
         }
     }

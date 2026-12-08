@@ -27,7 +27,7 @@ struct PDFDrawingInspector: View {
             Text(title)
                 .font(.headline)
                 .padding(12)
-            Divider()
+            WorkspaceDivider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
                     palette(kind == .text || kind == .note ? "Text Color" : "Stroke", isFill: false)
@@ -348,9 +348,7 @@ struct PDFDrawingInspectorHost: NSViewRepresentable {
     }
 
     private func rootView(context: Context) -> AnyView {
-        AnyView(content
-            .environment(\.isEnabled, context.environment.isEnabled)
-            .environment(\.colorScheme, context.environment.colorScheme))
+        AnyView(content.environment(\.self, context.environment))
     }
 }
 
