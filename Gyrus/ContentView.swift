@@ -466,12 +466,6 @@ private struct DocumentReader: View {
             if !active { drawing.close() }
         }
         .onChange(of: tab.readingState.sidebar) { _, _ in drawing.close() }
-        .onChange(of: tab.readingState.showsSearch) { _, visible in
-            if visible { drawing.close() }
-        }
-        .onChange(of: isSearchFocused) { _, focused in
-            if focused { drawing.close() }
-        }
         .onChange(of: documentFolder) { _, _ in folderNavigation = FolderNavigation() }
         .task(id: activeQuery) {
             guard let activeQuery else { return }
@@ -900,7 +894,6 @@ private struct DocumentReader: View {
     }
 
     private func jumpToMatch(_ match: PDFSearchMatch) {
-        drawing.close()
         search.select(match)
         pageJump = PDFPageJump(target: .searchMatch(match))
     }

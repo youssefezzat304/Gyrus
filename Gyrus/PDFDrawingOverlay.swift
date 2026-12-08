@@ -585,6 +585,8 @@ final class PDFDrawingOverlay: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let session, let pdfView, let tab, let context = NSGraphicsContext.current?.cgContext else { return }
+        // A gesture preview replaces the saved appearance until it is committed or cancelled.
+        let previewIDs = acceptsDrawingInput ? Set(gesture?.preview.map(\.id) ?? []) : []
         for page in pdfView.visiblePages {
             let pageFrame = pdfView.convert(page.bounds(for: pdfView.displayBox), from: page)
             guard pageFrame.intersects(dirtyRect) else { continue }
@@ -593,6 +595,7 @@ final class PDFDrawingOverlay: NSView {
             context.concatenate(pageTransform(for: page))
             let editingID = acceptsDrawingInput ? session.textEdit?.drawing.id : nil
             for hit in hits(on: page) where tab.isVectorDisplayed(hit.annotation) && hit.drawing.id != editingID {
+                if gesture?.page === page, previewIDs.contains(hit.drawing.id) { continue }
                 hit.drawing.drawAppearance(in: context)
             }
             context.restoreGState()
