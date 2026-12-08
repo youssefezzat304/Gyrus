@@ -219,7 +219,10 @@ struct ContentView: View {
     private func placeInSplit(_ tab: OpenedPDF, right: Bool? = nil) {
         guard let current = selectedTab else { pendingSplit = false; return }
         if current.id == tab.id && (right == nil || splitIDs.count != 2) { pendingSplit = false; return }
-        if !isSplitVisible { splitIDs = [current.id, tab.id] }
+        if !isSplitVisible {
+            splitHandle.equalizeNextSplit()
+            splitIDs = [current.id, tab.id]
+        }
         let slot = right.map { $0 ? 1 : 0 } ?? (splitIDs.firstIndex(of: current.id) == 0 ? 1 : 0)
         if splitIDs.contains(tab.id) {
             if splitIDs[slot] != tab.id { splitIDs.swapAt(0, 1) }

@@ -194,8 +194,9 @@ try MainActor.assumeIsolated {
     click(splitHost.convert(CGPoint(x: secondCanvas.bounds.midX, y: secondCanvas.bounds.midY), from: secondCanvas), in: splitHost)
     check(secondCanvas.isActive, "Clicking the right pane must activate its document")
     check(descendants(splitHost).contains { $0 === secondCanvas }, "Activation must preserve the native PDF canvas")
+    let inactivePageBeforeThumbnail = splitDocuments[0].readingState.page
     click(CGPoint(x: 180, y: 310), in: splitHost)
-    check(splitDocuments[1].readingState.page == 2 && splitDocuments[0].readingState.page == 1,
+    check(splitDocuments[1].readingState.page == 2 && splitDocuments[0].readingState.page == inactivePageBeforeThumbnail,
           "The shared thumbnail panel must navigate only the active PDF")
     print("PASS: two PDF panes, native activation, stable canvas identity, active-document thumbnails")
     let dropHost = try render(ContentView.workspaceFixture(tabs: splitDocuments, home: false, defaults: defaults)
@@ -204,6 +205,8 @@ try MainActor.assumeIsolated {
     drag(from: CGPoint(x: 400, y: 20), to: CGPoint(x: 1050, y: 350), in: dropHost)
     let droppedCanvases = descendants(dropHost).compactMap { $0 as? PDFCanvas.DocumentView }
     check(droppedCanvases.count == 2, "Dragging an open tab into the PDF area must create Split View")
+    check(abs(droppedCanvases[0].bounds.width - droppedCanvases[1].bounds.width) < 3,
+          "A new split must divide the available PDF area equally, ignoring the previously saved divider position")
     check(droppedCanvases.contains { $0.document === splitDocuments[1].document && $0.isActive },
           "The dropped PDF must become active")
     print("PASS: native tab drag into the PDF area creates and activates a second pane")

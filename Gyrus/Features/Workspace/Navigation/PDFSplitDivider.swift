@@ -5,8 +5,32 @@ final class PDFSplitHandle {
     weak var view: NSSplitView? {
         didSet {
             NotificationCenter.default.post(name: NSSplitView.didResizeSubviewsNotification, object: view)
+            scheduleBalance()
         }
     }
+    private var balanceRequested = false
+    private var balanceScheduled = false
+
+    func equalizeNextSplit() {
+        balanceRequested = true
+        scheduleBalance()
+    }
+
+    func scheduleBalance() {
+        guard balanceRequested, !balanceScheduled else { return }
+        balanceScheduled = true
+        // Wait until SwiftUI has inserted the second pane and AppKit has restored its layout.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.balanceScheduled = false
+            guard self.balanceRequested, let split = self.view,
+                  split.arrangedSubviews.count == 2, split.bounds.width >= 480 else { return }
+            split.layoutSubtreeIfNeeded()
+            self.balanceRequested = false
+            split.setPosition((split.bounds.width - split.dividerThickness) / 2, ofDividerAt: 0)
+        }
+    }
+
 }
 
 /// A visible, generous drag surface without changing SwiftUI's managed split-view style.
@@ -37,6 +61,7 @@ struct PDFSplitDivider: NSViewRepresentable {
             return grip.frame.contains(local) ? grip : nil
         }
         func updateGrip() {
+            grip.handle?.scheduleBalance()
             guard let split = grip.handle?.view, split.arrangedSubviews.count == 2 else { return }
             let middle = convert(NSPoint(x: split.arrangedSubviews[0].frame.maxX + split.dividerThickness / 2,
                                          y: split.bounds.midY), from: split)
