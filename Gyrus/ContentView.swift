@@ -553,12 +553,16 @@ private struct DocumentReader: View {
     private var drawingInspector: some View {
         let defaultKind = drawing.tool == .select && drawing.selection.isEmpty ? drawing.lastStyleKind : nil
         if let kind = drawing.inspectorKind ?? defaultKind {
-            PDFDrawingInspector(kind: kind, style: drawing.selection.first?.style ?? drawing.style(for: kind),
+            PDFDrawingInspectorHost(content: PDFDrawingInspector(kind: kind, style: drawing.isEditingNoteText ?
+                                drawing.textEdit?.drawing.resolvedTextStyle ?? drawing.style(for: .note) : drawing.selection.first?.inspectorStyle ?? drawing.style(for: kind),
                                 canArrange: drawing.selectedPage != nil,
                                 changeStyle: { changeDrawingStyle($0, kind: kind) },
-                                arrange: changeDrawingLayer)
+                                arrange: changeDrawingLayer,
+                                duplicate: duplicateDrawingSelection, delete: deleteDrawingSelection,
+                                noteLink: drawing.selection.first?.link, changeNoteLink: changeNoteLink,
+                                isEditingNoteText: drawing.isEditingNoteText))
                 .id(kind)
-                .disabled(isCommentDraftOpen || drawing.textEdit != nil)
+                .disabled(isCommentDraftOpen || (drawing.textEdit != nil && !drawing.isEditingNoteText))
         } else {
             Text("Choose a drawing tool or select an annotation to edit its style.")
                 .font(.callout)
@@ -578,7 +582,6 @@ private struct DocumentReader: View {
         )
         let canvas = PDFCanvas(document: tab.document, drawingTab: tab, drawingSession: drawing,
                          drawingBlockedByComment: isCommentDraftOpen,
-                         onDrawingComment: { openComment(.draft($0)) },
                          zoomPercent: tab.readingState.zoomPercent, displayMode: displayMode,
                          isActive: isActive,
                          layoutRevision: tab.layoutRevision, annotationRevision: tab.annotationRevision,
@@ -687,18 +690,28 @@ private struct DocumentReader: View {
     }
 
     private func changeDrawingStyle(_ style: PDFDrawing.Style, kind: PDFDrawing.Kind) {
+        if drawing.isEditingNoteText {
+            drawing.updateNoteTextStyle(style)
+            return
+        }
         guard let page = drawing.selectedPage, let first = drawing.selection.first else {
             drawing.styles[kind] = style
             return
         }
-        let previous = first.style
+        let previous = first.inspectorStyle
         let changed = drawing.selection.map { original in
             var next = original
-            if previous.color != style.color { next.style.color = style.color }
+            if previous.color != style.color {
+                next.style.color = style.color
+                if next.kind == .note { next.textStyle?.color = style.color }
+            }
             if previous.opacity != style.opacity { next.style.opacity = style.opacity }
             if previous.width != style.width, original.kind != .text { next.style.width = style.width }
             if previous.fill != style.fill, original.kind.hasFill { next.style.fill = style.fill }
-            if previous.customStroke != style.customStroke { next.style.customStroke = style.customStroke }
+            if previous.customStroke != style.customStroke {
+                next.style.customStroke = style.customStroke
+                if next.kind == .note { next.textStyle?.customStroke = style.customStroke }
+            }
             if previous.customFill != style.customFill, original.kind.hasFill { next.style.customFill = style.customFill }
             if original.kind == kind {
                 if previous.strokePattern != style.strokePattern { next.style.strokePattern = style.strokePattern }
@@ -710,10 +723,20 @@ private struct DocumentReader: View {
                 if previous.variablePressure != style.variablePressure { next.style.variablePressure = style.variablePressure }
                 if previous.fontFamily != style.fontFamily { next.style.fontFamily = style.fontFamily }
             }
-            if original.kind == .text {
+            if original.kind == .text || original.kind == .note {
                 if previous.fontSize != style.fontSize { next.style.fontSize = style.fontSize }
                 if previous.alignment != style.alignment { next.style.alignment = style.alignment }
             }
+            return next
+        }
+        if tab.editDrawings(on: page, putting: changed) { drawing.select(changed, on: page) }
+    }
+
+    private func changeNoteLink(_ link: String?) {
+        guard let page = drawing.selectedPage else { return }
+        let changed = drawing.selection.map { original in
+            var next = original
+            if next.kind == .note { next.link = link }
             return next
         }
         if tab.editDrawings(on: page, putting: changed) { drawing.select(changed, on: page) }
@@ -751,14 +774,14 @@ private struct DocumentReader: View {
         guard let edit = drawing.textEdit else { return }
         var updated = edit.drawing
         updated.text = text
-        if edit.isNew || updated.text != edit.drawing.text {
+        if updated.kind != .note, edit.isNew || updated.text != edit.drawing.text {
             let bounds = updated.bounds
             let size = updated.inlineTextSize(text, growsHorizontally: edit.isNew)
             updated.points = [CGPoint(x: bounds.minX, y: bounds.maxY - size.height),
                               CGPoint(x: bounds.minX + size.width, y: bounds.maxY)]
         }
         if tab.editDrawings(on: edit.page, putting: [updated]) || updated == edit.drawing {
-            drawing.finishPlacement(of: .text)
+            drawing.finishPlacement(of: updated.kind)
             if drawing.tool == .select { drawing.select([updated], on: edit.page) }
             closeDrawingTextEditor()
         }
@@ -911,9 +934,25 @@ private struct ReaderWindowToolbar: ToolbarContent {
     let saveAs: () -> Void
     let openPDF: () -> Void
 
+    private func undoEdit() {
+        if let text = NSApp.keyWindow?.firstResponder as? NSTextView {
+            text.undoManager?.undo()
+        } else {
+            tab.undo()
+        }
+    }
+
+    private func redoEdit() {
+        if let text = NSApp.keyWindow?.firstResponder as? NSTextView {
+            text.undoManager?.redo()
+        } else {
+            tab.redo()
+        }
+    }
+
     var body: some ToolbarContent {
-        let undo: (() -> Void)? = tab.canUndo ? { tab.undo() } : nil
-        let redo: (() -> Void)? = tab.canRedo ? { tab.redo() } : nil
+        let undo: (() -> Void)? = tab.canUndo ? { undoEdit() } : nil
+        let redo: (() -> Void)? = tab.canRedo ? { redoEdit() } : nil
 
         ToolbarItem(placement: .navigation) {
             ReaderButton("Home", symbol: "house", action: goHome)
@@ -935,14 +974,15 @@ private struct ReaderWindowToolbar: ToolbarContent {
 
         ToolbarItem(placement: .navigation) {
             ReaderButton("Undo", symbol: "arrow.uturn.backward", action: undo)
-                .keyboardShortcut("z", modifiers: .control)
-                .help("Undo (⌃Z)")
+                .keyboardShortcut("z", modifiers: .command)
+                .help("Undo (⌘Z)")
         }
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .navigation) {
             ReaderButton("Redo", symbol: "arrow.uturn.forward", action: redo)
-                .help("Redo")
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .help("Redo (⇧⌘Z)")
         }
         .sharedBackgroundVisibility(.hidden)
 

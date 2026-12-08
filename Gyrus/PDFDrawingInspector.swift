@@ -4,6 +4,7 @@ struct PDFDrawingInspector: View {
     let kind: PDFDrawing.Kind
 
     private var title: String {
+        if isEditingNoteText { return "Note Text Style" }
         let name = kind == .ellipse ? "Circle" : kind.rawValue.capitalized
         return "\(name) Style"
     }
@@ -12,6 +13,13 @@ struct PDFDrawingInspector: View {
     let canArrange: Bool
     let changeStyle: (PDFDrawing.Style) -> Void
     let arrange: (PDFDrawingLayer) -> Void
+    let duplicate: () -> Void
+    let delete: () -> Void
+    let noteLink: String?
+    let changeNoteLink: (String?) -> Void
+    var isEditingNoteText = false
+    @State private var showsLinkEditor = false
+    @State private var linkDraft = ""
     @State private var opacityDraft: Double?
 
     var body: some View {
@@ -22,9 +30,11 @@ struct PDFDrawingInspector: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
-                    palette(kind == .text ? "Text Color" : "Stroke", isFill: false)
+                    palette(kind == .text || kind == .note ? "Text Color" : "Stroke", isFill: false)
                     if kind.hasFill { palette("Background", isFill: true) }
-                    if kind == .text {
+                    if kind == .note && !isEditingNoteText {
+                        noteControls
+                    } else if kind == .text || isEditingNoteText {
                         textControls
                     } else {
                         strokeControls
@@ -32,6 +42,7 @@ struct PDFDrawingInspector: View {
                     if kind == .arrow { arrowControls }
                     opacityControl
                     if kind != .pen { layerControls }
+                    if kind == .note && !isEditingNoteText { noteActions }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -84,6 +95,68 @@ struct PDFDrawingInspector: View {
         }
     }
 
+    private var noteControls: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            choices("Sloppiness", items: PDFDrawing.Roughness.allCases,
+                    current: style.roughness ?? .clean, names: { $0.rawValue.capitalized },
+                    change: { update(\.roughness, $0) }) { roughness in
+                Image(systemName: roughness == .clean ? "minus" : roughness == .sketch ? "waveform.path" : "scribble")
+            }
+            choices("Edges", items: [false, true], current: style.roundedEdges == true,
+                    names: { $0 ? "Rounded" : "Sharp" }, change: { update(\.roundedEdges, $0) }) { rounded in
+                Image(systemName: rounded ? "app" : "rectangle")
+            }
+        }
+    }
+
+    private var noteActions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Actions").font(.subheadline.weight(.medium))
+            HStack(spacing: 6) {
+                ReaderButton("Duplicate Note", symbol: "square.on.square", action: duplicate)
+                    .help("Duplicate Note")
+                ReaderButton("Delete Note", symbol: "trash", action: delete)
+                    .help("Delete Note")
+                ReaderButton(noteLink == nil ? "Add Link" : "Edit Link", symbol: "link") {
+                    linkDraft = noteLink ?? ""
+                    showsLinkEditor = true
+                }
+                .help("Attach a link. Command-click the note to open it.")
+                .popover(isPresented: $showsLinkEditor) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Note Link").font(.headline)
+                        TextField("https://example.com", text: $linkDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Note URL")
+                        HStack {
+                            Button("Remove Link") {
+                                changeNoteLink(nil)
+                                showsLinkEditor = false
+                            }.disabled(noteLink == nil)
+                            Spacer()
+                            Button("Save") {
+                                changeNoteLink(validNoteURL?.absoluteString)
+                                showsLinkEditor = false
+                            }
+                            .disabled(validNoteURL == nil)
+                            .keyboardShortcut(.defaultAction)
+                        }
+                    }
+                    .padding(16)
+                    .frame(width: 300)
+                }
+            }
+            .disabled(!canArrange)
+        }
+    }
+
+    private var validNoteURL: URL? {
+        let text = linkDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: text), ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        if url.scheme != "mailto", url.host?.isEmpty != false { return nil }
+        return url
+    }
+
     private var arrowControls: some View {
         VStack(alignment: .leading, spacing: 15) {
             choices("Arrow Type", items: PDFDrawing.ArrowRoute.allCases,
@@ -125,7 +198,14 @@ struct PDFDrawingInspector: View {
             }
             choices("Text Align", items: PDFDrawing.TextAlignment.allCases, current: style.alignment,
                     names: { $0.rawValue.capitalized }, change: { update(\.alignment, $0) }) { alignment in
-                Image(systemName: "text.align" + alignment.rawValue.capitalized)
+                Image(systemName: "text.align" + alignment.rawValue)
+            }
+            if isEditingNoteText {
+                choices("Vertical Align", items: PDFDrawing.VerticalTextAlignment.allCases,
+                        current: style.verticalAlignment ?? .top, names: { $0.rawValue.capitalized },
+                        change: { update(\.verticalAlignment, $0) }) { alignment in
+                    Image(systemName: alignment.symbol)
+                }
             }
         }
     }
@@ -171,7 +251,10 @@ struct PDFDrawingInspector: View {
     private func palette(_ title: String, isFill: Bool) -> some View {
         let current = isFill ? style.fill : style.color
         let custom = isFill ? style.customFill : style.customStroke
-        let presets: [PDFMarkupColor?] = isFill ? [nil, .pink, .green, .blue, .yellow] : [nil, .red, .green, .blue, .orange]
+        let presets: [PDFMarkupColor?] = isFill ?
+            (kind == .note ? (isEditingNoteText ? [nil, .yellow, .pink, .green, .blue, .orange] :
+                [.yellow, .pink, .green, .blue, .orange]) : [nil, .pink, .green, .blue, .yellow]) :
+            [nil, .red, .green, .blue, .orange]
         return VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.subheadline.weight(.medium))
             HStack(spacing: 4) {
@@ -190,7 +273,7 @@ struct PDFDrawingInspector: View {
                         changeStyle(next)
                     } label: {
                         RoundedRectangle(cornerRadius: 4)
-                            .fill(color.map { Color(nsColor: $0.baseColor) } ?? (isFill ? .clear : .black))
+                            .fill(presetColor(color, isFill: isFill))
                             .overlay {
                                 if isFill && color == nil { Image(systemName: "slash.circle").font(.caption) }
                             }
@@ -203,8 +286,10 @@ struct PDFDrawingInspector: View {
                     .help(name)
                 }
                 Spacer(minLength: 0)
-                ColorPicker(isFill ? "Custom Background Color" : "Custom Stroke Color",
+                ColorPicker(isFill ? "Custom Background Color" : kind == .note ? "Custom Text Color" : "Custom Stroke Color",
                             selection: Binding(get: {
+                                kind == .note && isFill && (!isEditingNoteText || custom != nil || current != nil) ?
+                                Color(nsColor: PDFDrawing.noteBackgroundColor(for: style)) :
                                 Color(nsColor: custom?.color ?? current?.baseColor ?? (isFill ? .white : .black))
                             }, set: { value in
                                 guard let rgb = PDFDrawing.RGB(NSColor(value)) else { return }
@@ -213,6 +298,13 @@ struct PDFDrawingInspector: View {
                     .labelsHidden()
             }
         }
+    }
+
+    private func presetColor(_ color: PDFMarkupColor?, isFill: Bool) -> Color {
+        if kind == .note && isFill && color != nil {
+            return Color(nsColor: PDFDrawing.noteBackgroundColor(for: .init(fill: color)))
+        }
+        return color.map { Color(nsColor: $0.baseColor) } ?? (isFill ? .clear : .black)
     }
 
     private func choices<Value: Hashable, Icon: View>(_ title: String, items: [Value], current: Value,
@@ -241,3 +333,25 @@ struct PDFDrawingInspector: View {
         changeStyle(next)
     }
 }
+
+// Use the inspector's real native ancestor to classify clicks. A separate background marker
+// can be detached or replaced as SwiftUI rebuilds the sidebar during an edit.
+struct PDFDrawingInspectorHost: NSViewRepresentable {
+    let content: PDFDrawingInspector
+
+    func makeNSView(context: Context) -> PDFDrawingInspectorHostingView {
+        PDFDrawingInspectorHostingView(rootView: rootView(context: context))
+    }
+
+    func updateNSView(_ view: PDFDrawingInspectorHostingView, context: Context) {
+        view.rootView = rootView(context: context)
+    }
+
+    private func rootView(context: Context) -> AnyView {
+        AnyView(content
+            .environment(\.isEnabled, context.environment.isEnabled)
+            .environment(\.colorScheme, context.environment.colorScheme))
+    }
+}
+
+final class PDFDrawingInspectorHostingView: NSHostingView<AnyView> {}

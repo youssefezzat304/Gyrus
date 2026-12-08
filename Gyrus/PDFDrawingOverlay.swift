@@ -31,7 +31,6 @@ final class PDFDrawingOverlay: NSView {
     private var acceptsDrawingInput = false
     private var session: PDFDrawingSession?
     private var commentBlocked = false
-    private var onComment: ((PDFCommentDraftTarget) -> Void)?
     private var onOpenComment: ((PDFComment) -> Void)?
     private var gesture: Gesture?
     private var pendingLine: (page: PDFPage, points: [CGPoint])?
@@ -54,13 +53,12 @@ final class PDFDrawingOverlay: NSView {
     override var isFlipped: Bool { pdfView?.isFlipped ?? false }
 
     func update(tab: OpenedPDF, session: PDFDrawingSession, active: Bool, commentBlocked: Bool,
-                onComment: @escaping (PDFCommentDraftTarget) -> Void, onOpenComment: @escaping (PDFComment) -> Void) {
+                onOpenComment: @escaping (PDFComment) -> Void) {
         let reset = self.tab !== tab || revision != tab.annotationRevision
         if self.tab !== tab { stopVectorDisplay() }
         self.tab = tab
         self.session = session
         self.commentBlocked = commentBlocked
-        self.onComment = onComment
         self.onOpenComment = onOpenComment
         revision = tab.annotationRevision
         if reset { cache.removeAll() }
@@ -145,23 +143,20 @@ final class PDFDrawingOverlay: NSView {
             let hit = hitTestDrawing(at: point, on: page)
             if hit == nil, !event.modifierFlags.contains(.shift), openPageNote(at: point, on: page) { return }
             startSelection(at: point, location: location, on: page, hit: hit, event: event)
-        case .comment:
-            let target: PDFCommentDraftTarget
-            if let hit = hitTestDrawing(at: point, on: page) {
-                if PDFMarkup.commentText(in: hit.annotation) != nil {
-                    onOpenComment?(.note(hit.annotation, page: page, bounds: hit.annotation.bounds))
-                    return
-                }
-                target = .drawing(page, hit.drawing.id)
-            } else {
-                if openPageNote(at: point, on: page) { return }
-                let area = page.bounds(for: pdfView.displayBox)
-                let size = CGSize(width: min(20, area.width), height: min(20, area.height))
-                let origin = CGPoint(x: min(point.x, area.maxX - size.width),
-                                     y: max(area.minY, point.y - size.height))
-                target = .point(page, CGRect(origin: origin, size: size))
+        case .note:
+            let area = page.bounds(for: pdfView.displayBox)
+            let size = CGSize(width: min(220, area.width), height: min(220, area.height))
+            let x = min(max(point.x, area.minX), area.maxX - size.width)
+            let y = min(max(point.y - size.height, area.minY), area.maxY - size.height)
+            let drawing = PDFDrawing(kind: .note, style: session.style(for: .note),
+                                     points: [CGPoint(x: x, y: y), CGPoint(x: x + size.width, y: y + size.height)],
+                                     createdAt: Date())
+            if tab?.editDrawings(on: page, putting: [drawing]) == true {
+                session.finishPlacement(of: .note)
+                session.select([drawing], on: page)
+                session.textDraft = ""
+                session.textEdit = .init(page: page, drawing: drawing, isNew: false)
             }
-            onComment?(target)
         case .text:
             let area = page.bounds(for: pdfView.displayBox)
             let size = CGSize(width: max(1, area.maxX - point.x), height: min(24, area.height))
@@ -206,11 +201,15 @@ final class PDFDrawingOverlay: NSView {
            }) {
             gesture = Gesture(page: page, start: point, operation: .resize(drawing, handle: handle))
         } else if let hit {
+            if event.modifierFlags.contains(.command), let link = hit.drawing.link, let url = URL(string: link) {
+                NSWorkspace.shared.open(url)
+                return
+            }
             if event.modifierFlags.contains(.command), PDFMarkup.commentText(in: hit.annotation) != nil {
                 onOpenComment?(.note(hit.annotation, page: page, bounds: hit.annotation.bounds))
                 return
             }
-            if event.clickCount == 2, hit.drawing.kind == .text {
+            if event.clickCount == 2, hit.drawing.kind == .text || hit.drawing.kind == .note {
                 session.select([hit.drawing], on: page)
                 session.textDraft = hit.drawing.text
                 session.textEdit = .init(page: page, drawing: hit.drawing, isNew: false)
@@ -594,9 +593,11 @@ final class PDFDrawingOverlay: NSView {
             context.clip(to: pageFrame)
             context.concatenate(pageTransform(for: page))
             let editingID = acceptsDrawingInput ? session.textEdit?.drawing.id : nil
-            for hit in hits(on: page) where tab.isVectorDisplayed(hit.annotation) && hit.drawing.id != editingID {
+            for hit in hits(on: page) where tab.isVectorDisplayed(hit.annotation) {
                 if gesture?.page === page, previewIDs.contains(hit.drawing.id) { continue }
-                hit.drawing.drawAppearance(in: context)
+                let editing = hit.drawing.id == editingID
+                if editing && hit.drawing.kind != .note { continue }
+                hit.drawing.drawAppearance(in: context, hidingText: editing)
             }
             context.restoreGState()
         }

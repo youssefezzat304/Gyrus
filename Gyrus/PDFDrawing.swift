@@ -4,9 +4,9 @@ import PDFKit
 import SwiftUI
 
 enum PDFDrawingTool: String, CaseIterable {
-    case select, hand, pen, highlighter, line, arrow, rectangle, ellipse, diamond, text, comment, eraser
+    case select, hand, pen, highlighter, line, arrow, rectangle, ellipse, diamond, text, note, eraser
 
-    var title: String { self == .ellipse ? "Circle" : rawValue.capitalized }
+    var title: String { self == .ellipse ? "Circle" : self == .note ? "Notes" : rawValue.capitalized }
 
     var symbol: String {
         switch self {
@@ -20,7 +20,7 @@ enum PDFDrawingTool: String, CaseIterable {
         case .ellipse: "oval"
         case .diamond: "diamond"
         case .text: "textformat"
-        case .comment: "bubble.left"
+        case .note: "pad.header"
         case .eraser: "eraser"
         }
     }
@@ -37,7 +37,7 @@ enum PDFDrawingTool: String, CaseIterable {
         case .ellipse: "o"
         case .diamond: "d"
         case .text: "t"
-        case .comment: "c"
+        case .note: "n"
         case .eraser: "e"
         }
     }
@@ -69,14 +69,14 @@ enum PDFDrawingLayer: String, CaseIterable {
 
 struct PDFDrawing: Codable, Equatable, Identifiable {
     enum Kind: String, Codable {
-        case pen, highlighter, line, arrow, rectangle, ellipse, diamond, text
+        case pen, highlighter, line, arrow, rectangle, ellipse, diamond, text, note
 
         var hasEndpoints: Bool { self == .line || self == .arrow }
         var isInk: Bool { self == .pen || self == .highlighter }
-        var isShape: Bool { self == .rectangle || self == .ellipse || self == .diamond }
+        var isShape: Bool { self == .rectangle || self == .ellipse || self == .diamond || self == .note }
         var hasFill: Bool { isShape || self == .line || self == .pen }
         var usesStyledAppearance: Bool { self != .highlighter }
-        var supportsRoundedEdges: Bool { self == .rectangle || self == .diamond || self == .line }
+        var supportsRoundedEdges: Bool { self == .rectangle || self == .diamond || self == .line || self == .note }
 
         var subtype: PDFAnnotationSubtype {
             switch self {
@@ -84,7 +84,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
             case .line, .arrow: .line
             case .rectangle, .diamond: .square
             case .ellipse: .circle
-            case .text: .freeText
+            case .text, .note: .freeText
             }
         }
     }
@@ -97,6 +97,18 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
             case .left: .left
             case .center: .center
             case .right: .right
+            }
+        }
+    }
+
+    enum VerticalTextAlignment: String, CaseIterable, Codable {
+        case top, middle, bottom
+
+        var symbol: String {
+            switch self {
+            case .top: "align.vertical.top"
+            case .middle: "align.vertical.center"
+            case .bottom: "align.vertical.bottom"
             }
         }
     }
@@ -188,6 +200,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
         var endArrowhead: Arrowhead?
         var variablePressure: Bool?
         var fontFamily: FontFamily?
+        var verticalAlignment: VerticalTextAlignment?
 
         var font: NSFont { (fontFamily ?? .sans).font(size: fontSize) }
 
@@ -195,7 +208,8 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
         var fillColor: NSColor? { (customFill?.color ?? fill?.baseColor)?.withAlphaComponent(opacity) }
 
         static func standard(for kind: Kind) -> Self {
-            kind == .highlighter ? Style(color: .yellow, width: 10, opacity: 0.35) : Style()
+            if kind == .note { return Style(fill: .yellow, roundedEdges: true) }
+            return kind == .highlighter ? Style(color: .yellow, width: 10, opacity: 0.35) : Style()
         }
     }
 
@@ -205,6 +219,80 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
     var points: [CGPoint]
     var text = ""
     var pressureSamples: [CGFloat]?
+    var createdAt: Date?
+    var link: String?
+    var textStyle: Style?
+
+    var resolvedTextStyle: Style {
+        guard kind == .note else { return style }
+        // Existing notes inherit their text settings without inheriting the box fill or opacity.
+        return textStyle ?? Style(color: style.color, fontSize: style.fontSize, alignment: style.alignment,
+                                  customStroke: style.customStroke, fontFamily: style.fontFamily)
+    }
+
+    var inspectorStyle: Style {
+        guard kind == .note else { return style }
+        var result = style
+        result.color = resolvedTextStyle.color
+        result.customStroke = resolvedTextStyle.customStroke
+        return result
+    }
+
+    var noteBackgroundColor: NSColor { Self.noteBackgroundColor(for: style) }
+
+    var noteTextBackgroundColor: NSColor? {
+        let textStyle = resolvedTextStyle
+        guard textStyle.fill != nil || textStyle.customFill != nil else { return nil }
+        return Self.noteBackgroundColor(for: textStyle).withAlphaComponent(textStyle.opacity)
+    }
+
+    static func noteBackgroundColor(for style: Style) -> NSColor {
+        if let custom = style.customFill { return custom.color }
+        switch style.fill ?? .yellow {
+        case .yellow: return NSColor(srgbRed: 1, green: 0.88, blue: 0.40, alpha: 1)
+        case .pink: return NSColor(srgbRed: 0.98, green: 0.75, blue: 0.85, alpha: 1)
+        case .green: return NSColor(srgbRed: 0.68, green: 0.93, blue: 0.73, alpha: 1)
+        case .blue: return NSColor(srgbRed: 0.64, green: 0.83, blue: 0.98, alpha: 1)
+        case .orange: return NSColor(srgbRed: 1, green: 0.84, blue: 0.65, alpha: 1)
+        case .gray, .red, .teal, .purple:
+            let color = (style.fill ?? .yellow).baseColor
+            return color.blended(withFraction: 0.6, of: .white) ?? color
+        }
+    }
+
+    var noteTextBounds: CGRect {
+        let inset = min(12, min(bounds.width, bounds.height) / 8)
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        let footer = min(24, rect.height / 3)
+        return CGRect(x: rect.minX, y: rect.minY + footer, width: rect.width, height: max(1, rect.height - footer))
+    }
+
+    func noteTextLayoutBounds(for text: String) -> CGRect {
+        let area = noteTextBounds
+        let textStyle = resolvedTextStyle
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = textStyle.alignment.native
+        let contents = NSAttributedString(string: text.isEmpty ? " " : text,
+                                          attributes: [.font: textStyle.font, .paragraphStyle: paragraph])
+        let setter = CTFramesetterCreateWithAttributedString(contents)
+        let size = CTFramesetterSuggestFrameSizeWithConstraints(setter, CFRange(), nil,
+                        CGSize(width: area.width, height: CGFloat.greatestFiniteMagnitude), nil)
+        let height = min(area.height, max(textStyle.fontSize + 6, ceil(size.height) + 2))
+        let offset: CGFloat
+        switch textStyle.verticalAlignment ?? .top {
+        case .top: offset = 0
+        case .middle: offset = (area.height - height) / 2
+        case .bottom: offset = area.height - height
+        }
+        return CGRect(x: area.minX, y: area.maxY - height - offset, width: area.width, height: height)
+    }
+
+    var noteDateLabel: String {
+        guard let createdAt else { return "" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "d MMM"
+        return formatter.string(from: createdAt)
+    }
 
     private static let key = PDFAnnotationKey(rawValue: "/GyrusDrawing")
     private static let namePrefix = "gyrus-drawing-v1/"
@@ -228,9 +316,14 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
     }
 
     static func id(of annotation: PDFAnnotation) -> UUID? {
-        guard let name = annotation.value(forAnnotationKey: .name) as? String,
-              name.hasPrefix(namePrefix) else { return nil }
-        return UUID(uuidString: String(name.dropFirst(namePrefix.count)))
+        if let name = annotation.value(forAnnotationKey: .name) as? String,
+           name.hasPrefix(namePrefix) {
+            return UUID(uuidString: String(name.dropFirst(namePrefix.count)))
+        }
+        // PDFKit can omit /NM when serializing FreeText annotations. Our metadata survives.
+        guard let metadata = annotation.value(forAnnotationKey: key) as? String,
+              let drawing = try? JSONDecoder().decode(Self.self, from: Data(metadata.utf8)) else { return nil }
+        return drawing.id
     }
 
     static func read(_ annotation: PDFAnnotation) -> Self? {
@@ -253,7 +346,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
             drawing.points = [annotation.bounds.origin,
                               CGPoint(x: annotation.bounds.maxX, y: annotation.bounds.maxY)]
         }
-        if drawing.kind == .text { drawing.text = annotation.contents ?? drawing.text }
+        if drawing.kind == .text || drawing.kind == .note { drawing.text = annotation.contents ?? drawing.text }
         return drawing
     }
 
@@ -272,7 +365,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
         if let comment, !PDFMarkup.storeCommentText(comment, on: annotation) { return nil }
         annotation.color = style.strokeColor
         let border = PDFBorder()
-        border.lineWidth = kind == .text ? 0 : style.width
+        border.lineWidth = kind == .text || kind == .note ? 0 : style.width
         if let pattern = style.strokePattern, pattern != .solid {
             border.style = .dashed
             border.dashPattern = pattern.dashLengths(width: style.width).map { NSNumber(value: Double($0)) }
@@ -294,12 +387,17 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
             }
         case .rectangle, .ellipse, .diamond:
             annotation.interiorColor = style.fillColor
-        case .text:
+        case .text, .note:
             annotation.color = .clear
-            annotation.fontColor = style.strokeColor
-            annotation.font = style.font
-            annotation.alignment = style.alignment.native
+            annotation.fontColor = resolvedTextStyle.strokeColor
+            annotation.font = resolvedTextStyle.font
+            annotation.alignment = resolvedTextStyle.alignment.native
             annotation.contents = text
+            if kind == .note {
+                annotation.interiorColor = noteBackgroundColor.withAlphaComponent(style.opacity)
+                annotation.modificationDate = createdAt
+                if let link, let url = URL(string: link) { annotation.action = PDFActionURL(url: url) }
+            }
         }
         return annotation
     }
@@ -335,7 +433,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
     func contains(_ point: CGPoint, tolerance: CGFloat) -> Bool {
         let distance = tolerance + style.width / 2
         guard annotationBounds.insetBy(dx: -distance, dy: -distance).contains(point) else { return false }
-        if kind == .text { return true }
+        if kind == .text || kind == .note { return true }
         let outline = outlinePath
         if style.fillColor != nil, kind.hasFill, outline.contains(point) { return true }
         if kind == .arrow, arrowheadPaths.contains(where: {
@@ -413,7 +511,7 @@ extension PDFDrawing {
             let rect = bounds.insetBy(dx: inset, dy: inset)
             let rounded = style.roundedEdges == true
             switch kind {
-            case .rectangle:
+            case .rectangle, .note:
                 let corners = [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
                                CGPoint(x: rect.maxX, y: rect.maxY), CGPoint(x: rect.minX, y: rect.maxY)]
                 return Self.polyline(corners, closed: true, rounded: rounded, amplitude: amplitude)
@@ -456,9 +554,39 @@ extension PDFDrawing {
         }
     }
 
-    func drawAppearance(in context: CGContext) {
+    func drawAppearance(in context: CGContext, hidingText: Bool = false) {
         context.saveGState()
         defer { context.restoreGState() }
+        if kind == .note {
+            context.setAlpha(style.opacity)
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            context.saveGState()
+            context.setShadow(offset: CGSize(width: 2, height: -2), blur: 1,
+                              color: NSColor.black.withAlphaComponent(0.18).cgColor)
+            context.addPath(path(rough: true))
+            context.setFillColor(noteBackgroundColor.cgColor)
+            context.fillPath()
+            context.restoreGState()
+            context.addPath(path(rough: true))
+            context.setStrokeColor(noteBackgroundColor.blended(withFraction: 0.12, of: .black)!.cgColor)
+            context.strokePath()
+            context.addPath(path(rough: true))
+            context.clip()
+            let color = style.strokeColor.withAlphaComponent(1)
+            if !hidingText {
+                let textStyle = resolvedTextStyle
+                drawNoteText(text, in: noteTextLayoutBounds(for: text), font: textStyle.font,
+                             color: textStyle.strokeColor, background: noteTextBackgroundColor,
+                             alignment: textStyle.alignment.native, context: context)
+            }
+            let textBounds = noteTextBounds
+            let footer = CGRect(x: textBounds.minX, y: bounds.minY + 8,
+                                width: textBounds.width, height: 15)
+            drawNoteText(noteDateLabel, in: footer, font: .systemFont(ofSize: 10), color: color,
+                         alignment: .right, context: context)
+            context.endTransparencyLayer()
+            return
+        }
         if kind == .text {
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = style.alignment.native
@@ -494,6 +622,31 @@ extension PDFDrawing {
             context.addPath(head.path)
             if head.filled { context.fillPath() } else { context.strokePath() }
         }
+    }
+
+    private func drawNoteText(_ text: String, in rect: CGRect, font: NSFont, color: NSColor,
+                              background: NSColor? = nil, alignment: NSTextAlignment, context: CGContext) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment
+        let contents = NSAttributedString(string: text, attributes: [
+            .font: font, .foregroundColor: color, .paragraphStyle: paragraph
+        ])
+        let setter = CTFramesetterCreateWithAttributedString(contents)
+        context.textMatrix = .identity
+        let frame = CTFramesetterCreateFrame(setter, CFRange(), CGPath(rect: rect, transform: nil), nil)
+        if let background {
+            let lines = CTFrameGetLines(frame) as! [CTLine]
+            var origins = [CGPoint](repeating: .zero, count: lines.count)
+            CTFrameGetLineOrigins(frame, CFRange(), &origins)
+            context.setFillColor(background.cgColor)
+            for (index, line) in lines.enumerated() {
+                var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+                let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+                context.fill(CGRect(x: rect.minX + origins[index].x, y: rect.minY + origins[index].y - descent,
+                                    width: width, height: ascent + descent + leading))
+            }
+        }
+        CTFrameDraw(frame, context)
     }
 
     private var pressureOutline: CGPath {
@@ -579,7 +732,7 @@ final class PDFDrawingSession {
     struct TextEdit: Identifiable {
         let id = UUID()
         let page: PDFPage
-        let drawing: PDFDrawing
+        var drawing: PDFDrawing
         let isNew: Bool
     }
 
@@ -596,7 +749,15 @@ final class PDFDrawingSession {
     var textScale: CGFloat = 1
     var focusCanvas = UUID()
 
+    var isEditingNoteText: Bool { textEdit?.drawing.kind == .note }
+
+    func updateNoteTextStyle(_ style: PDFDrawing.Style) {
+        guard isEditingNoteText else { return }
+        textEdit?.drawing.textStyle = style
+    }
+
     var inspectorKind: PDFDrawing.Kind? {
+        if let edit = textEdit { return edit.drawing.kind }
         if let kind = tool.kind { return kind }
         guard let kind = selection.first?.kind,
               selection.allSatisfy({ $0.kind == kind }) else { return nil }

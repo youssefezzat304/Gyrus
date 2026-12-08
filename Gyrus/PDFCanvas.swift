@@ -433,7 +433,6 @@ struct PDFCanvas: NSViewRepresentable {
     let drawingTab: OpenedPDF
     let drawingSession: PDFDrawingSession
     let drawingBlockedByComment: Bool
-    let onDrawingComment: (PDFCommentDraftTarget) -> Void
     let zoomPercent: Int
     let displayMode: PDFDisplayMode
     let isActive: Bool
@@ -542,7 +541,7 @@ struct PDFCanvas: NSViewRepresentable {
         }
         view.highlight(searchMatches, selectedMatchID: selectedMatchID)
         view.updateDrawingOverlay(tab: drawingTab, session: drawingSession, active: isActive,
-                                  commentBlocked: drawingBlockedByComment, onComment: onDrawingComment,
+                                  commentBlocked: drawingBlockedByComment,
                                   onOpenComment: onCommentOpen)
         view.refreshCommentIndex()
         view.updateCommentPosition()
@@ -677,7 +676,6 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         func updateDrawingOverlay(tab: OpenedPDF, session: PDFDrawingSession, active: Bool, commentBlocked: Bool,
-                                  onComment: @escaping (PDFCommentDraftTarget) -> Void,
                                   onOpenComment: @escaping (PDFComment) -> Void) {
             if active {
                 if drawingOverlay.superview == nil {
@@ -688,7 +686,7 @@ struct PDFCanvas: NSViewRepresentable {
             }
             if drawingOverlay.superview != nil {
                 drawingOverlay.update(tab: tab, session: session, active: active, commentBlocked: commentBlocked,
-                                      onComment: onComment, onOpenComment: onOpenComment)
+                                      onOpenComment: onOpenComment)
             }
         }
 

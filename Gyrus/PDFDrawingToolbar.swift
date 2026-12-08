@@ -58,12 +58,19 @@ struct PDFDrawingTextEditor: View {
     @Binding var text: String
 
     var body: some View {
-        let size = edit.drawing.inlineTextSize(text, growsHorizontally: edit.isNew)
+        let note = edit.drawing.kind == .note
+        let textBounds = edit.drawing.noteTextLayoutBounds(for: text)
+        let size = note ? textBounds.size : edit.drawing.inlineTextSize(text, growsHorizontally: edit.isNew)
         let width = max(1, size.width * scale)
         let height = max(1, size.height * scale)
-        InlineDrawingInput(text: $text, style: edit.drawing.style, scale: scale, cancel: cancel, save: save)
+        let insetX = note ? (textBounds.minX - edit.drawing.bounds.minX) * scale : 0
+        let insetY = note ? (edit.drawing.bounds.maxY - textBounds.maxY) * scale : 0
+        InlineDrawingInput(text: $text, style: edit.drawing.resolvedTextStyle, scale: scale, multiline: note,
+                           backgroundColor: note ? edit.drawing.noteTextBackgroundColor : nil,
+                           cancel: cancel, save: save)
+            .opacity(note ? edit.drawing.style.opacity : 1)
             .frame(width: width, height: height)
-            .position(x: frame.minX + width / 2, y: frame.minY + height / 2)
+            .position(x: frame.minX + insetX + width / 2, y: frame.minY + insetY + height / 2)
     }
 }
 
@@ -71,24 +78,36 @@ private struct InlineDrawingInput: NSViewRepresentable {
     @Binding var text: String
     let style: PDFDrawing.Style
     let scale: CGFloat
+    let multiline: Bool
+    let backgroundColor: NSColor?
     let cancel: () -> Void
     let save: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    func makeNSView(context: Context) -> InputView {
-        let view = InputView()
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = multiline
+        scroll.autohidesScrollers = true
+        let view = InputView(frame: scroll.contentView.bounds)
+        view.autoresizingMask = [.width]
+        view.minSize = .zero
+        view.maxSize = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        scroll.documentView = view
         view.drawsBackground = false
         view.isRichText = false
+        view.allowsUndo = true
         view.importsGraphics = false
         view.textContainerInset = .zero
         view.textContainer?.lineFragmentPadding = 0
         view.textContainer?.widthTracksTextView = true
         view.textContainer?.heightTracksTextView = false
         view.isHorizontallyResizable = false
-        view.isVerticallyResizable = false
+        view.isVerticallyResizable = multiline
         view.delegate = context.coordinator
-        view.setAccessibilityLabel("Annotation text")
+        view.multiline = multiline
+        view.setAccessibilityLabel(multiline ? "Note text. Command Return to finish editing." : "Annotation text")
         view.string = text
         view.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
         view.onCommand = { [weak coordinator = context.coordinator] cancel in
@@ -97,20 +116,35 @@ private struct InlineDrawingInput: NSViewRepresentable {
         }
         context.coordinator.view = view
         context.coordinator.monitorClicks()
-        return view
+        return scroll
     }
 
-    func updateNSView(_ view: InputView, context: Context) {
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let view = scroll.documentView as? InputView else { return }
         context.coordinator.parent = self
+        // AppKit setters for font and paragraph attributes can alter the selected range.
+        let ranges = view.selectedRanges
+        let affinity = view.selectionAffinity
+        defer { view.setSelectedRanges(ranges, affinity: affinity, stillSelecting: false) }
         let font = NSFontManager.shared.convert(style.font, toSize: max(1, style.fontSize * scale))
         if view.font != font { view.font = font }
         if view.alignment != style.alignment.native { view.alignment = style.alignment.native }
         let color = style.strokeColor
+        let background = backgroundColor
+        if let background {
+            view.textStorage?.addAttribute(.backgroundColor, value: background,
+                                          range: NSRange(location: 0, length: (view.string as NSString).length))
+            view.typingAttributes[.backgroundColor] = background
+        } else {
+            view.textStorage?.removeAttribute(.backgroundColor,
+                                             range: NSRange(location: 0, length: (view.string as NSString).length))
+            view.typingAttributes.removeValue(forKey: .backgroundColor)
+        }
         if view.textColor != color { view.textColor = color }
         view.insertionPointColor = color.alphaComponent < 0.25 ? .systemOrange : color.withAlphaComponent(1)
     }
 
-    static func dismantleNSView(_ view: InputView, coordinator: Coordinator) {
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         coordinator.stopMonitoring()
     }
 
@@ -130,7 +164,16 @@ private struct InlineDrawingInput: NSViewRepresentable {
         func monitorClicks() {
             clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
                 guard let self, let view, let window = view.window, event.window === window,
-                      !view.bounds.contains(view.convert(event.locationInWindow, from: nil)) else { return event }
+                      let content = window.contentView else { return event }
+                let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+                let target = content.hitTest(point)
+                if let scroll = view.enclosingScrollView,
+                   target === scroll || target?.isDescendant(of: scroll) == true { return event }
+                var ancestor = target
+                while let current = ancestor {
+                    if current is PDFDrawingInspectorHostingView { return event }
+                    ancestor = current.superview
+                }
                 DispatchQueue.main.async { [weak self] in self?.finish(view: self?.view) }
                 return event
             }
@@ -146,7 +189,7 @@ private struct InlineDrawingInput: NSViewRepresentable {
             guard !isFinishing, let view else { return }
             isFinishing = true
             let text = view.string
-            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !parent.multiline && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 parent.cancel()
             } else {
                 parent.save(text)
@@ -156,6 +199,7 @@ private struct InlineDrawingInput: NSViewRepresentable {
 
     final class InputView: NSTextView {
         var onCommand: ((Bool) -> Void)?
+        var multiline = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -172,7 +216,8 @@ private struct InlineDrawingInput: NSViewRepresentable {
                     onCommand?(true)
                     return
                 }
-                if (event.keyCode == 36 || event.keyCode == 76), !event.modifierFlags.contains(.shift) {
+                if (event.keyCode == 36 || event.keyCode == 76),
+                   multiline ? event.modifierFlags.contains(.command) : !event.modifierFlags.contains(.shift) {
                     onCommand?(false)
                     return
                 }
