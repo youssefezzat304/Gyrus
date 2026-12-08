@@ -83,6 +83,11 @@ for dark in [true, false] {
     check(contrast(colors.accent, colors.field) >= 3, "Focus indicator contrast")
 }
 print("PASS: light/dark palette text and focus contrast")
+let homeFiles: [RecentPDF] = try (1...30).map { index in
+    let file = output.appendingPathComponent(index == 1 ? "A long document filename for reviewing responsive thumbnail layouts.pdf" : "Document \(index).pdf")
+    if index < 30 { try document.dataRepresentation()!.write(to: file) }
+    return RecentPDF(url: file)
+}
 try MainActor.assumeIsolated {
     for scheme: ColorScheme in [.dark, .light] {
         for size in [CGSize(width: 960, height: 600), CGSize(width: 1280, height: 820), CGSize(width: 1600, height: 1000)] {
@@ -97,6 +102,41 @@ try MainActor.assumeIsolated {
             .defaultAppStorage(defaults).environment(\.colorScheme, scheme),
                        size: CGSize(width: 1280, height: 820), name: "home-\(scheme)")
     }
+    for scheme: ColorScheme in [.dark, .light] {
+        let colors = WorkspaceColors(dark: scheme == .dark)
+        check(contrast(scheme == .dark ? colors.shell : .white, colors.accent) >= 4.5, "Home primary action contrast")
+        for size in [CGSize(width: 960, height: 600), CGSize(width: 1280, height: 820), CGSize(width: 1600, height: 1000)] {
+            for count in [0, 1, 5, 6, 30] {
+                _ = try render(HomeView(recentFiles: Array(homeFiles.prefix(count)), openFile: {}, openRecent: { _ in })
+                    .modifier(WorkspaceScope(enabled: true)).environment(\.colorScheme, scheme),
+                               size: size, name: "home-\(scheme)-\(Int(size.width))-\(count)")
+            }
+        }
+        _ = try render(HomeConverter.fixture(source: .pdf, input: homeFiles[0].url)
+            .modifier(WorkspacePanel()).modifier(WorkspaceScope(enabled: true)).environment(\.colorScheme, scheme),
+                       size: CGSize(width: 960, height: 120), name: "converter-selected-\(scheme)")
+    }
+    var homeOpenCount = 0
+    var openedRecent: RecentPDF?
+    let homeHost = try render(HomeView(recentFiles: [homeFiles[29]], openFile: { homeOpenCount += 1 },
+                                      openRecent: { openedRecent = $0 })
+        .modifier(WorkspaceScope(enabled: true)).environment(\.colorScheme, .dark),
+                             size: CGSize(width: 960, height: 600), name: "home-unavailable-preview")
+    click(CGPoint(x: 65, y: 24), in: homeHost)
+    check(homeOpenCount == 1, "Open File action")
+    click(CGPoint(x: 110, y: 170), in: homeHost)
+    check(openedRecent == homeFiles[29], "Unavailable previews must retain their recent-file opening action")
+    let png = output.appendingPathComponent("conversion-input.png")
+    let conversionBitmap = NSBitmapImageRep(data: image.tiffRepresentation!)!
+    try conversionBitmap.representation(using: .png, properties: [:])!.write(to: png)
+    let converted = try DocumentConversion.convert(png, from: .png, to: .pdf)
+    check(PDFDocument(data: converted)?.pageCount == 1, "Image conversion must still produce a PDF")
+    do {
+        _ = try DocumentConversion.convert(output.appendingPathComponent("missing.png"), from: .png, to: .pdf)
+        fatalError("Missing input must report a conversion error")
+    } catch { }
+    check(ConversionFormat.pdf.outputs == [.text, .tiff] && ConversionFormat.docx.outputs == [.pdf], "Conversion format combinations")
+    print("PASS: Home grid matrix, primary action contrast, unavailable preview/open callbacks, converter selection, output and failure")
     let longTabs = ["Differential-Kinematics-Revision.pdf", "Direct-Kinematics-Revision.pdf"].map { name in
         let file = output.appendingPathComponent(name)
         return OpenedPDF(recentFile: RecentPDF(url: file), document: document,

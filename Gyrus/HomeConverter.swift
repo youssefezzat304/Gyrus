@@ -2,6 +2,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct HomeConverter: View {
+    @Environment(\.colorScheme) private var scheme
+    private var colors: WorkspaceColors { WorkspaceColors(dark: scheme == .dark) }
     @State private var source: ConversionFormat = .docx
     @State private var destination: ConversionFormat = .pdf
     @State private var input: URL?
@@ -13,7 +15,7 @@ struct HomeConverter: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("Convert Files", systemImage: "arrow.left.arrow.right")
-                .font(.system(size: 19, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
 
             HStack(spacing: 16) {
@@ -22,7 +24,7 @@ struct HomeConverter: View {
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 formatPicker("To", selection: $destination, formats: source.outputs)
-                Divider().frame(height: 32)
+                WorkspaceDivider(vertical: true).frame(height: 24)
 
                 Button {
                     selectingInput = true
@@ -32,22 +34,18 @@ struct HomeConverter: View {
                         .truncationMode(.middle)
                         .frame(minWidth: 105, maxWidth: 170)
                 }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.roundedRectangle(radius: 6))
+                .buttonStyle(WorkspaceActionButtonStyle())
                 .accessibilityLabel("Select File")
                 .accessibilityValue(input?.lastPathComponent ?? "")
                 .help(input?.lastPathComponent ?? "Select a file to convert")
 
                 Button("Convert", action: convert)
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.roundedRectangle(radius: 6))
-                    .tint(HomeStyle.accent)
+                    .buttonStyle(WorkspaceActionButtonStyle(role: .primary))
                     .disabled(input == nil)
             }
-            .controlSize(.large)
+            .font(.system(size: 13))
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 11)
+        .padding(16)
         .onChange(of: source) { _, selected in
             input = nil
             if !selected.outputs.contains(destination), let first = selected.outputs.first {
@@ -96,18 +94,17 @@ struct HomeConverter: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 32)
-                .background(.quaternary.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(.primary.opacity(0.25))
-                }
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .frame(width: 120, height: 32)
+            .background { WorkspaceSurface(kind: .field, radius: 8) }
+            .foregroundStyle(colors.text)
+            .tint(colors.text)
             .accessibilityLabel(title)
             .accessibilityValue(selection.wrappedValue.rawValue)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func convert() {
@@ -140,3 +137,15 @@ private struct ConvertedFile: FileDocument {
         FileWrapper(regularFileWithContents: data)
     }
 }
+
+#if DEBUG
+extension HomeConverter {
+    static func fixture(source: ConversionFormat, input: URL?) -> Self {
+        var view = Self()
+        view._source = State(initialValue: source)
+        view._destination = State(initialValue: source.outputs.first ?? .pdf)
+        view._input = State(initialValue: input)
+        return view
+    }
+}
+#endif

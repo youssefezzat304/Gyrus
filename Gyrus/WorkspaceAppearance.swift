@@ -132,3 +132,55 @@ struct WorkspaceFocus: ViewModifier {
         }
     }
 }
+
+struct WorkspaceActionButtonStyle: ButtonStyle {
+    enum Role { case primary, secondary }
+    var role = Role.secondary
+
+    func makeBody(configuration: Configuration) -> some View {
+        ActionBody(configuration: configuration, role: role)
+    }
+
+    private struct ActionBody: View {
+        let configuration: Configuration
+        let role: Role
+        @Environment(\.colorScheme) private var scheme
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.colorSchemeContrast) private var contrast
+        @Environment(\.isFocused) private var focused
+        @State private var hovered = false
+
+        var body: some View {
+            let colors = WorkspaceColors(dark: scheme == .dark)
+            configuration.label
+                .font(.system(size: 13, weight: .medium))
+                .symbolRenderingMode(.monochrome)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .foregroundStyle(role == .primary && enabled ? (scheme == .dark ? colors.shell : .white) : colors.text.opacity(enabled ? 1 : 0.4))
+                .background {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(role == .primary && enabled ? colors.accent : colors.raised)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(colors.text.opacity(enabled && (hovered || configuration.isPressed) ? (configuration.isPressed ? 0.10 : 0.04) : 0))
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(contrast == .increased ? colors.secondary : colors.edge, lineWidth: 1)
+                        }
+                }
+                .overlay {
+                    if focused {
+                        RoundedRectangle(cornerRadius: 6).strokeBorder(colors.accent, lineWidth: 2)
+                            .padding(-3).allowsHitTesting(false)
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 6))
+                .onHover { hovered = $0 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+        }
+    }
+}

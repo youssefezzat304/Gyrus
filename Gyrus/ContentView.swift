@@ -15,6 +15,7 @@ struct ContentView: View {
     @State private var didLoadSession = false
     @State private var tabs: [OpenedPDF] = []
     @State private var selectedTabIndex = 0
+    @State private var documentHistory = DocumentNavigationHistory()
     @State private var lockedPDF: OpenedPDF?
     @State private var showsFilePicker = false
     @State private var openError: String?
@@ -44,7 +45,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             if !tabs.isEmpty {
                 documentBar
-                if isHome { Divider() } else { WorkspaceDivider() }
+                WorkspaceDivider()
             }
             ZStack {
                 if !tabs.isEmpty {
@@ -72,6 +73,8 @@ struct ContentView: View {
             } else if let selectedTab {
                 ReaderWindowToolbar(
                     tab: selectedTab, goHome: { showsHome = true },
+                    goBack: documentHistory.canGoBack ? { navigateDocumentHistory(back: true) } : nil,
+                    goForward: documentHistory.canGoForward ? { navigateDocumentHistory(back: false) } : nil,
                     save: { save(selectedTab) }, saveAs: { saveAs(selectedTab) },
                     openPDF: { showsFilePicker = true }
                 )
@@ -122,7 +125,7 @@ struct ContentView: View {
         } message: { tab in
             Text("“\(tab.filename)” has unsaved changes.")
         }
-        .modifier(WorkspaceScope(enabled: !isHome))
+        .modifier(WorkspaceScope(enabled: true))
         .onAppear(perform: restoreSession)
         .onChange(of: readerSession) { _, _ in storeSessionIfActive() }
         .onChange(of: appearsActive) { _, active in
@@ -149,32 +152,42 @@ struct ContentView: View {
     private var documentBar: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                HStack(spacing: isHome ? 8 : 4) {
+                HStack(spacing: 4) {
                     ForEach(tabs) { tab in
-                        DocumentTabButton(
-                            tab: tab, isSelected: tab.id == selectedTabID && !isHome,
-                            hasMultipleTabs: tabs.count > 1, select: { selectTab(tab) },
+                        WorkspaceDocumentTab(
+                            tab: tab, selected: tab.id == selectedTabID && !isHome,
+                            select: { selectTab(tab) },
                             close: { requestClose(tab) }
                         )
                         .id(tab.id)
                     }
                 }
                 .padding(.horizontal, 16)
-                .frame(height: isHome ? 52 : 40)
+                .frame(height: 40)
             }
             .scrollIndicators(.hidden)
             .accessibilityLabel("Document tabs")
             .onChange(of: selectedTabID, initial: true) { _, selectedID in
-                if let selectedID { proxy.scrollTo(selectedID) }
+                if let selectedID {
+                    documentHistory.visit(selectedID)
+                    proxy.scrollTo(selectedID)
+                }
             }
         }
     }
 
     private func selectTab(_ tab: OpenedPDF) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        documentHistory.visit(tab.id)
         selectedTabIndex = index
         showsHome = false
         if tab.document.isLocked { lockedPDF = tab }
+    }
+
+    private func navigateDocumentHistory(back: Bool) {
+        let id = back ? documentHistory.goBack() : documentHistory.goForward()
+        guard let id, let tab = tabs.first(where: { $0.id == id }) else { return }
+        selectTab(tab)
     }
 
     private func requestClose(_ tab: OpenedPDF) {
@@ -266,6 +279,7 @@ struct ContentView: View {
         preparePDF(pdf)
         let nextIndex = min(selectedTabIndex + 1, tabs.count)
         tabs.insert(pdf, at: nextIndex)
+        documentHistory.visit(pdf.id)
         selectedTabIndex = nextIndex
         showsHome = false
         recordRecent(pdf.recentFile)
@@ -327,6 +341,7 @@ struct ContentView: View {
     private func closeTab(_ tab: OpenedPDF) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         tabs.remove(at: index)
+        documentHistory.retainOpenDocuments(Set(tabs.map(\.id)))
         if tabs.isEmpty {
             selectedTabIndex = 0
             showsHome = true
@@ -335,64 +350,6 @@ struct ContentView: View {
         } else if index == selectedTabIndex {
             selectedTabIndex = min(index, tabs.count - 1)
         }
-    }
-}
-
-private struct DocumentTabButton: View {
-    let tab: OpenedPDF
-    let isSelected: Bool
-    let hasMultipleTabs: Bool
-    let select: () -> Void
-    let close: () -> Void
-    @Environment(\.workspaceStyled) private var workspaceStyled
-    @State private var isHovered = false
-
-    var body: some View {
-        if workspaceStyled {
-            WorkspaceDocumentTab(tab: tab, selected: isSelected, select: select, close: close)
-        } else {
-            legacyTab
-        }
-    }
-
-    private var legacyTab: some View {
-        let showsClose = isSelected || isHovered
-
-        return HStack(spacing: 4) {
-            ReaderButton("Close \(tab.filename)", symbol: "xmark", action: close)
-                .opacity(showsClose ? 1 : 0)
-                .allowsHitTesting(showsClose)
-                .accessibilityHidden(!showsClose)
-
-            Button(action: select) {
-                HStack(spacing: 5) {
-                    Text(tab.filename)
-                        .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if tab.hasChanges {
-                        Circle()
-                            .fill(.secondary)
-                            .frame(width: 6, height: 6)
-                    }
-                }
-                .frame(maxWidth: hasMultipleTabs ? 236 : 620, alignment: .leading)
-                .padding(.trailing, 10)
-                .frame(height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
-            .accessibilityValue(tab.hasChanges ? "Unsaved changes" : "")
-            .accessibilityAction(named: Text("Close Tab"), close)
-            .help(tab.filename)
-        }
-        .padding(.leading, 3)
-        .background {
-            if isSelected && hasMultipleTabs { RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.12)) }
-        }
-        .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
     }
 }
 
@@ -1015,6 +972,8 @@ private struct DocumentReader: View {
 private struct ReaderWindowToolbar: ToolbarContent {
     let tab: OpenedPDF
     let goHome: () -> Void
+    let goBack: (() -> Void)?
+    let goForward: (() -> Void)?
     let save: () -> Void
     let saveAs: () -> Void
     let openPDF: () -> Void
@@ -1072,18 +1031,33 @@ private struct ReaderWindowToolbar: ToolbarContent {
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .principal) {
-            HStack(spacing: 6) {
-                Text(tab.filename)
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if tab.hasChanges {
-                    Circle().fill(.secondary).frame(width: 5, height: 5)
-                        .accessibilityLabel("Unsaved changes")
+            HStack(spacing: 4) {
+                HStack(spacing: 0) {
+                    ReaderButton("Previous Document", symbol: "arrow.left", action: goBack)
+                        .help("Previous Document")
+                    ReaderButton("Next Document", symbol: "arrow.right", action: goForward)
+                        .help("Next Document")
                 }
+                ZStack {
+                    HStack(spacing: 5) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 10))
+                            .accessibilityHidden(true)
+                        Text("Gyrus")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        ReaderButton("Reload Document", symbol: "arrow.clockwise")
+                            .help("Reload Document")
+                    }
+                }
+                .frame(width: 472, height: 32)
+                .background { WorkspaceSurface(kind: .field, radius: 6) }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Gyrus document bar")
             }
-            .frame(maxWidth: 320)
-            .help(tab.filename)
         }
         .sharedBackgroundVisibility(.hidden)
 
