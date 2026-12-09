@@ -219,8 +219,23 @@ struct WorkspaceView: View {
 
     @ViewBuilder
     private var drawingInspector: some View {
-        let defaultKind = runtime.drawing.tool == .select && runtime.drawing.selection.isEmpty ? runtime.drawing.lastStyleKind : nil
-        if let kind = runtime.drawing.inspectorKind ?? defaultKind {
+        if runtime.drawing.tool == .hand ||
+            (runtime.drawing.tool == .select && runtime.drawing.selection.isEmpty && runtime.drawing.textEdit == nil) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(runtime.drawing.tool == .hand ? "Hand Tool" : "Pointer Tool")
+                    .font(.headline)
+                    .padding(12)
+                WorkspaceDivider()
+                Text(runtime.drawing.tool == .hand ?
+                     "Drag the page to move around the document without selecting or changing annotations." :
+                     "Click an annotation to select it. Drag to move it, or use its corner handles to resize it. Drag an empty area to select multiple annotations.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(12)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else if let kind = runtime.drawing.inspectorKind {
             PDFDrawingInspectorHost(content: PDFDrawingInspector(kind: kind, style: runtime.drawing.isEditingNoteText ?
                                 runtime.drawing.textEdit?.drawing.resolvedTextStyle ?? runtime.drawing.style(for: .note) : runtime.drawing.selection.first?.inspectorStyle ?? runtime.drawing.style(for: kind),
                                 canArrange: runtime.drawing.selectedPage != nil,
