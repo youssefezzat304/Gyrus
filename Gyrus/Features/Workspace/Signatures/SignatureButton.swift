@@ -152,9 +152,10 @@ private struct SignatureCreator: View {
                     }
                     error = nil
                 } label: {
-                    Text("Clear").foregroundStyle(.red)
+                    Text("Clear").foregroundStyle(.black)
                 }
-                .buttonStyle(WorkspaceActionButtonStyle(role: .primary))
+                .buttonStyle(WorkspaceActionButtonStyle(role: .primary,
+                                                       backgroundColor: Color(red: 0.90, green: 0.43, blue: 0.43)))
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .buttonStyle(WorkspaceActionButtonStyle(role: .primary))

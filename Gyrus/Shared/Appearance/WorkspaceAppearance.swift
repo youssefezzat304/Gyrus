@@ -177,14 +177,16 @@ struct WorkspaceFocus: ViewModifier {
 struct WorkspaceActionButtonStyle: ButtonStyle {
     enum Role { case primary, secondary }
     var role = Role.secondary
+    var backgroundColor: Color? = nil
 
     func makeBody(configuration: Configuration) -> some View {
-        ActionBody(configuration: configuration, role: role)
+        ActionBody(configuration: configuration, role: role, backgroundColor: backgroundColor)
     }
 
     private struct ActionBody: View {
         let configuration: Configuration
         let role: Role
+        let backgroundColor: Color?
         @Environment(\.colorScheme) private var scheme
         @Environment(\.isEnabled) private var enabled
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -202,7 +204,7 @@ struct WorkspaceActionButtonStyle: ButtonStyle {
                 .foregroundStyle(role == .primary && enabled ? (scheme == .dark ? colors.shell : .white) : colors.text.opacity(enabled ? 1 : 0.4))
                 .background {
                     RoundedRectangle(cornerRadius: 6)
-                        .fill(role == .primary && enabled ? colors.accent : colors.raised)
+                        .fill(enabled ? (backgroundColor ?? (role == .primary ? colors.accent : colors.raised)) : colors.raised)
                         .overlay {
                             RoundedRectangle(cornerRadius: 6)
                                 .fill(colors.text.opacity(enabled && (hovered || configuration.isPressed) ? (configuration.isPressed ? 0.10 : 0.04) : 0))
