@@ -61,6 +61,7 @@ struct ReaderButtonBackground: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .opacity(isEnabled ? 1 : 0.4)
             .background {
                 if workspaceStyled {
                     let colors = WorkspaceColors(dark: scheme == .dark)

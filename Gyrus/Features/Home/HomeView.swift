@@ -2,9 +2,9 @@ import AppKit
 import SwiftUI
 
 struct HomeView: View {
-    let recentFiles: [RecentPDF]
+    let recentFiles: [RecentDocument]
     let openFile: () -> Void
-    let openRecent: (RecentPDF) -> Void
+    let openRecent: (RecentDocument) -> Void
     @Environment(\.colorScheme) private var scheme
     private var colors: WorkspaceColors { WorkspaceColors(dark: scheme == .dark) }
 
@@ -42,7 +42,7 @@ struct HomeView: View {
                     Image(systemName: "doc.text").font(.system(size: 28, weight: .regular))
                         .foregroundStyle(colors.secondary).accessibilityHidden(true)
                     Text("No Recent Files").font(.system(size: 14, weight: .medium))
-                    Text("PDFs you open will appear here.")
+                    Text("Documents you open will appear here.")
                         .font(.system(size: 13)).foregroundStyle(colors.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -50,7 +50,7 @@ struct HomeView: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: 200), spacing: 12)], spacing: 16) {
                         ForEach(recentFiles) { file in
-                            RecentPDFTile(file: file, open: { openRecent(file) })
+                            RecentDocumentTile(file: file, open: { openRecent(file) })
                         }
                     }
                     .padding(16)
@@ -64,8 +64,8 @@ struct HomeView: View {
     }
 }
 
-private struct RecentPDFTile: View {
-    let file: RecentPDF
+private struct RecentDocumentTile: View {
+    let file: RecentDocument
     let open: () -> Void
     @State private var preview: NSImage?
     @State private var hovered = false
@@ -87,7 +87,7 @@ private struct RecentPDFTile: View {
                             .foregroundStyle(Color.gray)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    Text("PDF")
+                    Text(ImageDocumentIO.isPackage(file.url) ? "GYRUS" : file.url.pathExtension.uppercased())
                         .font(.system(size: 9, weight: .medium))
                         .padding(.horizontal, 4).padding(.vertical, 2)
                         .foregroundStyle(colors.secondary)

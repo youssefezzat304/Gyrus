@@ -15,7 +15,7 @@ struct PDFPageJump {
 
 struct PDFCanvas: NSViewRepresentable {
     let document: PDFDocument
-    let drawingTab: OpenedPDF
+    let drawingTab: OpenedDocument
     let drawingSession: PDFDrawingSession
     let drawingBlockedByComment: Bool
     let zoomPercent: Int
@@ -59,6 +59,7 @@ struct PDFCanvas: NSViewRepresentable {
         view.overlayRegions = overlayRegions
         overlayRegions.registerPDF(view)
         view.isActive = isActive
+        view.sourceTextEnabled = drawingTab.capabilities.sourceText
         if !view.isMagnifying && !view.zoomPublishScheduled { view.zoomPercent = CGFloat(zoomPercent) }
         view.onZoomChange = onZoomChange
         let dark = context.environment.colorScheme == .dark
@@ -146,6 +147,18 @@ struct PDFCanvas: NSViewRepresentable {
 
     final class DocumentView: PDFView {
         var isActive = false
+        var sourceTextEnabled = true
+
+        override var displayMode: PDFDisplayMode {
+            get { super.displayMode }
+            set { super.displayMode = sourceTextEnabled ? newValue : .singlePage }
+        }
+        override func selectAll(_ sender: Any?) {
+            if sourceTextEnabled { super.selectAll(sender) }
+        }
+        override func copy(_ sender: Any?) {
+            if sourceTextEnabled { super.copy(sender) }
+        }
         var overlayRegions: WorkspaceOverlayRegions?
         var zoomPercent: CGFloat = 100
         var isMagnifying = false
@@ -279,19 +292,15 @@ struct PDFCanvas: NSViewRepresentable {
             updateCommentPosition()
         }
 
-        func updateDrawingOverlay(tab: OpenedPDF, session: PDFDrawingSession, active: Bool, commentBlocked: Bool,
+        func updateDrawingOverlay(tab: OpenedDocument, session: PDFDrawingSession, active: Bool, commentBlocked: Bool,
                                   onOpenComment: @escaping (PDFComment) -> Void) {
-            if active {
-                if drawingOverlay.superview == nil {
-                    drawingOverlay.frame = bounds
-                    addSubview(drawingOverlay, positioned: .above, relativeTo: nil)
-                }
-                observeScrollPosition(documentView?.enclosingScrollView?.contentView)
+            if drawingOverlay.superview == nil {
+                drawingOverlay.frame = bounds
+                addSubview(drawingOverlay, positioned: .above, relativeTo: nil)
             }
-            if drawingOverlay.superview != nil {
-                drawingOverlay.update(tab: tab, session: session, active: active, commentBlocked: commentBlocked,
-                                      onOpenComment: onOpenComment)
-            }
+            observeScrollPosition(documentView?.enclosingScrollView?.contentView)
+            drawingOverlay.update(tab: tab, session: session, active: active, commentBlocked: commentBlocked,
+                                  onOpenComment: onOpenComment)
         }
 
         func stopVectorDisplay() {
@@ -358,7 +367,16 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         override func menu(for event: NSEvent) -> NSMenu? {
-            let menu = super.menu(for: event)?.copy() as? NSMenu ?? NSMenu()
+            let menu = sourceTextEnabled ? (super.menu(for: event)?.copy() as? NSMenu ?? NSMenu()) : NSMenu()
+            if !sourceTextEnabled {
+                menu.autoenablesItems = false
+                for title in ["Copy", "Select All", "Find in This PDF", "Two Pages", "Continuous Scrolling"] {
+                    let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                    item.isEnabled = false
+                    item.toolTip = "This option requires PDF content."
+                    menu.addItem(item)
+                }
+            }
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let item = NSMenuItem(title: commentsMode ? "Hide Comments" : "View Comments",
                                   action: #selector(toggleCommentMenu), keyEquivalent: "")
@@ -421,7 +439,8 @@ struct PDFCanvas: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.selectionUpdateScheduled = false
-                self.onSelectionChange?(self.currentSelection)
+                if !self.sourceTextEnabled, self.currentSelection != nil { self.clearSelection() }
+                self.onSelectionChange?(self.sourceTextEnabled ? self.currentSelection : nil)
             }
         }
 
@@ -495,7 +514,7 @@ struct PDFCanvas: NSViewRepresentable {
             guard pagesWidth > 0 else { return }
 
             let fitWidth = min(maximumWidth, bounds.width - 64)
-            let targetScale = fitWidth / pagesWidth * CGFloat(zoomPercent) / 100
+            let targetScale = (sourceTextEnabled ? fitWidth / pagesWidth : 1) * CGFloat(zoomPercent) / 100
             let scale = min(maxScaleFactor, max(minScaleFactor, targetScale))
             if abs(scaleFactor - scale) > 0.001 {
                 scaleFactor = scale

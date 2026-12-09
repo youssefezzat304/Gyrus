@@ -27,7 +27,7 @@ final class PDFDrawingOverlay: NSView {
     }
 
     private weak var pdfView: PDFView?
-    private weak var tab: OpenedPDF?
+    private weak var tab: OpenedDocument?
     private var acceptsDrawingInput = false
     private var session: PDFDrawingSession?
     private var commentBlocked = false
@@ -52,7 +52,7 @@ final class PDFDrawingOverlay: NSView {
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { pdfView?.isFlipped ?? false }
 
-    func update(tab: OpenedPDF, session: PDFDrawingSession, active: Bool, commentBlocked: Bool,
+    func update(tab: OpenedDocument, session: PDFDrawingSession, active: Bool, commentBlocked: Bool,
                 onOpenComment: @escaping (PDFComment) -> Void) {
         let reset = self.tab !== tab || revision != tab.annotationRevision
         if self.tab !== tab { stopVectorDisplay() }
@@ -65,7 +65,7 @@ final class PDFDrawingOverlay: NSView {
 
         let enabled = active && tab.canAnnotate && session.enabled
         acceptsDrawingInput = enabled
-        isHidden = !active
+        isHidden = false
         if session.tool != .line || reset { pendingLine = nil }
         if !enabled || commentBlocked || session.textEdit != nil {
             pendingLine = nil

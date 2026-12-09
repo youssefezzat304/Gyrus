@@ -3,7 +3,7 @@ import PDFKit
 import SwiftUI
 
 struct WorkspaceView: View {
-    @Bindable var tab: OpenedPDF
+    @Bindable var tab: OpenedDocument
     let isActive: Bool
     let folderAccess: FolderAccess
     let favoriteFolders: FavoriteFolders
@@ -20,6 +20,7 @@ struct WorkspaceView: View {
     var canvasOnly = false
     var openSplit: () -> Void = {}
     var closeSplit: (() -> Void)? = nil
+    var exportImage: ((Bool) -> Void)? = nil
     @FocusState private var isSearchFocused: Bool
 
     private var pageCount: Int { tab.document.pageCount }
@@ -27,13 +28,14 @@ struct WorkspaceView: View {
         Binding(get: { tab.readingState.searchQuery ?? "" }, set: { tab.readingState.searchQuery = $0 })
     }
     private var query: String { searchQuery.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var activeQuery: String? { !canvasOnly && isActive && sidebars.showsSearch ? query : nil }
+    private var activeQuery: String? { !canvasOnly && isActive && tab.capabilities.sourceText && sidebars.showsSearch ? query : nil }
     private var commentsMode: Bool { !runtime.drawing.enabled && sidebars.layout.isSelected(.comments) }
     private var sidebarAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
     private var documentFolder: URL { tab.recentFile.url.deletingLastPathComponent() }
 
     private var displayMode: PDFDisplayMode {
-        switch (tab.readingState.showsTwoPages, tab.readingState.scrollsContinuously) {
+        guard tab.capabilities.paginated else { return .singlePage }
+        return switch (tab.readingState.showsTwoPages, tab.readingState.scrollsContinuously) {
         case (false, false): .singlePage
         case (false, true): .singlePageContinuous
         case (true, false): .twoUp
@@ -45,7 +47,7 @@ struct WorkspaceView: View {
         Group {
             if canvasOnly { readingPane } else {
                 VStack(spacing: 0) {
-                    ReaderToolbar(pageCount: pageCount, currentPage: tab.readingState.page, zoomPercent: $tab.readingState.zoomPercent,
+                    ReaderToolbar(capabilities: tab.capabilities, pageCount: pageCount, currentPage: tab.readingState.page, zoomPercent: $tab.readingState.zoomPercent,
                                   showsTwoPages: $tab.readingState.showsTwoPages, scrollsContinuously: $tab.readingState.scrollsContinuously,
                                   showsSearch: $sidebars.showsSearch, searchQuery: searchQuery, isSearchFocused: $isSearchFocused,
                                   jumpToPage: {
@@ -63,6 +65,10 @@ struct WorkspaceView: View {
         }
         .contextMenu {
             Button(commentsMode ? "Hide Comments" : "View Comments", action: toggleCommentsMode)
+            if let exportImage {
+                Button("Export Annotated Image…") { exportImage(false) }
+                Button("Export PDF…") { exportImage(true) }
+            }
             if let closeSplit { Button("Return to Single View", systemImage: "rectangle", action: closeSplit) }
         }
         .onChange(of: tab.annotationRevision) { _, _ in
@@ -116,11 +122,12 @@ struct WorkspaceView: View {
             ZStack {
                 Group { if let paneContent { paneContent } else { readingPane } }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .modifier(DocumentFileDrop(open: openFile))
             }
             .overlay(alignment: .leading) {
                 HStack(spacing: 0) {
                     HStack(spacing: 0) {
-                        SidebarRail(layout: $sidebars.layout, drag: { sidebarDrag($0, in: dropArea) },
+                        SidebarRail(supportsOutline: tab.capabilities.outline, layout: $sidebars.layout, drag: { sidebarDrag($0, in: dropArea) },
                                     isAnnotating: runtime.drawing.enabled, toggleAnnotations: annotationAction,
                                     leaveAnnotations: runtime.drawing.close)
                         if showsSidebar { WorkspaceDivider(vertical: true) }
@@ -156,8 +163,17 @@ struct WorkspaceView: View {
             }
             .overlay(alignment: .trailing) {
                 if sidebars.showsSearch {
-                    DocumentSearchResults(query: query, search: runtime.search, pageCount: pageCount,
-                                          select: jumpToMatch)
+                    Group {
+                        if tab.capabilities.sourceText {
+                            DocumentSearchResults(query: query, search: runtime.search, pageCount: pageCount, select: jumpToMatch)
+                        } else {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("Search Results").font(.headline)
+                                Text("Text search is unavailable for images. Image text recognition is not supported yet.").foregroundStyle(.secondary)
+                                Spacer()
+                            }.padding()
+                        }
+                    }
                         .frame(width: sidebarWidth)
                         .modifier(WorkspaceFloatingSidebar())
                         .background(OverlayRegionAnchor(regions: overlayRegions))
@@ -210,7 +226,7 @@ struct WorkspaceView: View {
     }
 
     private var readingPane: some View {
-        let searchIsVisible = sidebars.showsSearch && isActive
+        let searchIsVisible = tab.capabilities.sourceText && sidebars.showsSearch && isActive
         let currentPage = Binding(
             get: { tab.readingState.page },
             set: { page in
@@ -472,6 +488,7 @@ struct WorkspaceView: View {
     }
 
     private func updateTextSelection(_ selection: PDFSelection?) {
+        guard tab.capabilities.sourceText else { runtime.textSelection = nil; return }
         if let selection, let text = selection.string,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             runtime.textSelection = selection
@@ -487,6 +504,7 @@ struct WorkspaceView: View {
     }
 
     private func find(_ selection: PDFSelection) {
+        guard tab.capabilities.sourceText else { return }
         guard let text = selection.string else { return }
         searchQuery.wrappedValue = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         sidebars.showsSearch = true
@@ -507,9 +525,16 @@ struct WorkspaceView: View {
                 runtime.pageJump = PDFPageJump(target: .page($0))
             }
         case .outline:
+            if !tab.capabilities.outline {
+                VStack(spacing: 12) {
+                    Text("Outline").font(.headline)
+                    Text("Outline is available for PDFs.").foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
             OutlineSidebar(document: tab.document, currentPage: tab.readingState.page,
                            disclosure: $tab.readingState.outlineDisclosure) {
                 runtime.pageJump = PDFPageJump(target: .destination($0))
+            }
             }
         case .files:
             filesSidebar
@@ -529,7 +554,7 @@ struct WorkspaceView: View {
         DragGesture(minimumDistance: 8, coordinateSpace: .named("Reader panes"))
             .updating($sidebarDragLocation) { value, location, _ in location = value.location }
             .onEnded { value in
-                guard dropArea.contains(value.location) else { return }
+                guard dropArea.contains(value.location), panel != .outline || tab.capabilities.outline else { return }
                 runtime.drawing.close()
                 sidebars.layout.place(panel, onTop: value.location.y < dropArea.midY)
             }
@@ -570,13 +595,14 @@ struct WorkspaceView: View {
 }
 
 struct ReaderWindowToolbar: ToolbarContent {
-    let tab: OpenedPDF
+    let tab: OpenedDocument
     let goHome: () -> Void
     let goBack: (() -> Void)?
     let goForward: (() -> Void)?
     let save: () -> Void
     let saveAs: () -> Void
-    let openPDF: () -> Void
+    var exportImage: ((Bool) -> Void)? = nil
+    let openDocument: () -> Void
 
     private func undoEdit() {
         if let text = NSApp.keyWindow?.firstResponder as? NSTextView {
@@ -613,6 +639,12 @@ struct ReaderWindowToolbar: ToolbarContent {
         ToolbarItem(placement: .navigation) {
             ReaderButton("Save As", symbol: "doc.badge.plus", action: saveAs)
                 .help("Save As")
+                .contextMenu {
+                    if let exportImage {
+                        Button("Export Annotated Image…") { exportImage(false) }
+                        Button("Export PDF…") { exportImage(true) }
+                    }
+                }
         }
         .sharedBackgroundVisibility(.hidden)
 
@@ -663,8 +695,8 @@ struct ReaderWindowToolbar: ToolbarContent {
 
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 4) {
-                ReaderButton("Open PDF", symbol: "plus", action: openPDF)
-                    .help("Open PDF")
+                ReaderButton("Open File", symbol: "plus", action: openDocument)
+                    .help("Open File")
             }
         }
         .sharedBackgroundVisibility(.hidden)
@@ -673,6 +705,7 @@ struct ReaderWindowToolbar: ToolbarContent {
 }
 
 private struct ReaderToolbar: View {
+    let capabilities: DocumentCapabilities
     let pageCount: Int
     let currentPage: Int
     @Binding var zoomPercent: Int
@@ -716,28 +749,34 @@ private struct ReaderToolbar: View {
                                   apply: jumpToPage)
                 Text("of \(pageCount)")
             }
+            .disabled(!capabilities.paginated)
+            .opacity(capabilities.paginated ? 1 : 0.4)
+            .help(capabilities.paginated ? "Page navigation" : "Images have one page")
 
             separator
             ReaderButton("Rotate Left", symbol: "rotate.left", action: rotateLeft)
             ReaderButton("Rotate Right", symbol: "rotate.right", action: rotateRight)
 
             separator
-            ReaderButton("Single Page", symbol: "doc.text", isSelected: !showsTwoPages) {
+            ReaderButton("Single Page", symbol: "doc.text", isSelected: !capabilities.paginated || !showsTwoPages) {
                 showsTwoPages = false
             }
+            .disabled(!capabilities.paginated)
             .help("Single Page")
-            ReaderButton("Two Pages", symbol: "rectangle.split.2x1", isSelected: showsTwoPages) {
+            ReaderButton("Two Pages", symbol: "rectangle.split.2x1", isSelected: capabilities.paginated && showsTwoPages) {
                 showsTwoPages = true
             }
-            .help("Two Pages")
-            ReaderButton("Continuous Scrolling", symbol: "rectangle.split.1x2", isSelected: scrollsContinuously) {
+            .disabled(!capabilities.paginated)
+            .help(capabilities.paginated ? "Two Pages" : "Facing pages is available for PDFs")
+            ReaderButton("Continuous Scrolling", symbol: "rectangle.split.1x2", isSelected: capabilities.paginated && scrollsContinuously) {
                 scrollsContinuously.toggle()
             }
-            .help(scrollsContinuously ? "Turn off continuous scrolling" : "Turn on continuous scrolling")
+            .disabled(!capabilities.paginated)
+            .help(!capabilities.paginated ? "Continuous scrolling is available for PDFs" : scrollsContinuously ? "Turn off continuous scrolling" : "Turn on continuous scrolling")
 
             separator
-            ReaderButton("Open PDF in Split View", symbol: "text.page.and.line.vertical.and.text.page", action: openSplit)
-                .help("Open PDF in Split View")
+            ReaderButton("Open File in Split View", symbol: "text.page.and.line.vertical.and.text.page", action: openSplit)
+                .help("Open File in Split View")
                 .contextMenu {
                     if let closeSplit { Button("Return to Single View", systemImage: "rectangle", action: closeSplit) }
                 }
@@ -749,6 +788,8 @@ private struct ReaderToolbar: View {
 
             Spacer(minLength: 12)
             searchControl
+                .disabled(!capabilities.sourceText)
+                .help(capabilities.sourceText ? "Find in This PDF" : "Text search is unavailable for images")
             separator
             ReaderButton("Zoom Out", symbol: "minus.circle",
                          action: zoomAction(to: zoomLevels.last { $0 < zoomPercent }))
@@ -786,7 +827,7 @@ private struct ReaderToolbar: View {
             .keyboardShortcut("f", modifiers: .command)
             .help("Find in This PDF")
 
-            if showsSearch {
+            if showsSearch && capabilities.sourceText {
                 TextField("Find in This PDF", text: $searchQuery)
                     .textFieldStyle(.plain)
                     .focused($isSearchFocused)
@@ -1011,6 +1052,7 @@ struct ReaderSidebarLayout: Codable, Equatable {
 }
 
 private struct SidebarRail<PanelDrag: Gesture>: View {
+    let supportsOutline: Bool
     @Binding var layout: ReaderSidebarLayout
     let drag: (SidebarPanel) -> PanelDrag
     let isAnnotating: Bool
@@ -1034,7 +1076,8 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
                     }
                     .accessibilityAction(named: Text("Place at Top")) { place(panel, onTop: true) }
                     .accessibilityAction(named: Text("Place at Bottom")) { place(panel, onTop: false) }
-                    .help(!isAnnotating && layout.isSelected(panel) ? "Hide \(panel.rawValue)" : "Show \(panel.rawValue)")
+                    .disabled(panel == .outline && !supportsOutline)
+                    .help(panel == .outline && !supportsOutline ? "Outline is available for PDFs" : !isAnnotating && layout.isSelected(panel) ? "Hide \(panel.rawValue)" : "Show \(panel.rawValue)")
             }
             Divider().frame(width: 24)
             ReaderButton("Annotate", symbol: "pencil.and.outline", isSelected: false,
@@ -1051,6 +1094,7 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
     }
 
     private func place(_ panel: SidebarPanel, onTop: Bool) {
+        guard panel != .outline || supportsOutline else { return }
         leaveAnnotations()
         layout.place(panel, onTop: onTop)
     }
@@ -1076,7 +1120,7 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
 private struct ThumbnailSidebar: View {
     let pageCount: Int
     let currentPage: Int
-    let tab: OpenedPDF
+    let tab: OpenedDocument
     let navigate: (Int) -> Void
     private let selectionColor = Color(nsColor: .systemTeal)
 

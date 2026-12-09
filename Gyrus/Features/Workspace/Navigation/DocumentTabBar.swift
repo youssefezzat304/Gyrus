@@ -2,10 +2,10 @@ import SwiftUI
 
 /// Direct manipulation inside the tab strip; no system drag session or detached preview.
 struct DocumentTabBar: View {
-    let tabs: [OpenedPDF]
+    let tabs: [OpenedDocument]
     let selectedID: UUID?
-    let select: (OpenedPDF) -> Void
-    let close: (OpenedPDF) -> Void
+    let select: (OpenedDocument) -> Void
+    let close: (OpenedDocument) -> Void
     let reorder: (UUID, UUID, Bool) -> Void
     var splitIDs: [UUID] = []
     var dragIntoWorkspace: (UUID, CGPoint, Bool) -> Void = { _, _, _ in }
@@ -112,7 +112,7 @@ struct DocumentTabBar: View {
         }
     }
 
-    private func updateSlide(_ tab: OpenedPDF, value: DragGesture.Value) {
+    private func updateSlide(_ tab: OpenedDocument, value: DragGesture.Value) {
         guard let frame = dragFrames[tab.id] else { return }
         if sliding == nil {
             sliding = DocumentTabSlide(id: tab.id, origin: frame.minX, width: frame.width)
@@ -133,7 +133,7 @@ struct DocumentTabBar: View {
         withAnimation(animation) { sliding = nil; dragPoint = nil }
     }
 
-    private func move(_ tab: OpenedPDF, by delta: Int) {
+    private func move(_ tab: OpenedDocument, by delta: Int) {
         guard let index = units.firstIndex(where: { $0.contains(tab.id) }),
               units.indices.contains(index + delta), let target = units[index + delta].first else { return }
         reorder(tab.id, target, delta > 0)
@@ -149,7 +149,7 @@ private struct DocumentTabWidths: PreferenceKey {
 
 // Flat document navigation; elevation and lighting belong to the navigation rail.
 private struct WorkspaceDocumentTab: View {
-    let tab: OpenedPDF
+    let tab: OpenedDocument
     let selected: Bool
     let inSplit: Bool
     let select: () -> Void

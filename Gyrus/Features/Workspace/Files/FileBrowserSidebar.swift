@@ -391,7 +391,7 @@ private struct FolderListing: View {
                              select: {
                                  switch entry.kind {
                                  case .folder: selectedFolder = entry.url
-                                 case .pdf:
+                                 case .pdf, .image:
                                      selectedFolder = nil
                                      openFile(entry.url)
                                  case .unavailable: break
@@ -399,7 +399,7 @@ private struct FolderListing: View {
                              }, open: {
                                  switch entry.kind {
                                  case .folder: visit(entry.url)
-                                 case .pdf: openFile(entry.url)
+                                 case .pdf, .image: openFile(entry.url)
                                  case .unavailable: break
                                  }
                              }, toggle: {
@@ -435,12 +435,14 @@ private nonisolated struct FolderEntry: Identifiable, Sendable {
     enum Kind: Sendable {
         case folder
         case pdf
+        case image
         case unavailable
 
         var symbol: String {
             switch self {
             case .folder: "folder"
             case .pdf: "doc.richtext"
+            case .image: "photo"
             case .unavailable: "doc"
             }
         }
@@ -462,7 +464,9 @@ private nonisolated struct FolderEntry: Identifiable, Sendable {
             try Task.checkCancellation()
             let values = try? url.resourceValues(forKeys: keys)
             let kind: Kind
-            if values?.isDirectory == true, values?.isPackage != true {
+            if ImageDocumentIO.supports(url), values?.isReadable != false {
+                kind = ImageDocumentIO.isImage(url) || ImageDocumentIO.isPackage(url) ? .image : .pdf
+            } else if values?.isDirectory == true, values?.isPackage != true {
                 kind = .folder
             } else if values?.isRegularFile == true, values?.isReadable != false,
                       values?.contentType?.conforms(to: .pdf) == true ||

@@ -388,7 +388,9 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
         case .rectangle, .ellipse, .diamond:
             annotation.interiorColor = style.fillColor
         case .text, .note:
-            annotation.color = .clear
+            // PDFKit serializes color alpha as annotation opacity, including its appearance stream.
+            // A clear border color would make saved notes and text invisible in other PDF viewers.
+            annotation.color = .black
             annotation.fontColor = resolvedTextStyle.strokeColor
             annotation.font = resolvedTextStyle.font
             annotation.alignment = resolvedTextStyle.alignment.native
@@ -471,7 +473,7 @@ private final class StyledDrawingAnnotation: PDFAnnotation {
     override func draw(with box: PDFDisplayBox, in context: CGContext) {
         let origin = drawing.annotationBounds.origin
         drawing.translated(by: CGSize(width: bounds.minX - origin.x, height: bounds.minY - origin.y))
-            .drawAppearance(in: context)
+            .drawAppearance(in: context, portable: true)
     }
 }
 
@@ -554,15 +556,19 @@ extension PDFDrawing {
         }
     }
 
-    func drawAppearance(in context: CGContext, hidingText: Bool = false) {
+    func drawAppearance(in context: CGContext, hidingText: Bool = false, portable: Bool = false) {
         context.saveGState()
         defer { context.restoreGState() }
         if kind == .note {
             context.setAlpha(style.opacity)
-            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            // PDFKit drops nested transparency-form resources while serializing custom appearances.
+            // Its annotation appearance uses direct paths; the interactive overlay retains the shadow.
+            if !portable { context.beginTransparencyLayer(auxiliaryInfo: nil) }
             context.saveGState()
-            context.setShadow(offset: CGSize(width: 2, height: -2), blur: 1,
-                              color: NSColor.black.withAlphaComponent(0.18).cgColor)
+            if !portable {
+                context.setShadow(offset: CGSize(width: 2, height: -2), blur: 1,
+                                  color: NSColor.black.withAlphaComponent(0.18).cgColor)
+            }
             context.addPath(path(rough: true))
             context.setFillColor(noteBackgroundColor.cgColor)
             context.fillPath()
@@ -584,7 +590,7 @@ extension PDFDrawing {
                                 width: textBounds.width, height: 15)
             drawNoteText(noteDateLabel, in: footer, font: .systemFont(ofSize: 10), color: color,
                          alignment: .right, context: context)
-            context.endTransparencyLayer()
+            if !portable { context.endTransparencyLayer() }
             return
         }
         if kind == .text {

@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private struct ReaderSession: Codable, Equatable {
-    let files: [RecentPDF]
+    let files: [RecentDocument]
     let selectedURL: URL?
     let showsHome: Bool
     var splitURLs: [URL]? = nil
@@ -18,7 +18,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appearsActive) private var appearsActive
     @State private var didLoadSession = false
-    @State private var tabs: [OpenedPDF] = []
+    @State private var tabs: [OpenedDocument] = []
     @State private var selectedTabIndex = 0
     @State private var splitIDs: [UUID] = []
     @State private var splitPicker = false
@@ -29,18 +29,21 @@ struct ContentView: View {
     @State private var overlayRegions = WorkspaceOverlayRegions()
     @State private var sidebars = WorkspaceSidebarState()
     @State private var documentHistory = DocumentNavigationHistory()
-    @State private var lockedPDF: OpenedPDF?
+    @State private var lockedPDF: OpenedDocument?
     @State private var showsFilePicker = false
     @State private var openError: String?
+    @State private var openWarning: String?
+    @State private var isLoading = false
+    @State private var queuedOpenURLs: [URL] = []
     @State private var saveError: String?
     @State private var showsHome = true
-    @State private var tabToClose: OpenedPDF?
+    @State private var tabToClose: OpenedDocument?
     @State private var folderAccess = FolderAccess()
     @State private var favoriteFolders = FavoriteFolders()
     @AppStorage("recentPDFs") private var recentPDFData = Data()
     @AppStorage("readerSession") private var sessionData = Data()
 
-    private var selectedTab: OpenedPDF? {
+    private var selectedTab: OpenedDocument? {
         tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex] : nil
     }
 
@@ -50,8 +53,8 @@ struct ContentView: View {
         ReaderSession(files: tabs.map(\.recentFile), selectedURL: selectedTab?.recentFile.url, showsHome: isHome, splitURLs: splitIDs.compactMap { id in tabs.first { $0.id == id }?.recentFile.url }, splitRatio: Double(splitHandle.ratio), sidebarLayout: sidebars.layout, showsSearch: sidebars.showsSearch)
     }
 
-    private var recentFiles: [RecentPDF] {
-        (try? JSONDecoder().decode([RecentPDF].self, from: recentPDFData)) ?? []
+    private var recentFiles: [RecentDocument] {
+        (try? JSONDecoder().decode([RecentDocument].self, from: recentPDFData)) ?? []
     }
 
     var body: some View {
@@ -70,7 +73,8 @@ struct ContentView: View {
                         .disabled(isHome)
                 }
                 if isHome {
-                    HomeView(recentFiles: recentFiles, openFile: { showsFilePicker = true }, openRecent: reopenPDF)
+                    HomeView(recentFiles: recentFiles, openFile: { showsFilePicker = true }, openRecent: reopenDocument)
+                        .modifier(DocumentFileDrop(open: { openDocument(.success($0)) }))
                 } else if let selectedTab, selectedTab.document.isLocked {
                     Button("Unlock \(selectedTab.filename)") { lockedPDF = selectedTab }
                 }
@@ -92,14 +96,15 @@ struct ContentView: View {
                     goBack: documentHistory.canGoBack ? { navigateDocumentHistory(back: true) } : nil,
                     goForward: documentHistory.canGoForward ? { navigateDocumentHistory(back: false) } : nil,
                     save: { save(selectedTab) }, saveAs: { saveAs(selectedTab) },
-                    openPDF: { showsFilePicker = true }
+                    exportImage: selectedTab.capabilities.isImage ? { asPDF in exportImage(selectedTab, asPDF: asPDF) } : nil,
+                    openDocument: { showsFilePicker = true }
                 )
             }
         }
-        .fileImporter(isPresented: $splitPicker, allowedContentTypes: [.pdf]) { result in
-            if case .success = result { pendingSplit = true; openPDF(result) }
+        .fileImporter(isPresented: $splitPicker, allowedContentTypes: ImageDocumentIO.openTypes) { result in
+            if case .success = result { pendingSplit = true; openDocument(result) }
         }
-        .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: [.pdf], onCompletion: { openPDF($0) })
+        .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: ImageDocumentIO.openTypes, onCompletion: { openDocument($0) })
         .sheet(item: $lockedPDF, onDismiss: { pendingSplit = false }) { pdf in
             PDFPasswordSheet(filename: pdf.filename) { password in
                 guard pdf.unlock(with: password) else { return false }
@@ -108,15 +113,15 @@ struct ContentView: View {
                     closeTab(pdf)
                     openError = "“\(pdf.filename)” has no pages to display."
                 } else if tabs.contains(where: { $0.id == pdf.id }) {
-                    preparePDF(pdf)
+                    prepareDocument(pdf)
                     selectTab(pdf)
                 } else {
-                    showPDF(pdf)
+                    showDocument(pdf)
                 }
                 return true
             }
         }
-        .alert("Couldn’t Open PDF", isPresented: Binding(
+        .alert("Couldn’t Open File", isPresented: Binding(
             get: { openError != nil },
             set: { if !$0 { openError = nil } }
         )) {
@@ -124,7 +129,7 @@ struct ContentView: View {
         } message: {
             Text(openError ?? "")
         }
-        .alert("Couldn’t Save PDF", isPresented: Binding(
+        .alert("Couldn’t Save File", isPresented: Binding(
             get: { saveError != nil },
             set: { if !$0 { saveError = nil } }
         )) {
@@ -144,8 +149,25 @@ struct ContentView: View {
         } message: { tab in
             Text("“\(tab.filename)” has unsaved changes.")
         }
+        .focusedSceneValue(\.documentActions, DocumentActions(
+            open: { showsFilePicker = true },
+            save: !isHome && selectedTab?.hasChanges == true ? { if let selectedTab { _ = save(selectedTab) } } : nil,
+            saveAs: !isHome ? { if let selectedTab { saveAs(selectedTab) } } : nil,
+            exportImage: !isHome && selectedTab?.capabilities.isImage == true ? { asPDF in
+                if let selectedTab { exportImage(selectedTab, asPDF: asPDF) }
+            } : nil))
         .modifier(WorkspaceScope(enabled: true))
-        .onAppear(perform: restoreSession)
+        .task {
+            isLoading = true
+            await restoreSession()
+            isLoading = false
+            openNextQueuedFile()
+        }
+        .onOpenURL { openDocument(.success($0)) }
+        .overlay { if isLoading { ProgressView("Opening file…").padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
+        .alert("Original Image Changed", isPresented: Binding(get: { openWarning != nil }, set: { if !$0 { openWarning = nil } })) {
+            Button("OK") {}
+        } message: { Text(openWarning ?? "") }
         .onChange(of: isSplitVisible, initial: true) { _, visible in
             if visible { splitHandle.restoreSplit() }
         }
@@ -155,20 +177,21 @@ struct ContentView: View {
         }
     }
 
-    private func workspace(_ tab: OpenedPDF, canvasOnly: Bool = false, content: AnyView? = nil) -> some View {
+    private func workspace(_ tab: OpenedDocument, canvasOnly: Bool = false, content: AnyView? = nil) -> some View {
         WorkspaceView(tab: tab, isActive: tab.id == selectedTabID && !isHome,
                       folderAccess: folderAccess, favoriteFolders: favoriteFolders,
-                      openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openPDF(.success($0)) },
-                      saveComment: { _ = save(tab) }, runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
+                      openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openDocument(.success($0)) },
+                      saveComment: { if !tab.needsImageSaveLocation { _ = save(tab) } }, runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
                       paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true },
-                      closeSplit: isSplitVisible ? { selectTab(tab); splitIDs = [] } : nil)
+                      closeSplit: isSplitVisible ? { selectTab(tab); splitIDs = [] } : nil,
+                      exportImage: tab.capabilities.isImage ? { asPDF in exportImage(tab, asPDF: asPDF) } : nil)
     }
 
     private var isSplitVisible: Bool {
         splitIDs.count == 2 && selectedTabID.map { splitIDs.contains($0) } == true
     }
 
-    private var visibleTabs: [OpenedPDF] {
+    private var visibleTabs: [OpenedDocument] {
         let ids = isSplitVisible ? splitIDs : selectedTabID.map { [$0] } ?? []
         return ids.compactMap { id in tabs.first { $0.id == id && !$0.document.isLocked } }
     }
@@ -217,7 +240,7 @@ struct ContentView: View {
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor.opacity(selected ? 0.8 : 0.2)))
     }
 
-    private func placeInSplit(_ tab: OpenedPDF, right: Bool? = nil) {
+    private func placeInSplit(_ tab: OpenedDocument, right: Bool? = nil) {
         guard let current = selectedTab else { pendingSplit = false; return }
         if current.id == tab.id && (right == nil || splitIDs.count != 2) { pendingSplit = false; return }
         if !isSplitVisible {
@@ -255,7 +278,7 @@ struct ContentView: View {
         if let selected, let index = tabs.firstIndex(where: { $0.id == selected }) { selectedTabIndex = index }
     }
 
-    private func selectTab(_ tab: OpenedPDF) {
+    private func selectTab(_ tab: OpenedDocument) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         if pendingSplit { placeInSplit(tab); return }
         if isSplitVisible && !splitIDs.contains(tab.id) { splitHandle.rememberRatio() }
@@ -271,7 +294,7 @@ struct ContentView: View {
         selectTab(tab)
     }
 
-    private func requestClose(_ tab: OpenedPDF) {
+    private func requestClose(_ tab: OpenedDocument) {
         if tab.hasChanges {
             tabToClose = tab
         } else {
@@ -279,67 +302,85 @@ struct ContentView: View {
         }
     }
 
-    private func reopenPDF(_ recent: RecentPDF) {
+    private func reopenDocument(_ recent: RecentDocument) {
         do {
-            openPDF(.success(try recent.resolveURL()), previousURL: recent.url)
+            openDocument(.success(try recent.resolveURL()), previousURL: recent.url)
         } catch {
             openError = "“\(recent.filename)” is no longer available. Find it again with Open File."
         }
     }
 
-    private func openPDF(_ result: Result<URL, Error>, previousURL: URL? = nil) {
-        do {
-            let url = try result.get()
-            if let index = tabs.firstIndex(where: { $0.recentFile.url == url.standardizedFileURL }) {
-                selectTab(tabs[index])
-                return
+    private func openDocument(_ result: Result<URL, Error>, previousURL: URL? = nil) {
+        guard !isLoading else {
+            if case .success(let url) = result { queuedOpenURLs.append(url) }
+            return
+        }
+        isLoading = true
+        Task {
+            defer { isLoading = false; openNextQueuedFile() }
+            do {
+                let url = try result.get()
+                if let index = tabs.firstIndex(where: { (ImageDocumentIO.sameFile($0.recentFile.url, url) || ImageDocumentIO.sameFile($0.sourceImageURL, url) || ImageDocumentIO.sameFile($0.imagePackageURL, url)) }) {
+                    selectTab(tabs[index])
+                    return
+                }
+                let pdf = try await loadDocument(at: url, previousURL: previousURL)
+                if let package = pdf.imagePackageURL,
+                   let existing = tabs.first(where: { ImageDocumentIO.sameFile($0.imagePackageURL, package) }) {
+                    selectTab(existing)
+                    return
+                }
+                if pdf.document.isLocked {
+                    lockedPDF = pdf
+                } else {
+                    showDocument(pdf)
+                }
+            } catch {
+                pendingSplit = false
+                openError = error.localizedDescription
             }
-            let pdf = try loadPDF(at: url, previousURL: previousURL)
-            if pdf.document.isLocked {
-                lockedPDF = pdf
-            } else {
-                showPDF(pdf)
-            }
-        } catch {
-            pendingSplit = false
-            openError = error.localizedDescription
         }
     }
 
-    private func loadPDF(at url: URL, previousURL: URL?) throws -> OpenedPDF {
-        let hasAccess = url.startAccessingSecurityScopedResource()
-        defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard let document = PDFDocument(data: data) else {
-            throw CocoaError(.fileReadCorruptFile, userInfo: [
-                NSLocalizedDescriptionKey: "“\(url.lastPathComponent)” could not be read as a PDF."
-            ])
+    private func openNextQueuedFile() {
+        guard !queuedOpenURLs.isEmpty else { return }
+        openDocument(.success(queuedOpenURLs.removeFirst()))
+    }
+
+    private func loadDocument(at url: URL, previousURL: URL?) async throws -> OpenedDocument {
+        let companion = ImageDocumentIO.isImage(url) ? ImageCompanions.package(for: url) : nil
+        let loaded = try await ImageDocumentIO.load(url, companion: companion)
+        guard let document = PDFDocument(data: loaded.data) else {
+            throw ImageDocumentIO.failure("“\(url.lastPathComponent)” could not be read as a supported document.")
         }
         let previousState = previousURL.flatMap { PDFReadingState.load(for: $0) }
-        let readingState = PDFReadingState.load(for: url) ?? previousState ??
-            PDFReadingState(sidebar: selectedTab?.readingState.sidebar ?? ReaderSidebarLayout())
-        return OpenedPDF(recentFile: RecentPDF(url: url), document: document, data: data, url: url,
-                         readingState: readingState)
+        let state = PDFReadingState.load(for: url) ?? previousState ?? PDFReadingState()
+        let tab = OpenedDocument(recentFile: RecentDocument(url: url), document: document, data: loaded.data, url: url,
+                                 readingState: state, image: loaded.image, packageURL: loaded.packageURL)
+        if loaded.sourceChanged {
+            openWarning = "The original image has changed. Gyrus has opened the saved annotated version to preserve your annotation positions. Open the saved .gyrusimage document to keep working with that version."
+        }
+        return tab
     }
 
-    private func restoreSession() {
+    private func restoreSession() async {
         guard !didLoadSession else { return }
         defer { didLoadSession = true }
         guard !didRestoreSession.wrappedValue else { return }
         didRestoreSession.wrappedValue = true
         guard let saved = try? JSONDecoder().decode(ReaderSession.self, from: sessionData) else { return }
-        var restored: [OpenedPDF] = []
+        var restored: [OpenedDocument] = []
         var selectedIndex: Int?
         for file in saved.files {
             guard let url = try? file.resolveURL(),
-                  let pdf = try? loadPDF(at: url, previousURL: file.url),
+                  let pdf = try? await loadDocument(at: url, previousURL: file.url),
                   pdf.document.isLocked || pdf.document.pageCount > 0 else { continue }
             if let index = restored.firstIndex(where: { $0.recentFile.url == pdf.recentFile.url }) {
                 if file.url == saved.selectedURL { selectedIndex = index }
                 continue
             }
             if file.url == saved.selectedURL { selectedIndex = restored.count }
-            if !pdf.document.isLocked { preparePDF(pdf) }
+            if !pdf.document.isLocked { prepareDocument(pdf) }
             restored.append(pdf)
         }
         tabs = restored
@@ -360,7 +401,7 @@ struct ContentView: View {
         if data != sessionData { sessionData = data }
     }
 
-    private func showPDF(_ pdf: OpenedPDF) {
+    private func showDocument(_ pdf: OpenedDocument) {
         guard pdf.document.pageCount > 0 else {
             pendingSplit = false
             openError = "“\(pdf.filename)” has no pages to display."
@@ -368,7 +409,7 @@ struct ContentView: View {
         }
         if isSplitVisible { splitHandle.rememberRatio() }
         let splitAnchor = selectedTab
-        preparePDF(pdf)
+        prepareDocument(pdf)
         let nextIndex = min(selectedTabIndex + 1, tabs.count)
         tabs.insert(pdf, at: nextIndex)
         documentHistory.visit(pdf.id)
@@ -384,14 +425,18 @@ struct ContentView: View {
         }
     }
 
-    private func preparePDF(_ pdf: OpenedPDF) {
+    private func prepareDocument(_ pdf: OpenedDocument) {
         pdf.readingState.page = min(max(1, pdf.readingState.page), pdf.document.pageCount)
         pdf.readingState.zoomPercent = min(max(50, pdf.readingState.zoomPercent), 400)
         pdf.readingState.store(for: pdf.recentFile.url)
     }
 
     @discardableResult
-    private func save(_ tab: OpenedPDF) -> Bool {
+    private func save(_ tab: OpenedDocument) -> Bool {
+        if tab.needsImageSaveLocation {
+            saveAs(tab, closeAfter: tabToClose?.id == tab.id)
+            return false
+        }
         do {
             try tab.save()
             return true
@@ -404,21 +449,22 @@ struct ContentView: View {
         }
     }
 
-    private func saveAs(_ tab: OpenedPDF) {
+    private func saveAs(_ tab: OpenedDocument, closeAfter: Bool = false) {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = tab.filename
+        panel.allowedContentTypes = tab.capabilities.isImage ? [ImageDocumentIO.packageType] : [.pdf]
+        panel.nameFieldStringValue = tab.capabilities.isImage ? (tab.filename as NSString).deletingPathExtension + ".gyrusimage" : tab.filename
         panel.directoryURL = tab.recentFile.url.deletingLastPathComponent()
 
         let complete: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }
-            guard !tabs.contains(where: { $0.id != tab.id && $0.recentFile.url == url.standardizedFileURL }) else {
-                saveError = "A PDF at that location is already open. Choose a different filename."
+            guard !tabs.contains(where: { $0.id != tab.id && (ImageDocumentIO.sameFile($0.recentFile.url, url) || ImageDocumentIO.sameFile($0.imagePackageURL, url)) }) else {
+                saveError = "A document at that location is already open. Choose a different filename."
                 return
             }
             do {
                 try tab.write(to: url)
                 recordRecent(tab.recentFile)
+                if closeAfter { closeTab(tab) }
             } catch {
                 saveError = error.localizedDescription
             }
@@ -430,14 +476,32 @@ struct ContentView: View {
         }
     }
 
-    private func recordRecent(_ file: RecentPDF) {
+    private func exportImage(_ tab: OpenedDocument, asPDF: Bool) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = asPDF ? [.pdf] : [.png]
+        panel.nameFieldStringValue = (tab.filename as NSString).deletingPathExtension + (asPDF ? ".pdf" : ".png")
+        let complete: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            guard !ImageDocumentIO.sameFile(url, tab.sourceImageURL),
+                  !tabs.contains(where: { ImageDocumentIO.sameFile($0.recentFile.url, url) || ImageDocumentIO.sameFile($0.imagePackageURL, url) }) else {
+                saveError = "Choose a different destination to preserve the original and any open documents."
+                return
+            }
+            do { try tab.exportImage(to: url, asPDF: asPDF) }
+            catch { saveError = error.localizedDescription }
+        }
+        if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: complete) }
+        else { panel.begin(completionHandler: complete) }
+    }
+
+    private func recordRecent(_ file: RecentDocument) {
         let newRecentFiles = [file] + recentFiles.filter { $0.id != file.id }
         if let data = try? JSONEncoder().encode(Array(newRecentFiles.prefix(30))) {
             recentPDFData = data
         }
     }
 
-    private func closeTab(_ tab: OpenedPDF) {
+    private func closeTab(_ tab: OpenedDocument) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         if splitIDs.contains(tab.id) {
             let remaining = splitIDs.first { $0 != tab.id }
@@ -472,7 +536,7 @@ struct ContentView: View {
 #if DEBUG
 // Deterministic workspace rendering without restoring a user's session or favorites.
 extension ContentView {
-    static func workspaceFixture(tabs: [OpenedPDF], home: Bool, defaults: UserDefaults, split: Bool = false, sidebars: WorkspaceSidebarState? = nil) -> Self {
+    static func workspaceFixture(tabs: [OpenedDocument], home: Bool, defaults: UserDefaults, split: Bool = false, sidebars: WorkspaceSidebarState? = nil) -> Self {
         var view = Self()
         view._sidebars = State(initialValue: sidebars ?? WorkspaceSidebarState(layout: tabs.first?.readingState.sidebar ?? ReaderSidebarLayout(),
             showsSearch: tabs.first?.readingState.showsSearch ?? false))

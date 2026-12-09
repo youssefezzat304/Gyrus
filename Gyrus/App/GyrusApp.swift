@@ -15,6 +15,7 @@ struct GyrusApp: App {
         WindowGroup("Gyrus") {
             ContentView(didRestoreSession: $didRestoreSession)
         }
+        .commands { DocumentCommands() }
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .defaultSize(width: 1280, height: 820)
         .windowResizability(.contentMinSize)

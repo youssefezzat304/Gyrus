@@ -36,7 +36,7 @@ document.outlineRoot = outline
 let url = output.appendingPathComponent("Kinematics.pdf")
 var reading = PDFReadingState()
 reading.sidebar.select(.outline)
-let tab = OpenedPDF(recentFile: RecentPDF(url: url), document: document,
+let tab = OpenedDocument(recentFile: RecentDocument(url: url), document: document,
                     data: document.dataRepresentation()!, url: url, readingState: reading)
 let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1280, height: 820),
                       styleMask: [.titled, .resizable], backing: .buffered, defer: false)
@@ -108,10 +108,10 @@ for dark in [true, false] {
     check(contrast(colors.accent, colors.field) >= 3, "Focus indicator contrast")
 }
 print("PASS: light/dark palette text and focus contrast")
-let homeFiles: [RecentPDF] = try (1...30).map { index in
+let homeFiles: [RecentDocument] = try (1...30).map { index in
     let file = output.appendingPathComponent(index == 1 ? "A long document filename for reviewing responsive thumbnail layouts.pdf" : "Document \(index).pdf")
     if index < 30 { try document.dataRepresentation()!.write(to: file) }
-    return RecentPDF(url: file)
+    return RecentDocument(url: file)
 }
 try MainActor.assumeIsolated {
     for scheme: ColorScheme in [.dark, .light] {
@@ -142,7 +142,7 @@ try MainActor.assumeIsolated {
                        size: CGSize(width: 960, height: 120), name: "converter-selected-\(scheme)")
     }
     var homeOpenCount = 0
-    var openedRecent: RecentPDF?
+    var openedRecent: RecentDocument?
     let homeHost = try render(HomeView(recentFiles: [homeFiles[29]], openFile: { homeOpenCount += 1 },
                                       openRecent: { openedRecent = $0 })
         .modifier(WorkspaceScope(enabled: true)).environment(\.colorScheme, .dark),
@@ -164,7 +164,7 @@ try MainActor.assumeIsolated {
     print("PASS: Home grid matrix, primary action contrast, unavailable preview/open callbacks, converter selection, output and failure")
     let longTabs = ["Differential-Kinematics-Revision.pdf", "Direct-Kinematics-Revision.pdf"].map { name in
         let file = output.appendingPathComponent(name)
-        return OpenedPDF(recentFile: RecentPDF(url: file), document: document,
+        return OpenedDocument(recentFile: RecentDocument(url: file), document: document,
                          data: document.dataRepresentation()!, url: file, readingState: reading)
     }
     for scheme: ColorScheme in [.dark, .light] {
@@ -176,7 +176,7 @@ try MainActor.assumeIsolated {
         var state = PDFReadingState()
         state.sidebar.select(.outline)
         state.sidebar.select(.thumbnails)
-        return OpenedPDF(recentFile: source.recentFile, document: PDFDocument(data: source.document.dataRepresentation()!)!,
+        return OpenedDocument(recentFile: source.recentFile, document: PDFDocument(data: source.document.dataRepresentation()!)!,
                          data: source.document.dataRepresentation()!, url: source.recentFile.url, readingState: state)
     }
     let splitSidebars = WorkspaceSidebarState(layout: splitDocuments[0].readingState.sidebar)
@@ -238,7 +238,7 @@ try MainActor.assumeIsolated {
     check(movedCanvases.count == 2, "Swapping must respect the two-document limit")
     print("PASS: left-side drop swaps existing PDFs without creating duplicate panes")
     let thirdURL = output.appendingPathComponent("Third.pdf")
-    let third = OpenedPDF(recentFile: RecentPDF(url: thirdURL), document: document,
+    let third = OpenedDocument(recentFile: RecentDocument(url: thirdURL), document: document,
                           data: document.dataRepresentation()!, url: thirdURL, readingState: reading)
     let grouped = [splitDocuments[0], splitDocuments[1], third]
     let reversedPaneOrder = [splitDocuments[1].id, splitDocuments[0].id]
@@ -467,9 +467,9 @@ struct EditorHarness: View {
 }
 
 @Observable final class TabSlideProbe {
-    var tabs: [OpenedPDF]
+    var tabs: [OpenedDocument]
     var selectedID: UUID?
-    init(tabs: [OpenedPDF]) { self.tabs = tabs; selectedID = tabs.first?.id }
+    init(tabs: [OpenedDocument]) { self.tabs = tabs; selectedID = tabs.first?.id }
 }
 struct TabSlideHarness: View {
     let probe: TabSlideProbe

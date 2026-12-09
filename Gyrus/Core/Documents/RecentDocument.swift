@@ -2,7 +2,7 @@ import AppKit
 import PDFKit
 import SwiftUI
 
-struct RecentPDF: Codable, Equatable, Identifiable, Sendable {
+struct RecentDocument: Codable, Equatable, Identifiable, Sendable {
     let url: URL
     private let bookmark: Data?
 
@@ -27,6 +27,7 @@ struct RecentPDF: Codable, Equatable, Identifiable, Sendable {
         let hasAccess = url.startAccessingSecurityScopedResource()
         defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
 
+        if ImageDocumentIO.isImage(url) || ImageDocumentIO.isPackage(url) { return ImageDocumentIO.preview(url) }
         guard let document = PDFDocument(url: url), !document.isLocked,
               let page = document.page(at: 0) else { return nil }
         return page.thumbnail(of: CGSize(width: 224, height: 272), for: .cropBox).tiffRepresentation

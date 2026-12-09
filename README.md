@@ -1,6 +1,6 @@
 # Gyrus
 
-A native macOS PDF reader and annotation app built with SwiftUI, AppKit, and PDFKit.
+A native macOS PDF and image reader and annotation app built with SwiftUI, AppKit, and PDFKit.
 
 ## Source organization
 
@@ -10,7 +10,7 @@ The app uses feature folders, shared document models, and reusable UI components
 Gyrus/
 ├── App/                         # App entry point, root composition, and window orchestration
 ├── Core/
-│   └── Documents/               # Opened/recent PDFs and persisted reading state
+│   └── Documents/               # Opened/recent documents, image packages, and reading state
 ├── Features/
 │   ├── Home/                    # Recent-document gallery and Home screen
 │   ├── Conversion/              # Conversion UI and implementation
@@ -31,21 +31,6 @@ Gyrus/
 Tests/
 ├── DocumentNavigationHistory/   # Pure navigation-history regression checks
 ├── WorkspaceAppearanceRegression/ # Hosted UI, Home, and editing checks
+├── ImageDocuments/              # Image decoding, annotations, save/export, and mixed panes
 └── run-workspace-appearance.sh
-```
-
-Place new feature-specific code next to its owning feature. Put document models shared across features in `Core/Documents`, and genuinely reusable UI in `Shared`. Keep small private view helpers with their owning view; extract them when they become shared. Keep bundled assets under `Resources`. Folder organization does not impose separate Swift modules or change access control.
-
-## Build and verification
-
-Open `Gyrus.xcodeproj` in Xcode and run the `Gyrus` scheme, or build from the repository root:
-
-```sh
-xcodebuild -project Gyrus.xcodeproj -scheme Gyrus -configuration Debug CODE_SIGNING_ALLOWED=NO build
-```
-
-Run the hosted appearance and interaction checks (optionally provide an output directory for screenshots):
-
-```sh
-Tests/run-workspace-appearance.sh /tmp/gyrus-appearance-artifacts
 ```

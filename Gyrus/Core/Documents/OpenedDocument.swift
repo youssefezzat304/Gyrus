@@ -2,12 +2,18 @@ import PDFKit
 import SwiftUI
 
 @Observable
-final class OpenedPDF: Identifiable {
+final class OpenedDocument: Identifiable {
     let id = UUID()
     let workspace = WorkspaceRuntime()
     let document: PDFDocument
+    let sourceImageURL: URL?
+    let imagePayload: ImageDocumentIO.Payload?
+    private(set) var imagePackageURL: URL?
+    private var packageVersion: FileVersion?
+    var capabilities: DocumentCapabilities { DocumentCapabilities(isImage: imagePayload != nil) }
+    var needsImageSaveLocation: Bool { imagePayload != nil && imagePackageURL == nil }
     private(set) var searchIndex: PDFSearchIndex
-    private(set) var recentFile: RecentPDF
+    private(set) var recentFile: RecentDocument
     var readingState: PDFReadingState {
         didSet {
             if readingState != oldValue { readingState.store(for: recentFile.url) }
@@ -23,15 +29,24 @@ final class OpenedPDF: Identifiable {
     // These annotations are rendered by the reader overlay while their native display is suppressed.
     @ObservationIgnored private var vectorDisplayedAnnotations: Set<PDFAnnotation> = []
 
-    var filename: String { recentFile.filename }
+    var filename: String { imagePayload?.metadata.filename ?? recentFile.filename }
     var canEdit: Bool { document.allowsDocumentChanges && !document.isEncrypted }
     var canAnnotate: Bool { document.allowsCommenting && !document.isEncrypted }
-    var hasChanges: Bool { undoStack.last?.id != savedEditID }
+    var hasChanges: Bool {
+        undoStack.last?.id != savedEditID || workspace.drawing.textEdit.map {
+            $0.isNew || workspace.drawing.textDraft != $0.drawing.text
+        } == true
+    }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
 
-    init(recentFile: RecentPDF, document: PDFDocument, data: Data, url: URL,
-         readingState: PDFReadingState = PDFReadingState()) {
+    init(recentFile: RecentDocument, document: PDFDocument, data: Data, url: URL,
+         readingState: PDFReadingState = PDFReadingState(),
+         image: ImageDocumentIO.Payload? = nil, packageURL: URL? = nil) {
+        sourceImageURL = image != nil && !ImageDocumentIO.isPackage(url) ? url.standardizedFileURL : nil
+        imagePayload = image
+        imagePackageURL = packageURL
+        packageVersion = packageURL.flatMap { FileVersion(url: $0.appendingPathComponent("annotations.pdf")) }
         self.recentFile = recentFile
         self.document = document
         self.readingState = readingState
@@ -53,7 +68,7 @@ final class OpenedPDF: Identifiable {
     }
 
     func addMarkup(_ markup: PDFTextMarkup, style: PDFMarkupStyle, dark: Bool, to selection: PDFSelection) {
-        guard canAnnotate else { return }
+        guard capabilities.sourceText, canAnnotate else { return }
         var added: [PageAnnotation] = []
         var removed: [PageAnnotation] = []
         for (page, lines) in selectedLines(in: selection) {
@@ -74,11 +89,11 @@ final class OpenedPDF: Identifiable {
     }
 
     func canEraseMarkup(in selection: PDFSelection) -> Bool {
-        canAnnotate && !erasableMarkup(in: selection).isEmpty
+        capabilities.sourceText && canAnnotate && !erasableMarkup(in: selection).isEmpty
     }
 
     func eraseMarkup(in selection: PDFSelection) {
-        guard canAnnotate else { return }
+        guard capabilities.sourceText, canAnnotate else { return }
         let removed = erasableMarkup(in: selection)
         guard !removed.isEmpty else { return }
         perform(.annotations(added: [], removed: removed))
@@ -96,7 +111,7 @@ final class OpenedPDF: Identifiable {
 
     @discardableResult
     func addComment(_ contents: String, to selection: PDFSelection) -> PDFAnnotation? {
-        guard canAnnotate, !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard capabilities.sourceText, canAnnotate, !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let commentID = UUID().uuidString
         let added = selectedLines(in: selection).compactMap { page, lines in
             PDFMarkup.makeComment(contents, lines: lines, id: commentID).map { PageAnnotation(page: page, annotation: $0) }
@@ -238,15 +253,46 @@ final class OpenedPDF: Identifiable {
         apply(edit.action)
     }
 
+    func finishDrawingText() {
+        let session = workspace.drawing
+        guard let edit = session.textEdit else { return }
+        var drawing = edit.drawing
+        drawing.text = session.textDraft
+        if drawing.kind != .note, edit.isNew || drawing.text != edit.drawing.text {
+            let bounds = drawing.bounds
+            let size = drawing.inlineTextSize(drawing.text, growsHorizontally: edit.isNew)
+            drawing.points = [CGPoint(x: bounds.minX, y: bounds.maxY - size.height),
+                              CGPoint(x: bounds.minX + size.width, y: bounds.maxY)]
+        }
+        guard editDrawings(on: edit.page, putting: [drawing]) || drawing == edit.drawing else { return }
+        session.finishPlacement(of: drawing.kind)
+        if session.tool == .select { session.select([drawing], on: edit.page) }
+        session.textEdit = nil
+        session.textDraft = ""
+        session.textFrame = nil
+        session.focusCanvas = UUID()
+    }
+
     func save() throws {
+        finishDrawingText()
         guard hasChanges else { return }
-        try write(to: recentFile.resolveURL(), checkOriginal: true)
+        if imagePayload != nil {
+            guard let imagePackageURL else { throw ImageDocumentIO.failure("Choose Save As to save an editable Gyrus image document.") }
+            try write(to: imagePackageURL, checkOriginal: true)
+        } else {
+            try write(to: recentFile.resolveURL(), checkOriginal: true)
+        }
     }
 
     func write(to url: URL, checkOriginal: Bool = false) throws {
+        finishDrawingText()
         let hasAccess = url.startAccessingSecurityScopedResource()
         defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
 
+        if imagePayload != nil {
+            try writeImage(to: url, checkOriginal: checkOriginal)
+            return
+        }
         if checkOriginal || url.standardizedFileURL == recentFile.url {
             guard let savedVersion, savedVersion == FileVersion(url: url) else {
                 throw SaveError.fileChanged
@@ -266,8 +312,66 @@ final class OpenedPDF: Identifiable {
         savedEditID = undoStack.last?.id
         savedData = data
         if url.standardizedFileURL != recentFile.url {
-            recentFile = RecentPDF(url: url)
+            recentFile = RecentDocument(url: url)
             readingState.store(for: recentFile.url)
+        }
+    }
+
+    private func writeImage(to url: URL, checkOriginal: Bool) throws {
+        guard let imagePayload, ImageDocumentIO.isPackage(url) else {
+            throw ImageDocumentIO.failure("Save editable image annotations as a .gyrusimage document.")
+        }
+        if (checkOriginal || ImageDocumentIO.sameFile(url, imagePackageURL)),
+           packageVersion != FileVersion(url: url.appendingPathComponent("annotations.pdf")) {
+            throw SaveError.fileChanged
+        }
+        guard let pdf = dataWithStandardHighlightColors() else { throw SaveError.serializationFailed }
+        try ImageDocumentIO.writePackage(.init(source: imagePayload.source, pdf: pdf, metadata: imagePayload.metadata), to: url)
+        imagePackageURL = url
+        packageVersion = FileVersion(url: url.appendingPathComponent("annotations.pdf"))
+        savedEditID = undoStack.last?.id
+        savedData = pdf
+        if let sourceImageURL { ImageCompanions.record(source: sourceImageURL, package: url) }
+        recentFile = RecentDocument(url: url)
+        readingState.store(for: url)
+    }
+
+    func exportImage(to url: URL, asPDF: Bool) throws {
+        finishDrawingText()
+        guard imagePayload != nil else { return }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        if asPDF {
+            guard let data = dataWithStandardHighlightColors() else { throw SaveError.serializationFailed }
+            try data.write(to: url, options: .atomic)
+        } else {
+            guard let page = document.page(at: 0) else { throw SaveError.serializationFailed }
+            let rotation = page.rotation
+            let drawings = page.annotations.compactMap { annotation in PDFDrawing.read(annotation).map { (annotation, $0, annotation.shouldDisplay) } }
+            for (annotation, _, _) in drawings { annotation.shouldDisplay = false }
+            page.rotation = 0
+            defer {
+                page.rotation = rotation
+                for (annotation, _, displayed) in drawings { annotation.shouldDisplay = displayed }
+            }
+            let bounds = page.bounds(for: .mediaBox)
+            let size = rotation % 180 != 0 ? CGSize(width: bounds.height, height: bounds.width) : bounds.size
+            guard let context = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
+                                          bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw SaveError.serializationFailed }
+            switch rotation {
+            case 90: context.translateBy(x: 0, y: size.height); context.rotate(by: -.pi / 2)
+            case 180: context.translateBy(x: size.width, y: size.height); context.rotate(by: .pi)
+            case 270: context.translateBy(x: size.width, y: 0); context.rotate(by: .pi / 2)
+            default: break
+            }
+            page.draw(with: .mediaBox, to: context)
+            for (_, drawing, _) in drawings { drawing.drawAppearance(in: context) }
+            guard let image = context.makeImage(),
+                  let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+                throw SaveError.serializationFailed
+            }
+            try data.write(to: url, options: .atomic)
         }
     }
 
