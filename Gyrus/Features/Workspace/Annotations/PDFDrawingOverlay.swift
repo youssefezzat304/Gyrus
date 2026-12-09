@@ -101,7 +101,9 @@ final class PDFDrawingOverlay: NSView {
     override func resetCursorRects() {
         guard acceptsDrawingInput, !commentBlocked, let session, session.textEdit == nil else { return }
         let cursor: NSCursor
-        if panStart != nil {
+        if session.pendingSignature != nil {
+            cursor = .crosshair
+        } else if panStart != nil {
             cursor = .closedHand
         } else if spaceDown || session.tool == .hand {
             cursor = .openHand
@@ -138,6 +140,23 @@ final class PDFDrawingOverlay: NSView {
         }
         let point = pagePoint(location, on: page)
         guard page.bounds(for: pdfView.displayBox).insetBy(dx: -0.01, dy: -0.01).contains(point) else { return }
+        if let png = session.pendingSignature, let image = NSImage(data: png) {
+            let area = page.bounds(for: pdfView.displayBox)
+            let width = min(180, area.width)
+            let height = min(area.height, width * image.size.height / max(1, image.size.width))
+            let adjustedWidth = height * image.size.width / max(1, image.size.height)
+            let x = min(max(point.x - adjustedWidth / 2, area.minX), area.maxX - adjustedWidth)
+            let y = min(max(point.y - height / 2, area.minY), area.maxY - height)
+            let drawing = PDFDrawing(kind: .signature, style: .init(),
+                                     points: [CGPoint(x: x, y: y), CGPoint(x: x + adjustedWidth, y: y + height)],
+                                     signaturePNG: png)
+            if tab?.editDrawings(on: page, putting: [drawing]) == true {
+                session.pendingSignature = nil
+                session.select([drawing], on: page)
+            }
+            needsDisplay = true
+            return
+        }
         switch session.tool {
         case .select:
             let hit = hitTestDrawing(at: point, on: page)
@@ -289,7 +308,14 @@ final class PDFDrawingOverlay: NSView {
                 gesture.preview = [next]
             } else {
                 let opposite = handlePoints(for: drawing)[(handle + 2) % 4]
-                let target = rect(between: opposite, and: point)
+                var endpoint = point
+                if drawing.kind == .signature {
+                    let ratio = drawing.bounds.width / max(1, drawing.bounds.height)
+                    let width = min(abs(point.x - opposite.x), abs(point.y - opposite.y) * ratio)
+                    endpoint = CGPoint(x: opposite.x + (point.x >= opposite.x ? width : -width),
+                                       y: opposite.y + (point.y >= opposite.y ? width / ratio : -width / ratio))
+                }
+                let target = rect(between: opposite, and: endpoint)
                 if target.width >= 2, target.height >= 2 {
                     gesture.preview = [drawing.resized(from: drawing.bounds, to: target)]
                 }
@@ -398,7 +424,9 @@ final class PDFDrawingOverlay: NSView {
                 return
             }
             if event.keyCode == 53 {
-                if gesture != nil || panStart != nil || pendingLine != nil {
+                if session.pendingSignature != nil {
+                    session.pendingSignature = nil
+                } else if gesture != nil || panStart != nil || pendingLine != nil {
                     gesture = nil
                     pendingLine = nil
                     endPan()

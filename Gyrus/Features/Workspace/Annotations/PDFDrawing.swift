@@ -69,7 +69,7 @@ enum PDFDrawingLayer: String, CaseIterable {
 
 struct PDFDrawing: Codable, Equatable, Identifiable {
     enum Kind: String, Codable {
-        case pen, highlighter, line, arrow, rectangle, ellipse, diamond, text, note
+        case pen, highlighter, line, arrow, rectangle, ellipse, diamond, text, note, signature
 
         var hasEndpoints: Bool { self == .line || self == .arrow }
         var isInk: Bool { self == .pen || self == .highlighter }
@@ -85,6 +85,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
             case .rectangle, .diamond: .square
             case .ellipse: .circle
             case .text, .note: .freeText
+            case .signature: .stamp
             }
         }
     }
@@ -222,6 +223,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
     var createdAt: Date?
     var link: String?
     var textStyle: Style?
+    var signaturePNG: Data?
 
     var resolvedTextStyle: Style {
         guard kind == .note else { return style }
@@ -373,6 +375,8 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
         annotation.border = border
         let local = points.map { CGPoint(x: $0.x - annotationBounds.minX, y: $0.y - annotationBounds.minY) }
         switch kind {
+        case .signature:
+            annotation.contents = "Signature"
         case .pen, .highlighter:
             let path = NSBezierPath()
             path.move(to: local[0])
@@ -435,7 +439,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
     func contains(_ point: CGPoint, tolerance: CGFloat) -> Bool {
         let distance = tolerance + style.width / 2
         guard annotationBounds.insetBy(dx: -distance, dy: -distance).contains(point) else { return false }
-        if kind == .text || kind == .note { return true }
+        if kind == .text || kind == .note || kind == .signature { return true }
         let outline = outlinePath
         if style.fillColor != nil, kind.hasFill, outline.contains(point) { return true }
         if kind == .arrow, arrowheadPaths.contains(where: {
@@ -559,6 +563,13 @@ extension PDFDrawing {
     func drawAppearance(in context: CGContext, hidingText: Bool = false, portable: Bool = false) {
         context.saveGState()
         defer { context.restoreGState() }
+        if kind == .signature {
+            guard let signaturePNG, let image = NSBitmapImageRep(data: signaturePNG)?.cgImage else { return }
+            context.setAlpha(style.opacity)
+            context.interpolationQuality = .high
+            context.draw(image, in: bounds)
+            return
+        }
         if kind == .note {
             context.setAlpha(style.opacity)
             // PDFKit drops nested transparency-form resources while serializing custom appearances.
@@ -742,6 +753,7 @@ final class PDFDrawingSession {
         let isNew: Bool
     }
 
+    var pendingSignature: Data?
     var enabled = false
     var tool: PDFDrawingTool = .select
     var keepTool = false
@@ -781,6 +793,7 @@ final class PDFDrawingSession {
     }
 
     func choose(_ next: PDFDrawingTool) {
+        pendingSignature = nil
         if next != .select { select([], on: nil) }
         if let kind = next.kind { lastStyleKind = kind }
         tool = next
@@ -788,6 +801,7 @@ final class PDFDrawingSession {
     }
 
     func close() {
+        pendingSignature = nil
         enabled = false
         tool = .select
         select([], on: nil)

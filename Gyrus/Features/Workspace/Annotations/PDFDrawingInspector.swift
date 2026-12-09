@@ -30,19 +30,26 @@ struct PDFDrawingInspector: View {
             WorkspaceDivider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
-                    palette(kind == .text || kind == .note ? "Text Color" : "Stroke", isFill: false)
-                    if kind.hasFill { palette("Background", isFill: true) }
-                    if kind == .note && !isEditingNoteText {
-                        noteControls
-                    } else if kind == .text || isEditingNoteText {
-                        textControls
-                    } else {
-                        strokeControls
+                    if kind != .signature {
+                        palette(kind == .text || kind == .note ? "Text Color" : "Stroke", isFill: false)
+                        if kind.hasFill { palette("Background", isFill: true) }
+                        if kind == .note && !isEditingNoteText {
+                            noteControls
+                        } else if kind == .text || isEditingNoteText {
+                            textControls
+                        } else {
+                            strokeControls
+                        }
+                        if kind == .arrow { arrowControls }
                     }
-                    if kind == .arrow { arrowControls }
                     opacityControl
                     if kind != .pen { layerControls }
-                    if kind == .note && !isEditingNoteText { noteActions }
+                    if kind == .signature {
+                        HStack {
+                            ReaderButton("Duplicate Signature", symbol: "square.on.square", action: duplicate)
+                            ReaderButton("Delete Signature", symbol: "trash", action: delete)
+                        }
+                    } else if kind == .note && !isEditingNoteText { noteActions }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)

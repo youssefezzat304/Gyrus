@@ -57,7 +57,15 @@ struct WorkspaceView: View {
                                   rotateLeft: rotationAction(by: -90), rotateRight: rotationAction(by: 90),
                                   nextMatch: {
                                       if let match = runtime.search.adjacent(by: 1) { jumpToMatch(match) }
-                                  }, annotationTools: annotationTools, openSplit: openSplit, closeSplit: closeSplit)
+                                  }, signatureAction: tab.canAnnotate && !isCommentDraftOpen ? { png in
+                                      tab.finishDrawingText()
+                                      closeComment()
+                                      dismissTextSelection()
+                                      runtime.drawing.choose(.select)
+                                      runtime.drawing.enabled = true
+                                      runtime.drawing.select([], on: nil)
+                                      runtime.drawing.pendingSignature = png
+                                  } : nil, annotationTools: annotationTools, openSplit: openSplit, closeSplit: closeSplit)
                     WorkspaceDivider()
                     readerPanes
                 }
@@ -184,7 +192,14 @@ struct WorkspaceView: View {
             .background(Color(nsColor: WorkspaceColors(dark: colorScheme == .dark).canvas))
             .clipped()
             .overlay(alignment: .bottom) {
-                selectionToolbar
+                if runtime.drawing.pendingSignature != nil {
+                    Text("Click the page to place your signature · Esc to cancel")
+                        .font(.callout).padding(12)
+                        .background { WorkspaceSurface(kind: .floating, radius: 10) }
+                        .padding(.bottom, 16).allowsHitTesting(false)
+                } else {
+                    selectionToolbar
+                }
             }
             .overlay(alignment: .leading) {
                 if let location = sidebarDragLocation, dropArea.contains(location) {
@@ -718,6 +733,7 @@ private struct ReaderToolbar: View {
     let rotateLeft: (() -> Void)?
     let rotateRight: (() -> Void)?
     let nextMatch: () -> Void
+    let signatureAction: ((Data) -> Void)?
     let annotationTools: PDFDrawingToolbar?
     let openSplit: () -> Void
     let closeSplit: (() -> Void)?
@@ -780,6 +796,8 @@ private struct ReaderToolbar: View {
                 .contextMenu {
                     if let closeSplit { Button("Return to Single View", systemImage: "rectangle", action: closeSplit) }
                 }
+
+            SignatureButton(canAnnotate: signatureAction != nil, place: { signatureAction?($0) })
 
             if let annotationTools {
                 separator
@@ -1122,7 +1140,7 @@ private struct ThumbnailSidebar: View {
     let currentPage: Int
     let tab: OpenedDocument
     let navigate: (Int) -> Void
-    private let selectionColor = Color(nsColor: .systemTeal)
+    private let selectionColor = Color(red: 153 / 255, green: 175 / 255, blue: 243 / 255)
 
     var body: some View {
         ScrollView {
