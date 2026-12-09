@@ -90,8 +90,9 @@ private struct RecentDocumentTile: View {
                     Text(ImageDocumentIO.isPackage(file.url) ? "GYRUS" : file.url.pathExtension.uppercased())
                         .font(.system(size: 9, weight: .medium))
                         .padding(.horizontal, 4).padding(.vertical, 2)
-                        .foregroundStyle(colors.secondary)
-                        .background(colors.field, in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(.white)
+                        .background(ImageDocumentIO.isImage(file.url) || ImageDocumentIO.isPackage(file.url) ? Color.blue : Color.red,
+                                    in: RoundedRectangle(cornerRadius: 4))
                         .padding(5)
                 }
                 .frame(width: 110, height: 132)
