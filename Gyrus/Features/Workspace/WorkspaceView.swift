@@ -1091,6 +1091,8 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
     let isAnnotating: Bool
     let toggleAnnotations: (() -> Void)?
     let leaveAnnotations: () -> Void
+    @Namespace private var selectionAnimation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 6) {
@@ -1115,7 +1117,7 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
             Divider().frame(width: 24)
             ReaderButton("Annotate", symbol: "pencil.and.outline", isSelected: false,
                          selectionColor: Color(nsColor: .systemTeal), action: toggleAnnotations)
-                .modifier(WorkspaceRailSelection(selected: isAnnotating))
+                .background { selectionHighlight(selected: isAnnotating) }
                 .accessibilityAddTraits(isAnnotating ? .isSelected : [])
                 .help(isAnnotating ? "Hide Annotation Tools" : "Annotate")
             Spacer(minLength: 0)
@@ -1124,6 +1126,24 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
         .frame(width: ReaderSidebarLayout.railWidth)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Sidebar views")
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: layout)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: isAnnotating)
+    }
+
+    @ViewBuilder
+    private func selectionHighlight(selected: Bool, slides: Bool = true) -> some View {
+        if selected {
+            if slides && !reduceMotion {
+                Color.clear
+                    .modifier(WorkspaceRailSelection(selected: true))
+                    .matchedGeometryEffect(id: "sidebarSelection", in: selectionAnimation)
+                    .allowsHitTesting(false)
+            } else {
+                Color.clear
+                    .modifier(WorkspaceRailSelection(selected: true))
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private func place(_ panel: SidebarPanel, onTop: Bool) {
@@ -1144,7 +1164,7 @@ private struct SidebarRail<PanelDrag: Gesture>: View {
                 .frame(width: 34, height: 36)
         }
         .buttonStyle(ReaderButtonStyle(isSelected: false))
-        .modifier(WorkspaceRailSelection(selected: isSelected))
+        .background { selectionHighlight(selected: isSelected, slides: panel == layout.top) }
         .accessibilityLabel(panel.rawValue)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }

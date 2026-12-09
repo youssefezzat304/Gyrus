@@ -14,6 +14,7 @@ struct DocumentTabBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var widths: [UUID: CGFloat] = [:]
     @State private var sliding: DocumentTabSlide?
+    @Namespace private var selectionAnimation
 
     private var animation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.16) }
 
@@ -52,6 +53,7 @@ struct DocumentTabBar: View {
                 HStack(spacing: 4) {
                     ForEach(tabs) { tab in
                         WorkspaceDocumentTab(tab: tab, selected: tab.id == selectedID, inSplit: splitIDs.contains(tab.id),
+                            selectionNamespace: selectionAnimation, animatesSelection: !reduceMotion && sliding == nil,
                             select: { if sliding == nil { select(tab) } }, close: { close(tab) },
                             slide: { updateSlide(tab, value: $0) }, endSlide: endSlide)
                             .background {
@@ -87,7 +89,7 @@ struct DocumentTabBar: View {
                                 }
                             }
                             .offset(x: isSliding(tab.id) ? sliding!.offset(in: dragFrames) : 0)
-                            .zIndex(isSliding(tab.id) ? 1 : 0)
+                            .zIndex(isSliding(tab.id) ? 2 : tab.id == selectedID ? 1 : 0)
                             // The held tab follows the pointer immediately while neighbors slide.
                             .transaction { if isSliding(tab.id) { $0.animation = nil } }
                             .id(tab.id)
@@ -100,6 +102,7 @@ struct DocumentTabBar: View {
                 .coordinateSpace(name: "documentTabs")
                 .onPreferenceChange(DocumentTabWidths.self) { widths = $0 }
                 .animation(animation, value: tabs.map(\.id))
+                .animation(reduceMotion || sliding != nil ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: selectedID)
             }
             .scrollIndicators(.hidden)
             .accessibilityLabel("Document tabs")
@@ -152,6 +155,8 @@ private struct WorkspaceDocumentTab: View {
     let tab: OpenedDocument
     let selected: Bool
     let inSplit: Bool
+    let selectionNamespace: Namespace.ID
+    let animatesSelection: Bool
     let select: () -> Void
     let close: () -> Void
     let slide: (DragGesture.Value) -> Void
@@ -202,28 +207,16 @@ private struct WorkspaceDocumentTab: View {
         .padding(.leading, 12)
         .padding(.trailing, 6)
         .background {
-            if inSplit {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(LinearGradient(colors: selected
-                        ? [colors.tabGroupActiveTop, colors.tabGroupActiveBottom]
-                        : [colors.text.opacity(hovered ? 0.035 : 0), .clear],
-                        startPoint: .top, endPoint: .bottom))
-                    .overlay {
-                        if selected {
-                            RoundedRectangle(cornerRadius: 6).strokeBorder(colors.edge, lineWidth: 1)
-                        }
-                    }
-                    .shadow(color: .black.opacity(selected ? (scheme == .dark ? 0.3 : 0.1) : 0), radius: 2, y: 1)
-                    .allowsHitTesting(false)
+            if selected {
+                if animatesSelection {
+                    selectionBackground
+                        .matchedGeometryEffect(id: "documentSelection", in: selectionNamespace)
+                } else {
+                    selectionBackground
+                }
             } else {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(selected ? colors.panel : colors.text.opacity(hovered ? 0.025 : 0))
-                    .overlay(alignment: .top) {
-                        if selected {
-                            Color.white.opacity(scheme == .dark ? 0.06 : 0.7)
-                                .frame(height: 1).padding(.horizontal, 6)
-                        }
-                    }
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(colors.text.opacity(hovered ? (inSplit ? 0.035 : 0.025) : 0))
                     .allowsHitTesting(false)
             }
         }
@@ -235,5 +228,16 @@ private struct WorkspaceDocumentTab: View {
                 .onEnded { _ in endSlide() }
         )
     }
+
+    private var selectionBackground: some View {
+        RoundedRectangle(cornerRadius: 5)
+            .fill(colors.raised)
+            .overlay {
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(colors.text.opacity(scheme == .dark ? 0.17 : 0.14), lineWidth: 1)
+            }
+            .allowsHitTesting(false)
+    }
+
 }
 
