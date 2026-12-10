@@ -5,7 +5,7 @@ import SwiftUI
 final class OpenedDocument: Identifiable {
     let id = UUID()
     let workspace = WorkspaceRuntime()
-    let document: PDFDocument
+    private(set) var document: PDFDocument
     let sourceImageURL: URL?
     let imagePayload: ImageDocumentIO.Payload?
     private(set) var imagePackageURL: URL?
@@ -23,6 +23,7 @@ final class OpenedDocument: Identifiable {
     private(set) var annotationRevision = 0
     private var savedData: Data
     private var savedVersion: FileVersion?
+    @ObservationIgnored private var unlockPassword: String?
     private var savedEditID: UUID?
     private var undoStack: [Edit] = []
     private var redoStack: [Edit] = []
@@ -57,8 +58,76 @@ final class OpenedDocument: Identifiable {
 
     func unlock(with password: String) -> Bool {
         guard document.unlock(withPassword: password) else { return false }
+        unlockPassword = password
         searchIndex = PDFSearchIndex(data: savedData, password: password)
         return true
+    }
+
+    func refreshFromDisk() async throws {
+        guard imagePayload == nil else { return }
+        let file = recentFile
+        let previousVersion = savedVersion
+        let (data, version) = try await Self.readPDFSnapshot(for: file)
+        guard recentFile == file, savedVersion == previousVersion else { return }
+        if data == savedData {
+            savedVersion = version
+            return
+        }
+
+        guard !hasChanges, !hasUnsubmittedComment else { throw RefreshError.unsavedChanges }
+        guard let updated = PDFDocument(data: data) else { throw RefreshError.unreadablePDF }
+        let password = updated.isEncrypted ? unlockPassword : nil
+        let unlockedWithPassword = updated.isLocked && password.map { updated.unlock(withPassword: $0) } == true
+        guard updated.isLocked || updated.pageCount > 0 else { throw RefreshError.unreadablePDF }
+
+        workspace.pageJump = nil
+        workspace.textSelection = nil
+        workspace.comment = nil
+        workspace.commentDraft = ""
+        workspace.commentPosition = nil
+        workspace.commentCardFrame = nil
+        workspace.emphasizedComment = nil
+        workspace.commentIndex = []
+        workspace.drawing = PDFDrawingSession()
+        workspace.search = DocumentSearch()
+        _ = setVectorDisplayedAnnotations([])
+        undoStack.removeAll()
+        redoStack.removeAll()
+        savedEditID = nil
+        savedData = data
+        savedVersion = version
+        unlockPassword = unlockedWithPassword ? password : nil
+        searchIndex = PDFSearchIndex(data: data, password: unlockPassword)
+        if updated.pageCount > 0 {
+            readingState.page = min(readingState.page, updated.pageCount)
+            if let viewport = readingState.viewport, viewport.page > updated.pageCount {
+                readingState.viewport = nil
+            }
+        }
+        document = updated
+        annotationRevision += 1
+    }
+
+    private var hasUnsubmittedComment: Bool {
+        switch workspace.comment?.content {
+        case .draft:
+            return !workspace.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .note(let annotation):
+            return workspace.commentDraft != (PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? "")
+        case nil:
+            return false
+        }
+    }
+
+    @concurrent
+    private static func readPDFSnapshot(for file: RecentDocument) async throws -> (Data, FileVersion) {
+        let url = try file.resolveURL()
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        guard let version = FileVersion(url: url) else { throw CocoaError(.fileReadUnknown) }
+        let data = try Data(contentsOf: url)
+        guard version == FileVersion(url: url) else { throw RefreshError.fileChangedDuringRead }
+        return (data, version)
     }
 
     func rotate(page index: Int, by degrees: Int) {
@@ -492,7 +561,7 @@ final class OpenedDocument: Identifiable {
         let annotation: PDFAnnotation
     }
 
-    private struct FileVersion: Equatable {
+    private nonisolated struct FileVersion: Equatable, Sendable {
         let fileNumber: NSNumber
         let modified: Date
         let size: NSNumber
@@ -505,6 +574,20 @@ final class OpenedDocument: Identifiable {
             self.fileNumber = fileNumber
             self.modified = modified
             self.size = size
+        }
+    }
+
+    private nonisolated enum RefreshError: LocalizedError {
+        case unsavedChanges
+        case unreadablePDF
+        case fileChangedDuringRead
+
+        var errorDescription: String? {
+            switch self {
+            case .unsavedChanges: "The file changed on disk. Your unsaved edits are still open."
+            case .unreadablePDF: "The updated file could not be opened as a PDF."
+            case .fileChangedDuringRead: "The file changed while it was being read. Try refreshing again."
+            }
         }
     }
 

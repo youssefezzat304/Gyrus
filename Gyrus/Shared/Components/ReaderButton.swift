@@ -6,14 +6,16 @@ struct ReaderButton: View {
     let symbol: String
     let isSelected: Bool
     let selectionColor: Color
+    let circularHighlightSize: CGFloat?
     let action: (() -> Void)?
 
     init(_ title: String, symbol: String, isSelected: Bool = false, selectionColor: Color = .primary,
-         action: (() -> Void)? = nil) {
+         circularHighlightSize: CGFloat? = nil, action: (() -> Void)? = nil) {
         self.title = title
         self.symbol = symbol
         self.isSelected = isSelected
         self.selectionColor = selectionColor
+        self.circularHighlightSize = circularHighlightSize
         self.action = action
     }
 
@@ -28,7 +30,8 @@ struct ReaderButton: View {
                 .symbolRenderingMode(.monochrome)
                 .fixedSize()
         }
-        .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: selectionColor))
+        .buttonStyle(ReaderButtonStyle(isSelected: isSelected, selectionColor: selectionColor,
+                                       circularHighlightSize: circularHighlightSize))
         .foregroundStyle(action == nil ? .secondary : .primary)
         .accessibilityLabel(title)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -40,11 +43,13 @@ struct ReaderButtonStyle: ButtonStyle {
     let isSelected: Bool
     var selectionColor: Color = .primary
     var showsHover = true
+    var circularHighlightSize: CGFloat? = nil
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .modifier(ReaderButtonBackground(isSelected: isSelected, isPressed: configuration.isPressed,
-                                             selectionColor: selectionColor, showsHover: showsHover))
+                                             selectionColor: selectionColor, showsHover: showsHover,
+                                             circularHighlightSize: circularHighlightSize))
     }
 }
 
@@ -53,6 +58,7 @@ struct ReaderButtonBackground: ViewModifier {
     var isPressed = false
     var selectionColor: Color = .primary
     var showsHover = true
+    var circularHighlightSize: CGFloat? = nil
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
     @Environment(\.workspaceStyled) private var workspaceStyled
@@ -63,7 +69,11 @@ struct ReaderButtonBackground: ViewModifier {
         content
             .opacity(isEnabled ? 1 : 0.4)
             .background {
-                if workspaceStyled {
+                if let size = circularHighlightSize {
+                    Circle()
+                        .fill(workspaceStyled ? workspaceHighlight : .primary.opacity(backgroundOpacity))
+                        .frame(width: size, height: size)
+                } else if workspaceStyled {
                     let colors = WorkspaceColors(dark: scheme == .dark)
                     if isSelected {
                         WorkspaceSurface()
@@ -75,7 +85,7 @@ struct ReaderButtonBackground: ViewModifier {
                             .allowsHitTesting(false)
                     } else {
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(colors.text.opacity(isEnabled && (isPressed || (showsHover && isHovered)) ? (isPressed ? 0.08 : 0.04) : 0))
+                            .fill(workspaceHighlight)
                     }
                 } else {
                     RoundedRectangle(cornerRadius: 5)
@@ -86,6 +96,11 @@ struct ReaderButtonBackground: ViewModifier {
             .onHover { isHovered = $0 }
             .animation(workspaceStyled && !reduceMotion ? .easeOut(duration: isSelected ? 0.16 : 0.12) : nil, value: isHovered)
             .animation(workspaceStyled && !reduceMotion ? .easeOut(duration: 0.16) : nil, value: isSelected)
+    }
+
+    private var workspaceHighlight: Color {
+        let opacity = isEnabled && (isPressed || (showsHover && isHovered)) ? (isPressed ? 0.08 : 0.04) : 0
+        return WorkspaceColors(dark: scheme == .dark).text.opacity(opacity)
     }
 
     private var backgroundOpacity: Double {

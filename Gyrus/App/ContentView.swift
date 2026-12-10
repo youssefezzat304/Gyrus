@@ -3,6 +3,10 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private extension Notification.Name {
+    static let refreshOpenPDFs = Self("Gyrus.refreshOpenPDFs")
+}
+
 private struct ReaderSession: Codable, Equatable {
     let files: [RecentDocument]
     let selectedURL: URL?
@@ -34,6 +38,8 @@ struct ContentView: View {
     @State private var openError: String?
     @State private var openWarning: String?
     @State private var isLoading = false
+    @State private var isRefreshingPDFs = false
+    @State private var refreshError: String?
     @State private var queuedOpenURLs: [URL] = []
     @State private var saveError: String?
     @State private var showsHome = true
@@ -95,6 +101,9 @@ struct ContentView: View {
                     tab: selectedTab, goHome: { showsHome = true },
                     goBack: documentHistory.canGoBack ? { navigateDocumentHistory(back: true) } : nil,
                     goForward: documentHistory.canGoForward ? { navigateDocumentHistory(back: false) } : nil,
+                    refreshPDFs: isRefreshingPDFs ? nil : {
+                        NotificationCenter.default.post(name: .refreshOpenPDFs, object: nil)
+                    },
                     save: { save(selectedTab) }, saveAs: { saveAs(selectedTab) },
                     exportImage: selectedTab.capabilities.isImage ? { asPDF in exportImage(selectedTab, asPDF: asPDF) } : nil,
                     openDocument: { showsFilePicker = true }
@@ -128,6 +137,14 @@ struct ContentView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(openError ?? "")
+        }
+        .alert("Some PDFs Couldn’t Be Refreshed", isPresented: Binding(
+            get: { refreshError != nil },
+            set: { if !$0 { refreshError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(refreshError ?? "")
         }
         .alert("Couldn’t Save File", isPresented: Binding(
             get: { saveError != nil },
@@ -164,6 +181,9 @@ struct ContentView: View {
             openNextQueuedFile()
         }
         .onOpenURL { openDocument(.success($0)) }
+        .onReceive(NotificationCenter.default.publisher(for: .refreshOpenPDFs)) { _ in
+            refreshOpenPDFs()
+        }
         .overlay { if isLoading { ProgressView("Opening file…").padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
         .alert("Original Image Changed", isPresented: Binding(get: { openWarning != nil }, set: { if !$0 { openWarning = nil } })) {
             Button("OK") {}
@@ -345,6 +365,27 @@ struct ContentView: View {
     private func openNextQueuedFile() {
         guard !queuedOpenURLs.isEmpty else { return }
         openDocument(.success(queuedOpenURLs.removeFirst()))
+    }
+
+    private func refreshOpenPDFs() {
+        guard !isRefreshingPDFs else { return }
+        let openPDFs = tabs.filter { !$0.capabilities.isImage }
+        guard !openPDFs.isEmpty else { return }
+        isRefreshingPDFs = true
+        Task { @MainActor in
+            defer { isRefreshingPDFs = false }
+            var failures: [String] = []
+            for tab in openPDFs where tabs.contains(where: { $0.id == tab.id }) {
+                do {
+                    try await tab.refreshFromDisk()
+                } catch {
+                    if tabs.contains(where: { $0.id == tab.id }) {
+                        failures.append("“\(tab.filename)”\n\(error.localizedDescription)")
+                    }
+                }
+            }
+            if !failures.isEmpty { refreshError = failures.joined(separator: "\n\n") }
+        }
     }
 
     private func loadDocument(at url: URL, previousURL: URL?) async throws -> OpenedDocument {

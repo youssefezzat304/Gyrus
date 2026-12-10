@@ -56,8 +56,10 @@ nonisolated enum ImageDocumentIO {
             let image = try readPackage(url)
             return Loaded(data: image.pdf, image: image, packageURL: url, sourceChanged: false)
         }
+        guard isImage(url) else {
+            return Loaded(data: try Data(contentsOf: url), image: nil, packageURL: nil, sourceChanged: false)
+        }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard isImage(url) else { return Loaded(data: data, image: nil, packageURL: nil, sourceChanged: false) }
         if let companion {
             let access = companion.startAccessingSecurityScopedResource()
             defer { if access { companion.stopAccessingSecurityScopedResource() } }

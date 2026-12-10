@@ -110,7 +110,7 @@ struct WorkspaceView: View {
         .onChange(of: documentFolder) { _, _ in
             if canvasOnly { runtime.folderNavigation = FolderNavigation() }
         }
-        .task(id: "\(tab.id)-\(activeQuery ?? "")") {
+        .task(id: "\(ObjectIdentifier(tab.document))-\(activeQuery ?? "")") {
             guard let activeQuery else { return }
             await runtime.search.run(query: activeQuery, on: tab.searchIndex, pageCount: pageCount)
         }
@@ -629,6 +629,7 @@ struct ReaderWindowToolbar: ToolbarContent {
     let goHome: () -> Void
     let goBack: (() -> Void)?
     let goForward: (() -> Void)?
+    let refreshPDFs: (() -> Void)?
     let save: () -> Void
     let saveAs: () -> Void
     var exportImage: ((Bool) -> Void)? = nil
@@ -711,8 +712,9 @@ struct ReaderWindowToolbar: ToolbarContent {
                     .foregroundStyle(.secondary)
                     HStack {
                         Spacer()
-                        ReaderButton("Reload Document", symbol: "arrow.clockwise")
-                            .help("Reload Document")
+                        ReaderButton("Refresh Open PDFs", symbol: "arrow.clockwise",
+                                     circularHighlightSize: 24, action: refreshPDFs)
+                            .help("Refresh Open PDFs")
                     }
                 }
                 .frame(width: 472, height: 32)
