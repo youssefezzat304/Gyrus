@@ -9,6 +9,7 @@ struct WorkspaceView: View {
     let favoriteFolders: FavoriteFolders
     let openDocumentURLs: [URL]
     let openFile: (URL) -> Void
+    let openBrowserFile: (URL, Bool) -> Void
     let saveComment: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -78,6 +79,9 @@ struct WorkspaceView: View {
                 Button("Export PDF…") { exportImage(true) }
             }
             if let closeSplit { Button("Return to Single View", systemImage: "rectangle", action: closeSplit) }
+        }
+        .onChange(of: tab.hasChanges) { _, hasChanges in
+            if hasChanges { tab.isPreview = false }
         }
         .onChange(of: tab.annotationRevision) { _, _ in
             guard canvasOnly else { return }
@@ -577,7 +581,7 @@ struct WorkspaceView: View {
         FileBrowserSidebar(documentURL: tab.recentFile.url, navigation: $runtime.folderNavigation,
                            folderAccess: folderAccess, favorites: favoriteFolders, openDocumentURLs: openDocumentURLs,
                            isSplit: sidebars.layout.isSplit,
-                           toggleSplit: { sidebars.layout.toggleFilesSplit() }, openFile: openFile)
+                           toggleSplit: { sidebars.layout.toggleFilesSplit() }, openFile: openBrowserFile)
     }
 
     private func sidebarDrag(_ panel: SidebarPanel, in dropArea: CGRect) -> some Gesture {

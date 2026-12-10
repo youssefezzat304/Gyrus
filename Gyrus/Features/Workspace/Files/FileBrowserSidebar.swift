@@ -83,7 +83,7 @@ struct FileBrowserSidebar: View {
     let openDocumentURLs: [URL]
     let isSplit: Bool
     let toggleSplit: () -> Void
-    let openFile: (URL) -> Void
+    let openFile: (URL, Bool) -> Void
     @Environment(\.colorScheme) private var colorScheme
     private var colors: WorkspaceColors { WorkspaceColors(dark: colorScheme == .dark) }
     @State private var section = Section.folders
@@ -303,7 +303,7 @@ private struct FolderTreeRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .simultaneousGesture(TapGesture(count: 2).onEnded { if isFolder { open() } })
+            .simultaneousGesture(TapGesture(count: 2).onEnded { open() })
             .disabled(unavailable)
             .accessibilityLabel(name)
             .accessibilityValue(isFolder ? "\(count) open files" : "")
@@ -330,7 +330,7 @@ private struct FolderListing: View {
     @Binding var expandedFolders: Set<URL>
     @Binding var selectedFolder: URL?
     let visit: (URL) -> Void
-    let openFile: (URL) -> Void
+    let openFile: (URL, Bool) -> Void
     let requestAccess: (URL) -> Void
     @State private var listing: Result<[FolderEntry], Error>?
 
@@ -393,13 +393,13 @@ private struct FolderListing: View {
                                  case .folder: selectedFolder = entry.url
                                  case .pdf, .image:
                                      selectedFolder = nil
-                                     openFile(entry.url)
+                                     openFile(entry.url, true)
                                  case .unavailable: break
                                  }
                              }, open: {
                                  switch entry.kind {
                                  case .folder: visit(entry.url)
-                                 case .pdf, .image: openFile(entry.url)
+                                 case .pdf, .image: openFile(entry.url, false)
                                  case .unavailable: break
                                  }
                              }, toggle: {

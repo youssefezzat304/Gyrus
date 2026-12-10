@@ -4,6 +4,7 @@ import SwiftUI
 @Observable
 final class OpenedDocument: Identifiable {
     let id = UUID()
+    var isPreview = false
     let workspace = WorkspaceRuntime()
     private(set) var document: PDFDocument
     let sourceImageURL: URL?
@@ -108,7 +109,7 @@ final class OpenedDocument: Identifiable {
         annotationRevision += 1
     }
 
-    private var hasUnsubmittedComment: Bool {
+    var hasUnsubmittedComment: Bool {
         switch workspace.comment?.content {
         case .draft:
             return !workspace.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

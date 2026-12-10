@@ -172,6 +172,7 @@ private struct WorkspaceDocumentTab: View {
             Button(action: select) {
                 HStack(spacing: 6) {
                     Text(tab.filename)
+                        .italic(tab.isPreview)
                         .font(.system(size: 13, weight: selected ? .medium : .regular))
                         .foregroundStyle(inSplit ? (selected ? colors.tabGroupText : colors.tabGroupSecondary) : selected ? colors.text : colors.secondary)
                         .lineLimit(1)
@@ -185,7 +186,7 @@ private struct WorkspaceDocumentTab: View {
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue([inSplit ? "Visible in Split View" : "", tab.hasChanges ? "Unsaved changes" : ""].filter { !$0.isEmpty }.joined(separator: ", "))
+            .accessibilityValue([tab.isPreview ? "Preview" : "", inSplit ? "Visible in Split View" : "", tab.hasChanges ? "Unsaved changes" : ""].filter { !$0.isEmpty }.joined(separator: ", "))
             .accessibilityAction(named: Text("Close Tab"), close)
             .help(tab.filename)
 

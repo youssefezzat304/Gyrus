@@ -40,7 +40,7 @@ struct ContentView: View {
     @State private var isLoading = false
     @State private var isRefreshingPDFs = false
     @State private var refreshError: String?
-    @State private var queuedOpenURLs: [URL] = []
+    @State private var queuedOpens: [(url: URL, previousURL: URL?, asPreview: Bool)] = []
     @State private var saveError: String?
     @State private var showsHome = true
     @State private var tabToClose: OpenedDocument?
@@ -56,7 +56,9 @@ struct ContentView: View {
     private var selectedTabID: UUID? { selectedTab?.id }
     private var isHome: Bool { showsHome || tabs.isEmpty }
     private var readerSession: ReaderSession {
-        ReaderSession(files: tabs.map(\.recentFile), selectedURL: selectedTab?.recentFile.url, showsHome: isHome, splitURLs: splitIDs.compactMap { id in tabs.first { $0.id == id }?.recentFile.url }, splitRatio: Double(splitHandle.ratio), sidebarLayout: sidebars.layout, showsSearch: sidebars.showsSearch)
+        let persistentTabs = tabs.filter { !$0.isPreview }
+        let selectedURL = selectedTab.flatMap { $0.isPreview ? nil : $0.recentFile.url } ?? persistentTabs.last?.recentFile.url
+        return ReaderSession(files: persistentTabs.map(\.recentFile), selectedURL: selectedURL, showsHome: isHome || persistentTabs.isEmpty, splitURLs: splitIDs.compactMap { id in tabs.first { $0.id == id }?.recentFile.url }, splitRatio: Double(splitHandle.ratio), sidebarLayout: sidebars.layout, showsSearch: sidebars.showsSearch)
     }
 
     private var recentFiles: [RecentDocument] {
@@ -201,6 +203,7 @@ struct ContentView: View {
         WorkspaceView(tab: tab, isActive: tab.id == selectedTabID && !isHome,
                       folderAccess: folderAccess, favoriteFolders: favoriteFolders,
                       openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openDocument(.success($0)) },
+                      openBrowserFile: { url, asPreview in openDocument(.success(url), asPreview: asPreview) },
                       saveComment: { if !tab.needsImageSaveLocation { _ = save(tab) } }, runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
                       paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true },
                       closeSplit: isSplitVisible ? { selectTab(tab); splitIDs = [] } : nil,
@@ -230,8 +233,15 @@ struct ContentView: View {
                             .accessibilityElement(children: .contain)
                             .accessibilityLabel("PDF pane: \(tab.filename)")
                             .accessibilityValue(tab.id == selectedTabID ? "Active" : "Inactive")
-                            .accessibilityAction(named: Text("Activate PDF")) { selectTab(tab) }
-                            .background(PaneActivation(overlayRegions: overlayRegions, activate: { selectTab(tab) }, splitViewFound: { splitHandle.view = $0 }))
+                            .accessibilityAction(named: Text("Activate PDF")) {
+                                tab.isPreview = false
+                                selectTab(tab)
+                            }
+                            .background(PaneActivation(overlayRegions: overlayRegions, activate: { clicked in
+                                guard !isHome else { return }
+                                if clicked { tab.isPreview = false }
+                                if tab.id != selectedTabID { selectTab(tab) }
+                            }, splitViewFound: { splitHandle.view = $0 }))
                         }
                     }
                     .overlay {
@@ -263,6 +273,8 @@ struct ContentView: View {
     private func placeInSplit(_ tab: OpenedDocument, right: Bool? = nil) {
         guard let current = selectedTab else { pendingSplit = false; return }
         if current.id == tab.id && (right == nil || splitIDs.count != 2) { pendingSplit = false; return }
+        current.isPreview = false
+        tab.isPreview = false
         if !isSplitVisible {
             splitHandle.equalizeNextSplit()
             splitIDs = [current.id, tab.id]
@@ -330,9 +342,9 @@ struct ContentView: View {
         }
     }
 
-    private func openDocument(_ result: Result<URL, Error>, previousURL: URL? = nil) {
+    private func openDocument(_ result: Result<URL, Error>, previousURL: URL? = nil, asPreview: Bool = false) {
         guard !isLoading else {
-            if case .success(let url) = result { queuedOpenURLs.append(url) }
+            if case .success(let url) = result { queuedOpens.append((url, previousURL, asPreview)) }
             return
         }
         isLoading = true
@@ -340,16 +352,23 @@ struct ContentView: View {
             defer { isLoading = false; openNextQueuedFile() }
             do {
                 let url = try result.get()
-                if let index = tabs.firstIndex(where: { (ImageDocumentIO.sameFile($0.recentFile.url, url) || ImageDocumentIO.sameFile($0.sourceImageURL, url) || ImageDocumentIO.sameFile($0.imagePackageURL, url)) }) {
-                    selectTab(tabs[index])
+                if let existing = (tabs + [lockedPDF].compactMap { $0 }).first(where: {
+                    ImageDocumentIO.sameFile($0.recentFile.url, url) ||
+                    ImageDocumentIO.sameFile($0.sourceImageURL, url) ||
+                    ImageDocumentIO.sameFile($0.imagePackageURL, url)
+                }) {
+                    if !asPreview { existing.isPreview = false }
+                    selectTab(existing)
                     return
                 }
                 let pdf = try await loadDocument(at: url, previousURL: previousURL)
                 if let package = pdf.imagePackageURL,
                    let existing = tabs.first(where: { ImageDocumentIO.sameFile($0.imagePackageURL, package) }) {
+                    if !asPreview { existing.isPreview = false }
                     selectTab(existing)
                     return
                 }
+                pdf.isPreview = asPreview && !pendingSplit
                 if pdf.document.isLocked {
                     lockedPDF = pdf
                 } else {
@@ -363,8 +382,9 @@ struct ContentView: View {
     }
 
     private func openNextQueuedFile() {
-        guard !queuedOpenURLs.isEmpty else { return }
-        openDocument(.success(queuedOpenURLs.removeFirst()))
+        guard !queuedOpens.isEmpty else { return }
+        let next = queuedOpens.removeFirst()
+        openDocument(.success(next.url), previousURL: next.previousURL, asPreview: next.asPreview)
     }
 
     private func refreshOpenPDFs() {
@@ -451,7 +471,15 @@ struct ContentView: View {
         if isSplitVisible { splitHandle.rememberRatio() }
         let splitAnchor = selectedTab
         prepareDocument(pdf)
-        let nextIndex = min(selectedTabIndex + 1, tabs.count)
+        var nextIndex = min(selectedTabIndex + 1, tabs.count)
+        if pdf.isPreview, let index = tabs.firstIndex(where: { $0.isPreview }) {
+            if tabs[index].hasChanges || tabs[index].hasUnsubmittedComment {
+                tabs[index].isPreview = false
+            } else {
+                closeTab(tabs[index])
+                nextIndex = index
+            }
+        }
         tabs.insert(pdf, at: nextIndex)
         documentHistory.visit(pdf.id)
         selectedTabIndex = nextIndex
