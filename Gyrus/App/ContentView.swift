@@ -48,6 +48,11 @@ struct ContentView: View {
     @State private var favoriteFolders = FavoriteFolders()
     @AppStorage("recentPDFs") private var recentPDFData = Data()
     @AppStorage("readerSession") private var sessionData = Data()
+    @AppStorage(SettingsKey.restoreTabs) private var restoreTabs = true
+    @AppStorage(SettingsKey.previewFiles) private var previewFiles = true
+    @AppStorage(SettingsKey.defaultZoom) private var defaultZoom = 100
+    @AppStorage(SettingsKey.continuousScrolling) private var continuousScrolling = true
+    @AppStorage(SettingsKey.sideBySide) private var sideBySide = false
 
     private var selectedTab: OpenedDocument? {
         tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex] : nil
@@ -203,7 +208,7 @@ struct ContentView: View {
         WorkspaceView(tab: tab, isActive: tab.id == selectedTabID && !isHome,
                       folderAccess: folderAccess, favoriteFolders: favoriteFolders,
                       openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openDocument(.success($0)) },
-                      openBrowserFile: { url, asPreview in openDocument(.success(url), asPreview: asPreview) },
+                      openBrowserFile: { url, asPreview in openDocument(.success(url), asPreview: asPreview && previewFiles) },
                       saveComment: { if !tab.needsImageSaveLocation { _ = save(tab) } }, runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
                       paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true },
                       closeSplit: isSplitVisible ? { selectTab(tab); splitIDs = [] } : nil,
@@ -415,7 +420,13 @@ struct ContentView: View {
             throw ImageDocumentIO.failure("“\(url.lastPathComponent)” could not be read as a supported document.")
         }
         let previousState = previousURL.flatMap { PDFReadingState.load(for: $0) }
-        let state = PDFReadingState.load(for: url) ?? previousState ?? PDFReadingState()
+        var defaults = PDFReadingState()
+        if loaded.image == nil {
+            defaults.zoomPercent = defaultZoom
+            defaults.scrollsContinuously = continuousScrolling
+            defaults.showsTwoPages = sideBySide
+        }
+        let state = PDFReadingState.load(for: url) ?? previousState ?? defaults
         let tab = OpenedDocument(recentFile: RecentDocument(url: url), document: document, data: loaded.data, url: url,
                                  readingState: state, image: loaded.image, packageURL: loaded.packageURL)
         if loaded.sourceChanged {
@@ -429,7 +440,7 @@ struct ContentView: View {
         defer { didLoadSession = true }
         guard !didRestoreSession.wrappedValue else { return }
         didRestoreSession.wrappedValue = true
-        guard let saved = try? JSONDecoder().decode(ReaderSession.self, from: sessionData) else { return }
+        guard restoreTabs, let saved = try? JSONDecoder().decode(ReaderSession.self, from: sessionData) else { return }
         var restored: [OpenedDocument] = []
         var selectedIndex: Int?
         for file in saved.files {

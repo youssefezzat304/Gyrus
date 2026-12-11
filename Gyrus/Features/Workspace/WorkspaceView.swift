@@ -684,16 +684,16 @@ struct ReaderWindowToolbar: ToolbarContent {
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .navigation) {
-            ReaderButton("Undo", symbol: "arrow.uturn.backward", action: undo)
-                .keyboardShortcut("z", modifiers: .command)
-                .help("Undo (⌘Z)")
+            ReaderButton(CommandShortcut.undo.title, symbol: "arrow.uturn.backward", action: undo)
+                .keyboardShortcut(CommandShortcut.undo.binding)
+                .help("\(CommandShortcut.undo.title) (\(CommandShortcut.undo.reference.keys))")
         }
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .navigation) {
-            ReaderButton("Redo", symbol: "arrow.uturn.forward", action: redo)
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-                .help("Redo (⇧⌘Z)")
+            ReaderButton(CommandShortcut.redo.title, symbol: "arrow.uturn.forward", action: redo)
+                .keyboardShortcut(CommandShortcut.redo.binding)
+                .help("\(CommandShortcut.redo.title) (\(CommandShortcut.redo.reference.keys))")
         }
         .sharedBackgroundVisibility(.hidden)
 
@@ -759,7 +759,7 @@ private struct ReaderToolbar: View {
     let openSplit: () -> Void
     let closeSplit: (() -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
+    private let zoomLevels = PDFReadingState.zoomLevels
 
     var body: some View {
         if let annotationTools {
@@ -856,14 +856,14 @@ private struct ReaderToolbar: View {
 
     private var searchControl: some View {
         HStack(spacing: 0) {
-            ReaderButton("Find in This PDF", symbol: "magnifyingglass") {
+            ReaderButton(CommandShortcut.find.title, symbol: "magnifyingglass") {
                 if showsSearch {
                     isSearchFocused = true
                 } else {
                     showsSearch = true
                 }
             }
-            .keyboardShortcut("f", modifiers: .command)
+            .keyboardShortcut(CommandShortcut.find.binding)
             .help("Find in This PDF")
 
             if showsSearch && capabilities.sourceText {

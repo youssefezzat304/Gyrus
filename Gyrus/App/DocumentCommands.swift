@@ -23,16 +23,16 @@ struct DocumentCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("Open…") { actions?.open() }
-                .keyboardShortcut("o", modifiers: .command)
+            Button(CommandShortcut.open.title) { actions?.open() }
+                .keyboardShortcut(CommandShortcut.open.binding)
                 .disabled(actions == nil)
         }
         CommandGroup(replacing: .saveItem) {
-            Button("Save") { actions?.save?() }
-                .keyboardShortcut("s", modifiers: .command)
+            Button(CommandShortcut.save.title) { actions?.save?() }
+                .keyboardShortcut(CommandShortcut.save.binding)
                 .disabled(actions?.save == nil)
-            Button("Save As…") { actions?.saveAs?() }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
+            Button(CommandShortcut.saveAs.title) { actions?.saveAs?() }
+                .keyboardShortcut(CommandShortcut.saveAs.binding)
                 .disabled(actions?.saveAs == nil)
             Divider()
             Button("Export Annotated Image…") { actions?.exportImage?(false) }
