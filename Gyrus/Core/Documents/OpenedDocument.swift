@@ -24,6 +24,11 @@ final class OpenedDocument: Identifiable {
     private(set) var annotationRevision = 0
     private var savedData: Data
     private var savedVersion: FileVersion?
+    @ObservationIgnored private var observedDiskVersion: FileVersion?
+    private var deferredDiskVersion: FileVersion?
+    var hasDeferredDiskRefresh: Bool {
+        deferredDiskVersion != nil && (hasChanges || hasUnsubmittedComment)
+    }
     @ObservationIgnored private var unlockPassword: String?
     private var savedEditID: UUID?
     private var undoStack: [Edit] = []
@@ -64,14 +69,45 @@ final class OpenedDocument: Identifiable {
         return true
     }
 
+    func refreshIfChanged() async {
+        let file = recentFile
+        let version = try? await Self.readFileVersion(for: file)
+        guard !Task.isCancelled, recentFile == file else { return }
+        guard let version, version != savedVersion else {
+            observedDiskVersion = nil
+            if version != nil { deferredDiskVersion = nil }
+            return
+        }
+
+        // Wait for the same version on two successive checks before reading the PDF.
+        let previousObservation = observedDiskVersion
+        observedDiskVersion = version
+        guard previousObservation == version,
+              deferredDiskVersion != version || (!hasChanges && !hasUnsubmittedComment) else { return }
+        do {
+            try await refreshFromDisk(expectedVersion: version)
+        } catch RefreshError.unsavedChanges {
+            deferredDiskVersion = version
+        } catch {
+            // Keep the current document open and retry on the next check.
+        }
+    }
+
     func refreshFromDisk() async throws {
+        try await refreshFromDisk(expectedVersion: nil)
+    }
+
+    private func refreshFromDisk(expectedVersion: FileVersion?) async throws {
         guard imagePayload == nil else { return }
         let file = recentFile
         let previousVersion = savedVersion
         let (data, version) = try await Self.readPDFSnapshot(for: file)
-        guard recentFile == file, savedVersion == previousVersion else { return }
+        try Task.checkCancellation()
+        guard recentFile == file, savedVersion == previousVersion,
+              expectedVersion == nil || expectedVersion == version else { return }
         if data == savedData {
             savedVersion = version
+            deferredDiskVersion = nil
             return
         }
 
@@ -97,6 +133,7 @@ final class OpenedDocument: Identifiable {
         savedEditID = nil
         savedData = data
         savedVersion = version
+        deferredDiskVersion = nil
         unlockPassword = unlockedWithPassword ? password : nil
         searchIndex = PDFSearchIndex(data: data, password: unlockPassword)
         if updated.pageCount > 0 {
@@ -118,6 +155,14 @@ final class OpenedDocument: Identifiable {
         case nil:
             return false
         }
+    }
+
+    @concurrent
+    private static func readFileVersion(for file: RecentDocument) async throws -> FileVersion? {
+        let url = try file.resolveURL()
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        return FileVersion(url: url)
     }
 
     @concurrent
@@ -379,6 +424,8 @@ final class OpenedDocument: Identifiable {
 
         try data.write(to: url, options: .atomic)
         savedVersion = FileVersion(url: url)
+        observedDiskVersion = nil
+        deferredDiskVersion = nil
         savedEditID = undoStack.last?.id
         savedData = data
         if url.standardizedFileURL != recentFile.url {

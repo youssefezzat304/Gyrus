@@ -26,6 +26,7 @@ enum SettingsKey {
     static let defaultZoom = "defaultPDFZoom"
     static let continuousScrolling = "defaultPDFContinuousScrolling"
     static let sideBySide = "defaultPDFSideBySide"
+    static let autoRefreshPDFs = "autoRefreshPDFs"
 }
 
 struct SettingsView: View {
@@ -58,6 +59,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.defaultZoom) private var defaultZoom = 100
     @AppStorage(SettingsKey.continuousScrolling) private var continuousScrolling = true
     @AppStorage(SettingsKey.sideBySide) private var sideBySide = false
+    @AppStorage(SettingsKey.autoRefreshPDFs) private var autoRefreshPDFs = true
 
     private var colors: WorkspaceColors { WorkspaceColors(dark: scheme == .dark) }
 
@@ -137,6 +139,8 @@ struct SettingsView: View {
                 toggle("Continuous scrolling", isOn: $continuousScrolling)
                 WorkspaceDivider()
                 toggle("Pages side by side", isOn: $sideBySide)
+                WorkspaceDivider()
+                toggle("Automatically refresh changed PDFs", isOn: $autoRefreshPDFs)
             }
             .toggleStyle(.switch)
         case .shortcuts:

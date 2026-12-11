@@ -53,12 +53,17 @@ struct ContentView: View {
     @AppStorage(SettingsKey.defaultZoom) private var defaultZoom = 100
     @AppStorage(SettingsKey.continuousScrolling) private var continuousScrolling = true
     @AppStorage(SettingsKey.sideBySide) private var sideBySide = false
+    @AppStorage(SettingsKey.autoRefreshPDFs) private var autoRefreshPDFs = true
 
     private var selectedTab: OpenedDocument? {
         tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex] : nil
     }
 
     private var selectedTabID: UUID? { selectedTab?.id }
+    private var monitoredPDFIDs: Set<UUID> {
+        guard autoRefreshPDFs else { return [] }
+        return Set(tabs.filter { !$0.capabilities.isImage }.map(\.id))
+    }
     private var isHome: Bool { showsHome || tabs.isEmpty }
     private var readerSession: ReaderSession {
         let persistentTabs = tabs.filter { !$0.isPreview }
@@ -76,6 +81,17 @@ struct ContentView: View {
                 documentBar
                     .modifier(WorkspacePanel())
                 WorkspaceDivider()
+            }
+            if autoRefreshPDFs && !isHome {
+                ForEach(visibleTabs.filter(\.hasDeferredDiskRefresh)) { tab in
+                    Label("“\(tab.filename)” changed on disk. Your unsaved edits are still open.", systemImage: "exclamationmark.circle")
+                        .font(.system(size: 12))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .modifier(WorkspacePanel())
+                    WorkspaceDivider()
+                }
             }
             ZStack {
                 if !tabs.isEmpty {
@@ -186,6 +202,10 @@ struct ContentView: View {
             await restoreSession()
             isLoading = false
             openNextQueuedFile()
+        }
+        .task(id: monitoredPDFIDs) {
+            guard !monitoredPDFIDs.isEmpty else { return }
+            await monitorOpenPDFs()
         }
         .onOpenURL { openDocument(.success($0)) }
         .onReceive(NotificationCenter.default.publisher(for: .refreshOpenPDFs)) { _ in
@@ -390,6 +410,17 @@ struct ContentView: View {
         guard !queuedOpens.isEmpty else { return }
         let next = queuedOpens.removeFirst()
         openDocument(.success(next.url), previousURL: next.previousURL, asPreview: next.asPreview)
+    }
+
+    private func monitorOpenPDFs() async {
+        while !Task.isCancelled {
+            for tab in tabs where !tab.capabilities.isImage {
+                guard !Task.isCancelled else { return }
+                await tab.refreshIfChanged()
+            }
+            do { try await Task.sleep(for: .seconds(2)) }
+            catch { return }
+        }
     }
 
     private func refreshOpenPDFs() {
