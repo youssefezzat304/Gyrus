@@ -64,7 +64,7 @@ enum ShortcutGroup: String, CaseIterable {
                 [CommandShortcut.open, .save, .saveAs].map(\.reference)
         case .reading:
             [CommandShortcut.find.reference,
-             .init(title: "Scroll the document", keys: "↑ / ↓", searchKeys: "up arrow down arrow")]
+             .init(title: "Scroll or turn pages", keys: "↑ / ↓", searchKeys: "up arrow down arrow")]
         case .editing:
             [CommandShortcut.undo, .redo].map(\.reference)
         case .annotations:

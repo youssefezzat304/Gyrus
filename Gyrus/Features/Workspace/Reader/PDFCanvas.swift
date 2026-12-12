@@ -236,7 +236,7 @@ struct PDFCanvas: NSViewRepresentable {
                     return nil
                 }
                 if event.type == .keyDown {
-                    return self.scrollWithArrowKey(event) ? nil : event
+                    return self.handleArrowKey(event) ? nil : event
                 }
                 if let id = self.commentAnchor?.id, self.isOutsidePDF(at: event.locationInWindow) {
                     DispatchQueue.main.async { [weak self] in self?.onClickOutsidePDF?(id) }
@@ -260,10 +260,9 @@ struct PDFCanvas: NSViewRepresentable {
             inputMonitor = nil
         }
 
-        private func scrollWithArrowKey(_ event: NSEvent) -> Bool {
+        private func handleArrowKey(_ event: NSEvent) -> Bool {
             guard !(window?.firstResponder is NSText),
-                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-                  let documentView, let scrollView = documentView.enclosingScrollView else { return false }
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
 
             let direction: CGFloat
             switch event.specialKey {
@@ -272,6 +271,16 @@ struct PDFCanvas: NSViewRepresentable {
             default: return false
             }
 
+            if displayMode == .singlePage || displayMode == .twoUp {
+                if direction < 0 {
+                    goToPreviousPage(nil)
+                } else {
+                    goToNextPage(nil)
+                }
+                return true
+            }
+
+            guard let scrollView = documentView?.enclosingScrollView else { return false }
             let clipView = scrollView.contentView
             let step = max(scrollView.verticalLineScroll, 32)
             var bounds = clipView.bounds
