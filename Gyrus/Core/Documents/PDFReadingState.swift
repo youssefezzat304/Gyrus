@@ -17,6 +17,12 @@ struct PDFReadingState: Codable, Equatable {
     var sidebar = ReaderSidebarLayout()
     var outlineDisclosure: [IndexPath: Bool] = [:]
     var markupStyles: [PDFTextMarkup: PDFMarkupStyle] = [:]
+    // Optional storage keeps reading settings saved before bookmarks were added decodable.
+    private var savedBookmarks: Set<Int>?
+    var bookmarkedPages: Set<Int> {
+        get { savedBookmarks ?? [] }
+        set { savedBookmarks = newValue }
+    }
 
     static func load(for url: URL) -> Self? {
         guard let data = UserDefaults.standard.data(forKey: key(for: url)) else { return nil }

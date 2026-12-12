@@ -50,7 +50,8 @@ struct WorkspaceView: View {
         Group {
             if canvasOnly { readingPane } else {
                 VStack(spacing: 0) {
-                    ReaderToolbar(capabilities: tab.capabilities, pageCount: pageCount, currentPage: tab.readingState.page, zoomPercent: $tab.readingState.zoomPercent,
+                    ReaderToolbar(capabilities: tab.capabilities, pageCount: pageCount, currentPage: tab.readingState.page,
+                                  bookmarkedPages: $tab.readingState.bookmarkedPages, zoomPercent: $tab.readingState.zoomPercent,
                                   showsTwoPages: $tab.readingState.showsTwoPages, scrollsContinuously: $tab.readingState.scrollsContinuously,
                                   showsSearch: $sidebars.showsSearch, searchQuery: searchQuery, isSearchFocused: $isSearchFocused,
                                   jumpToPage: {
@@ -747,6 +748,7 @@ private struct ReaderToolbar: View {
     let capabilities: DocumentCapabilities
     let pageCount: Int
     let currentPage: Int
+    @Binding var bookmarkedPages: Set<Int>
     @Binding var zoomPercent: Int
     @Binding var showsTwoPages: Bool
     @Binding var scrollsContinuously: Bool
@@ -782,6 +784,9 @@ private struct ReaderToolbar: View {
 
     private func controls(annotationTools: PDFDrawingToolbar?) -> some View {
         HStack(spacing: 6) {
+            ReaderButton("Previous Page", symbol: "chevron.left",
+                         action: capabilities.paginated && currentPage > 1 ? { jumpToPage(currentPage - 1) } : nil)
+                .help("Previous Page")
             HStack(spacing: 6) {
                 Text("Page")
                 ReaderNumberField(label: "Page number", value: currentPage, range: 1...pageCount,
@@ -792,6 +797,12 @@ private struct ReaderToolbar: View {
             .disabled(!capabilities.paginated)
             .opacity(capabilities.paginated ? 1 : 0.4)
             .help(capabilities.paginated ? "Page navigation" : "Images have one page")
+
+            ReaderButton("Next Page", symbol: "chevron.right",
+                         action: capabilities.paginated && currentPage < pageCount ? { jumpToPage(currentPage + 1) } : nil)
+                .help("Next Page")
+
+            bookmarkButton
 
             separator
             ReaderButton("Rotate Left", symbol: "rotate.left", action: rotateLeft)
@@ -855,6 +866,32 @@ private struct ReaderToolbar: View {
         .padding(.horizontal, 16)
         .frame(height: 48)
         .modifier(WorkspacePanel())
+    }
+
+    private var bookmarkButton: some View {
+        let isBookmarked = bookmarkedPages.contains(currentPage)
+        return ReaderButton(isBookmarked ? "Remove Page Bookmark" : "Bookmark Page",
+                            symbol: isBookmarked ? "bookmark.fill" : "bookmark",
+                            isSelected: isBookmarked,
+                            action: capabilities.paginated ? {
+                                if isBookmarked {
+                                    bookmarkedPages.remove(currentPage)
+                                } else {
+                                    bookmarkedPages.insert(currentPage)
+                                }
+                            } : nil)
+            .help("\(isBookmarked ? "Remove bookmark" : "Bookmark this page"). Right-click to view bookmarked pages.")
+            .contextMenu {
+                Text("Bookmarked Pages")
+                let pages = bookmarkedPages.filter { (1...pageCount).contains($0) }.sorted()
+                if pages.isEmpty {
+                    Text("No bookmarked pages")
+                } else {
+                    ForEach(pages, id: \.self) { page in
+                        Button("Page \(page)") { jumpToPage(page) }
+                    }
+                }
+            }
     }
 
     private var searchControl: some View {
