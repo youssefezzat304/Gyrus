@@ -47,6 +47,7 @@ struct ContentView: View {
     @State private var folderAccess = FolderAccess()
     @State private var favoriteFolders = FavoriteFolders()
     @AppStorage("recentPDFs") private var recentPDFData = Data()
+    @AppStorage("recentFolders") private var recentFolderData = Data()
     @AppStorage("readerSession") private var sessionData = Data()
     @AppStorage(SettingsKey.restoreTabs) private var restoreTabs = true
     @AppStorage(SettingsKey.previewFiles) private var previewFiles = true
@@ -73,6 +74,12 @@ struct ContentView: View {
 
     private var recentFiles: [RecentDocument] {
         (try? JSONDecoder().decode([RecentDocument].self, from: recentPDFData)) ?? []
+    }
+
+    private var recentFolders: [URL] {
+        if let folders = try? JSONDecoder().decode([URL].self, from: recentFolderData) { return folders }
+        let folders = FolderOpenFileCounts(openDocumentURLs: recentFiles.map(\.url)).folders
+        return Array(folders.prefix(10))
     }
 
     var body: some View {
@@ -227,7 +234,9 @@ struct ContentView: View {
     private func workspace(_ tab: OpenedDocument, canvasOnly: Bool = false, content: AnyView? = nil) -> some View {
         WorkspaceView(tab: tab, isActive: tab.id == selectedTabID && !isHome,
                       folderAccess: folderAccess, favoriteFolders: favoriteFolders,
-                      openDocumentURLs: tabs.map { $0.recentFile.url }, openFile: { openDocument(.success($0)) },
+                      openDocumentURLs: tabs.map { $0.recentFile.url },
+                      recentFolders: recentFolders, recordFolderVisit: recordFolderVisit,
+                      openFile: { openDocument(.success($0)) },
                       openBrowserFile: { url, asPreview in openDocument(.success(url), asPreview: asPreview && previewFiles) },
                       saveComment: { if !tab.needsImageSaveLocation { _ = save(tab) } }, runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
                       paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true },
@@ -383,6 +392,9 @@ struct ContentView: View {
                     ImageDocumentIO.sameFile($0.imagePackageURL, url)
                 }) {
                     if !asPreview { existing.isPreview = false }
+                    if tabs.contains(where: { $0.id == existing.id }) {
+                        recordFolderVisit(url.deletingLastPathComponent())
+                    }
                     selectTab(existing)
                     return
                 }
@@ -390,6 +402,7 @@ struct ContentView: View {
                 if let package = pdf.imagePackageURL,
                    let existing = tabs.first(where: { ImageDocumentIO.sameFile($0.imagePackageURL, package) }) {
                     if !asPreview { existing.isPreview = false }
+                    recordFolderVisit(url.deletingLastPathComponent())
                     selectTab(existing)
                     return
                 }
@@ -605,7 +618,18 @@ struct ContentView: View {
         else { panel.begin(completionHandler: complete) }
     }
 
+    private func recordFolderVisit(_ url: URL) {
+        let folder = url.standardizedFileURL
+        let folders = recentFolders
+        guard folders.first != folder else { return }
+        let updated = [folder] + folders.filter { $0 != folder }
+        if let data = try? JSONEncoder().encode(Array(updated.prefix(10))) {
+            recentFolderData = data
+        }
+    }
+
     private func recordRecent(_ file: RecentDocument) {
+        recordFolderVisit(file.url.deletingLastPathComponent())
         let newRecentFiles = [file] + recentFiles.filter { $0.id != file.id }
         if let data = try? JSONEncoder().encode(Array(newRecentFiles.prefix(30))) {
             recentPDFData = data

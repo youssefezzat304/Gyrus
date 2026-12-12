@@ -8,6 +8,8 @@ struct WorkspaceView: View {
     let folderAccess: FolderAccess
     let favoriteFolders: FavoriteFolders
     let openDocumentURLs: [URL]
+    let recentFolders: [URL]
+    let recordFolderVisit: (URL) -> Void
     let openFile: (URL) -> Void
     let openBrowserFile: (URL, Bool) -> Void
     let saveComment: () -> Void
@@ -580,6 +582,7 @@ struct WorkspaceView: View {
     private var filesSidebar: some View {
         FileBrowserSidebar(documentURL: tab.recentFile.url, navigation: $runtime.folderNavigation,
                            folderAccess: folderAccess, favorites: favoriteFolders, openDocumentURLs: openDocumentURLs,
+                           recentFolders: recentFolders, recordFolderVisit: recordFolderVisit,
                            isSplit: sidebars.layout.isSplit,
                            toggleSplit: { sidebars.layout.toggleFilesSplit() }, openFile: openBrowserFile)
     }

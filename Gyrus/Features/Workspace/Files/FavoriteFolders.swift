@@ -71,10 +71,14 @@ final class FavoriteFolders {
 
 struct FolderOpenFileCounts {
     private var counts: [URL: Int] = [:]
+    private(set) var folders: [URL] = []
 
     init(openDocumentURLs: [URL]) {
-        for url in Set(openDocumentURLs.map(\.standardizedFileURL)) {
-            counts[url.deletingLastPathComponent(), default: 0] += 1
+        var seenFiles: Set<URL> = []
+        for url in openDocumentURLs.map(\.standardizedFileURL) where seenFiles.insert(url).inserted {
+            let folder = url.deletingLastPathComponent()
+            if counts[folder] == nil { folders.append(folder) }
+            counts[folder, default: 0] += 1
         }
     }
 

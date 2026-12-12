@@ -81,6 +81,8 @@ struct FileBrowserSidebar: View {
     let folderAccess: FolderAccess
     let favorites: FavoriteFolders
     let openDocumentURLs: [URL]
+    let recentFolders: [URL]
+    let recordFolderVisit: (URL) -> Void
     let isSplit: Bool
     let toggleSplit: () -> Void
     let openFile: (URL, Bool) -> Void
@@ -88,24 +90,12 @@ struct FileBrowserSidebar: View {
     private var colors: WorkspaceColors { WorkspaceColors(dark: colorScheme == .dark) }
     @State private var section = Section.folders
     @State private var collapsedRoots: Set<URL> = []
+    @State private var showsOpenFolders = false
+    @State private var showsRecentFolders = false
 
     private var documentFolder: URL { documentURL.deletingLastPathComponent().standardizedFileURL }
     private var directory: URL { navigation.directory ?? documentFolder }
     private var selectedFolder: URL { navigation.selectedFolder ?? directory }
-
-    private var roots: [URL] {
-        if section == .favorites { return favorites.folders }
-        var roots = [directory]
-        for url in openDocumentURLs {
-            let parent = url.deletingLastPathComponent().standardizedFileURL
-            guard parent != documentFolder, !roots.contains(where: {
-                parent.pathComponents.starts(with: $0.pathComponents) ||
-                    $0.pathComponents.starts(with: parent.pathComponents)
-            }) else { continue }
-            roots.append(parent)
-        }
-        return roots
-    }
 
     var body: some View {
         let counts = FolderOpenFileCounts(openDocumentURLs: openDocumentURLs)
@@ -153,40 +143,22 @@ struct FileBrowserSidebar: View {
             navigationControls
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
-                    if roots.isEmpty {
+                    if section == .folders {
+                        folderShortcuts("Open Folders", folders: counts.folders, counts: counts, expanded: $showsOpenFolders)
+                        folderShortcuts("Recent", folders: recentFolders, counts: counts, expanded: $showsRecentFolders)
+                        WorkspaceDivider()
+                        folderTree(directory, counts: counts)
+                            .id(directory)
+                    } else if favorites.folders.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("No favorite folders").font(.callout)
                             Text("Use the star or a folder’s context menu to add a favorite.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         .padding(8)
-                    }
-                    ForEach(roots, id: \.self) { root in
-                        let expanded = !collapsedRoots.contains(root) && (root == directory || navigation.expandedFolders.contains(root))
-                        VStack(alignment: .leading, spacing: 1) {
-                            FolderTreeRow(name: root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent,
-                                          symbol: expanded ? "folder.fill" : "folder", count: counts[root],
-                                          selected: selectedFolder == root, isFolder: true, expanded: expanded,
-                                          unavailable: false, isCurrentDocument: false,
-                                          select: { navigation.selectedFolder = root }, open: { visit(root) },
-                                          toggle: {
-                                              if expanded {
-                                                  collapsedRoots.insert(root)
-                                              } else {
-                                                  collapsedRoots.remove(root)
-                                                  navigation.expandedFolders.insert(root)
-                                              }
-                                          })
-                                .contextMenu { favoriteAction(root) }
-                                .help(root.path)
-                            if expanded {
-                                FolderListing(directory: root, depth: 0, revision: folderAccess.revision,
-                                              currentDocument: documentURL, counts: counts, favorites: favorites,
-                                              expandedFolders: $navigation.expandedFolders,
-                                              selectedFolder: $navigation.selectedFolder,
-                                              visit: visit, openFile: openFile, requestAccess: chooseFolder)
-                                    .padding(.leading, 14)
-                            }
+                    } else {
+                        ForEach(favorites.folders, id: \.self) { root in
+                            folderTree(root, counts: counts)
                         }
                     }
                 }
@@ -204,14 +176,75 @@ struct FileBrowserSidebar: View {
         }
     }
 
+    private func folderShortcuts(_ title: String, folders: [URL], counts: FolderOpenFileCounts, expanded: Binding<Bool>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            FolderSectionHeader(title: title, expanded: expanded)
+            VStack(spacing: 0) {
+                if expanded.wrappedValue {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(folders, id: \.self) { folder in
+                            FolderTreeRow(name: folderName(folder), symbol: "folder", count: counts[folder],
+                                          selected: directory == folder, isFolder: true, expanded: false,
+                                          unavailable: false, isCurrentDocument: false, select: { visit(folder) })
+                                .contextMenu { favoriteAction(folder) }
+                                .help(folder.path)
+                        }
+                        if folders.isEmpty {
+                            Text("No folders")
+                                .font(.caption)
+                                .foregroundStyle(colors.secondary)
+                                .padding(.leading, 22)
+                                .padding(.bottom, 6)
+                        }
+                    }
+                    .transition(.offset(y: -8).combined(with: .opacity))
+                }
+            }
+            .clipped()
+        }
+    }
+
+    private func folderTree(_ root: URL, counts: FolderOpenFileCounts) -> some View {
+        let expanded = !collapsedRoots.contains(root) && (root == directory || navigation.expandedFolders.contains(root))
+        return VStack(alignment: .leading, spacing: 1) {
+            FolderTreeRow(name: folderName(root), symbol: expanded ? "folder.fill" : "folder", count: counts[root],
+                          selected: selectedFolder == root, isFolder: true, expanded: expanded,
+                          unavailable: false, isCurrentDocument: false,
+                          select: { navigation.selectedFolder = root }, open: { visit(root) },
+                          toggle: {
+                              if expanded {
+                                  collapsedRoots.insert(root)
+                              } else {
+                                  collapsedRoots.remove(root)
+                                  navigation.expandedFolders.insert(root)
+                              }
+                          })
+                .contextMenu { favoriteAction(root) }
+                .help(root.path)
+            if expanded {
+                FolderListing(directory: root, depth: 0, revision: folderAccess.revision,
+                              currentDocument: documentURL, counts: counts, favorites: favorites,
+                              expandedFolders: $navigation.expandedFolders, selectedFolder: $navigation.selectedFolder,
+                              visit: visit, openFile: openFile, requestAccess: chooseFolder)
+                    .padding(.leading, 14)
+            }
+        }
+    }
+
+    private func folderName(_ url: URL) -> String {
+        url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+    }
+
     private var navigationControls: some View {
         let parent = directory.deletingLastPathComponent().standardizedFileURL
         return HStack(spacing: 1) {
             ReaderButton("Back", symbol: "chevron.left", action: navigation.canGoBack ? {
                 navigation.goBack(from: directory)
+                recordFolderVisit(directory)
             } : nil).help("Back")
             ReaderButton("Forward", symbol: "chevron.right", action: navigation.canGoForward ? {
                 navigation.goForward(from: directory)
+                recordFolderVisit(directory)
             } : nil).help("Forward")
             ReaderButton("Parent Folder", symbol: "arrow.up", action: parent != directory ? { visit(parent) } : nil)
                 .help("Parent Folder")
@@ -237,6 +270,8 @@ struct FileBrowserSidebar: View {
 
     private func visit(_ url: URL) {
         navigation.visit(url, from: directory)
+        collapsedRoots.remove(url)
+        recordFolderVisit(url)
         section = .folders
     }
 
@@ -244,6 +279,46 @@ struct FileBrowserSidebar: View {
         folderAccess.chooseFolder(at: start) {
             favorites.refreshBookmark(for: $0)
             visit($0)
+        }
+    }
+}
+
+private struct FolderSectionHeader: View {
+    let title: String
+    @Binding var expanded: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let colors = WorkspaceColors(dark: colorScheme == .dark)
+        VStack(spacing: 0) {
+            WorkspaceDivider()
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .frame(width: 11)
+                        .accessibilityHidden(true)
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(hovered || expanded ? colors.text : colors.secondary)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focused($focused)
+            .modifier(WorkspaceFocus(focused: focused))
+            .onHover { hovered = $0 }
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
         }
     }
 }
@@ -258,12 +333,12 @@ private struct FolderTreeRow: View {
     let unavailable: Bool
     let isCurrentDocument: Bool
     let select: () -> Void
-    let open: () -> Void
-    let toggle: () -> Void
+    var open: (() -> Void)? = nil
+    var toggle: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 3) {
-            if isFolder {
+            if isFolder, let toggle {
                 Button(action: toggle) {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 8, weight: .semibold))
@@ -303,13 +378,13 @@ private struct FolderTreeRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .simultaneousGesture(TapGesture(count: 2).onEnded { open() })
+            .simultaneousGesture(TapGesture(count: 2).onEnded { open?() })
             .disabled(unavailable)
             .accessibilityLabel(name)
             .accessibilityValue(isFolder ? "\(count) open files" : "")
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityAction(named: Text("Open"), open)
-            .help(isFolder ? "\(name) · \(count) open files · Double-click to open" : name)
+            .accessibilityAction(named: Text("Open"), open ?? select)
+            .help(isFolder && open != nil ? "\(name) · \(count) open files · Double-click to open" : name)
         }
         .padding(.horizontal, 4)
         .background {
