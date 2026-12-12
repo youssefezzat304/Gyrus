@@ -16,27 +16,83 @@ nonisolated struct HistoryOperation: Codable, Sendable {
     var affectedPages: [Int] { Set(rotations.map(\.page) + changes.map(\.page)).sorted() }
     var estimatedBytes: Int { changes.reduce(128) { $0 + ($1.before?.estimatedBytes ?? 0) + ($1.after?.estimatedBytes ?? 0) } }
     func apply(to document: PDFDocument, source: PDFDocument, reverse: Bool = false) throws {
-        for rotation in rotations {
-            guard let page = document.page(at: rotation.page) else { throw HistoryFailure.invalid }
-            page.rotation = reverse ? rotation.before : rotation.after
+        try PreparedHistoryMutation([self], document: document, source: source, reverse: reverse).apply()
+    }
+}
+
+/// A synchronous, executor-confined plan. Preparing a replay never mutates its target PDF.
+nonisolated struct PreparedHistoryMutation {
+    private struct PageChange {
+        let page: PDFPage
+        var rotation: Int?
+        var annotations: [PDFAnnotation]?
+    }
+
+    private let pages: [Int: PageChange]
+
+    init(_ operations: [HistoryOperation], document: PDFDocument, source: PDFDocument, reverse: Bool) throws {
+        var prepared: [Int: PageChange] = [:]
+        func change(at index: Int) throws -> PageChange {
+            if let cached = prepared[index] { return cached }
+            guard index >= 0, index < document.pageCount, let page = document.page(at: index) else { throw HistoryFailure.invalid }
+            return PageChange(page: page)
         }
-        for pageIndex in Set(changes.map(\.page)) {
-            guard let page = document.page(at: pageIndex) else { throw HistoryFailure.invalid }
-            let changes = changes.filter { $0.page == pageIndex }
-            let ids = Set(changes.map(\.id))
-            // Rebuild this page only, retaining the relative order of unaffected annotations.
-            let old = page.annotations
-            let comments = old.filter(HistoryCodec.isComment)
-            var next = old.filter { !HistoryCodec.isComment($0) && !ids.contains(HistoryCodec.identity($0)) }
-            for change in changes.sorted(by: { (reverse ? $0.beforeIndex : $0.afterIndex) ?? Int.max < (reverse ? $1.beforeIndex : $1.afterIndex) ?? Int.max }) {
-                guard let snapshot = reverse ? change.before : change.after else { continue }
-                let annotation = try snapshot.make(source: source)
-                annotation.setValue(change.id, forAnnotationKey: HistoryCodec.identityKey)
-                let index = reverse ? change.beforeIndex : change.afterIndex
-                next.insert(annotation, at: min(max(0, index ?? next.count), next.count))
+        for operation in operations {
+            for rotation in operation.rotations {
+                var target = try change(at: rotation.page)
+                let expected = reverse ? rotation.after : rotation.before
+                let actual = target.rotation ?? target.page.rotation
+                guard (actual % 360 - expected % 360) % 360 == 0 else { throw HistoryFailure.invalid }
+                target.rotation = reverse ? rotation.before : rotation.after
+                prepared[rotation.page] = target
             }
-            old.forEach(page.removeAnnotation)
-            (next + comments).forEach(page.addAnnotation)
+            for (index, changes) in Dictionary(grouping: operation.changes, by: \.page) {
+                var target = try change(at: index)
+                let old = target.annotations ?? target.page.annotations
+                let ids = Set(changes.map(\.id))
+                guard ids.count == changes.count else { throw HistoryFailure.invalid }
+                var next: [PDFAnnotation] = [], comments: [(Int, PDFAnnotation)] = []
+                var existing = Set<String>()
+                var documentIndex = 0
+                for annotation in old {
+                    if HistoryCodec.isComment(annotation) { comments.append((documentIndex, annotation)) }
+                    else {
+                        let identity = HistoryCodec.identity(annotation)
+                        if ids.contains(identity) { existing.insert(identity) }
+                        else { next.append(annotation) }
+                        documentIndex += 1
+                    }
+                }
+                func position(_ change: HistoryOperation.Change) -> Int {
+                    (reverse ? change.beforeIndex : change.afterIndex) ?? Int.max
+                }
+                for change in changes.sorted(by: { position($0) < position($1) }) {
+                    let expected = reverse ? change.after : change.before
+                    guard existing.contains(change.id) == (expected != nil) else { throw HistoryFailure.invalid }
+                    guard let snapshot = reverse ? change.before : change.after else { continue }
+                    let annotation = try snapshot.make(source: source)
+                    annotation.setValue(change.id, forAnnotationKey: HistoryCodec.identityKey)
+                    next.insert(annotation, at: min(max(0, position(change)), next.count))
+                }
+                for (offset, item) in comments.enumerated() {
+                    next.insert(item.1, at: min(item.0 + offset, next.count))
+                }
+                target.annotations = next
+                prepared[index] = target
+            }
+        }
+        pages = prepared
+    }
+
+    func apply() {
+        for change in pages.values {
+            if let rotation = change.rotation { change.page.rotation = rotation }
+            if let annotations = change.annotations {
+                let old = change.page.annotations
+                let prefix = zip(old, annotations).prefix { $0.0 === $0.1 }.count
+                old.dropFirst(prefix).forEach(change.page.removeAnnotation)
+                annotations.dropFirst(prefix).forEach(change.page.addAnnotation)
+            }
         }
     }
 }
@@ -154,10 +210,11 @@ nonisolated enum HistoryCodec {
         guard let document = PDFDocument(data: bytes), let source = PDFDocument(data: history.sourceBaseline ?? history.baseline) else { throw HistoryFailure.invalid }
         tag(document)
         let remaining = checkpoint != nil && history.checkpointData != nil ? Array(entries.dropFirst(checkpoint! + 1)) : entries
-        for entry in remaining {
-            if let operation = entry.operation { try operation.apply(to: document, source: source) }
-            else { throw HistoryFailure.invalid }
+        let operations = try remaining.map { entry in
+            guard let operation = entry.operation else { throw HistoryFailure.invalid }
+            return operation
         }
+        try PreparedHistoryMutation(operations, document: document, source: source, reverse: false).apply()
         return document
     }
     static func materialize(_ history: DocumentHistory) throws -> Data {

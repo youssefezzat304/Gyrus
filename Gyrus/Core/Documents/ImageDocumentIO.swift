@@ -29,7 +29,7 @@ nonisolated enum ImageDocumentIO {
         isImage(url) || isPackage(url) || UTType(filenameExtension: url.pathExtension)?.conforms(to: .pdf) == true
     }
 
-    struct Metadata: Codable, Sendable {
+    struct Metadata: Codable, Sendable, Equatable {
         var version = 1
         let filename: String
         let sourceDigest: String

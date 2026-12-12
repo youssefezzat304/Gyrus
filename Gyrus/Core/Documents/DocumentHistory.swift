@@ -104,6 +104,7 @@ nonisolated struct RecoveryRecord: Codable, Identifiable, Sendable {
     var history: DocumentHistory
     var readingState: PDFReadingState
     var sourceDigest: String?
+    var fileCommitRevision: Int?
     var imageSource: Data?
     var imageMetadata: ImageDocumentIO.Metadata?
     var commentStorageURL: URL?
@@ -120,6 +121,7 @@ nonisolated struct RecoveryRecord: Codable, Identifiable, Sendable {
     var commentBounds: CGRect?
     var commentAnnotationIndex: Int?
     var discardedAt: Date?
+    var standaloneSnapshotURL: URL?
     var updatedAt = Date()
     var needsRecovery = true
 }
@@ -189,28 +191,72 @@ nonisolated final class RecoveryStore: Sendable {
     func record(_ id: UUID, metadataOnly: Bool = false) throws -> RecoveryRecord? {
         let active = root.appendingPathComponent(id.uuidString)
         let folder = FileManager.default.fileExists(atPath: active.path) ? active : root.appendingPathComponent("Trash/" + id.uuidString)
-        return try JournalDatabase.readV2(folder, metadataOnly: metadataOnly) ?? JournalDatabase.readLegacy(folder, metadataOnly: metadataOnly)
+        do {
+            if var record = try JournalDatabase.readJournal(folder, version: 3, metadataOnly: metadataOnly)
+                ?? JournalDatabase.readJournal(folder, version: 2, metadataOnly: metadataOnly)
+                ?? JournalDatabase.readLegacy(folder, metadataOnly: metadataOnly) {
+                if folder != active {
+                    let data = try? Data(contentsOf: folder.appendingPathComponent("discarded.json"))
+                    record.discardedAt = data.flatMap { try? JSONDecoder().decode(Date.self, from: $0) } ?? record.discardedAt
+                }
+                return record
+            }
+        } catch {
+            if folder == active, let snapshot = try RecoverySnapshot.record(in: folder, metadataOnly: metadataOnly) { return snapshot }
+            throw error
+        }
+        return folder == active ? try RecoverySnapshot.record(in: folder, metadataOnly: metadataOnly) : nil
     }
+
+    struct Discovery {
+        var records: [RecoveryRecord] = []
+        var issues: [String] = []
+    }
+
     func records(metadataOnly: Bool = false) throws -> [RecoveryRecord] {
-        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+        try discover(metadataOnly: metadataOnly).records
+    }
+
+    func discover(metadataOnly: Bool = true) throws -> Discovery {
+        guard FileManager.default.fileExists(atPath: root.path) else { return Discovery() }
         let folders = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         let trash = (try? FileManager.default.contentsOfDirectory(at: root.appendingPathComponent("Trash"), includingPropertiesForKeys: nil)) ?? []
-        return try (folders + trash).compactMap { folder in
-            guard let id = UUID(uuidString: folder.lastPathComponent) else { return nil }
-            return try record(id, metadataOnly: metadataOnly)
+        var results = Discovery()
+        for id in Set((folders + trash).compactMap { UUID(uuidString: $0.lastPathComponent) }) {
+            do {
+                if let record = try record(id, metadataOnly: metadataOnly) {
+                    results.records.append(record)
+                    if record.standaloneSnapshotURL != nil { results.issues.append("Only a standalone PDF is available for \(record.file.filename).") }
+                }
+            } catch { results.issues.append("Recovery session \(id.uuidString): \(error.localizedDescription)") }
         }
+        return results
     }
     func delete(_ id: UUID) throws {
         let active = root.appendingPathComponent(id.uuidString)
         let target = FileManager.default.fileExists(atPath: active.path) ? active : root.appendingPathComponent("Trash/" + id.uuidString)
         try FileManager.default.removeItem(at: target)
     }
+
+    func moveToTrash(_ id: UUID, at date: Date = Date()) throws {
+        let manager = FileManager.default
+        let source = root.appendingPathComponent(id.uuidString)
+        let trash = root.appendingPathComponent("Trash", isDirectory: true)
+        let destination = trash.appendingPathComponent(id.uuidString)
+        let artifacts = RecoveryArtifacts(folder: source)
+        try artifacts.withAccess {
+            if manager.fileExists(atPath: destination.path), !manager.fileExists(atPath: source.path) { return }
+            try manager.createDirectory(at: trash, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try JSONEncoder().encode(date).write(to: source.appendingPathComponent("discarded.json"), options: .atomic)
+            try manager.moveItem(at: source, to: destination)
+        }
+    }
     var diskUsage: Int64 {
         guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
         return files.compactMap { ($0 as? URL).flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } }.reduce(Int64(0)) { $0 + Int64($1) }
     }
     func purge(now: Date = Date()) throws {
-        for item in try CommentRecovery.trash(root: root) where now.timeIntervalSince(item.discardedAt) >= 7 * 86400 {
+        for item in CommentRecovery.trash(root: root) where now.timeIntervalSince(item.discardedAt) >= 7 * 86400 {
             try CommentRecovery.delete(item, root: root)
         }
         for record in try records(metadataOnly: true) where record.discardedAt.map({ now.timeIntervalSince($0) >= 7 * 86400 }) == true { try delete(record.id) }

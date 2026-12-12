@@ -68,7 +68,7 @@ enum PDFDrawingLayer: String, CaseIterable {
 }
 
 nonisolated struct PDFDrawing: Codable, Equatable, Identifiable, Sendable {
-    enum Kind: String, Codable {
+    enum Kind: String, Codable, CaseIterable {
         case pen, highlighter, line, arrow, rectangle, ellipse, diamond, text, note, signature
 
         var hasEndpoints: Bool { self == .line || self == .arrow }

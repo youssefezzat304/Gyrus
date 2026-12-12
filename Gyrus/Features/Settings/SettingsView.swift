@@ -181,17 +181,10 @@ struct SettingsView: View {
                                     let active = Set(RecoveryLifecycle.windows.values.flatMap { $0.1 }.compactMap { $0.recovery?.id })
                                     let records = try await Task.detached { try RecoveryStore.shared.records() }.value
                                     let journal = HistoryJournal.shared
-                                    for var record in records where !active.contains(record.id) && !record.needsRecovery && record.discardedAt == nil {
-                                        record.discardedAt = Date()
-                                        try await journal.save(record)
+                                    for record in records where !active.contains(record.id) && !record.needsRecovery && record.discardedAt == nil {
                                         await journal.close(record.id)
                                         let id = record.id
-                                        try await Task.detached {
-                                            let root = RecoveryStore.shared.root
-                                            let trash = root.appendingPathComponent("Trash")
-                                            try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
-                                            try FileManager.default.moveItem(at: root.appendingPathComponent(id.uuidString), to: trash.appendingPathComponent(id.uuidString))
-                                        }.value
+                                        try await Task.detached { try RecoveryStore.shared.moveToTrash(id) }.value
                                     }
                                 } catch { capacityError = error.localizedDescription }
                             }

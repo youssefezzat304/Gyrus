@@ -20,19 +20,26 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
             queue.async { autoreleasepool { continuation.resume(with: Result { try body(self) }) } }
         }
     }
-    func boundary(_ name: String) throws { try fault?(name) }
     private func sql(_ db: OpaquePointer, _ text: String) throws {
         guard sqlite3_exec(db, text, nil, nil, nil) == SQLITE_OK else { throw HistoryFailure.storage(String(cString: sqlite3_errmsg(db))) }
     }
+    private func folder(for id: UUID) -> URL {
+        let trash = root.appendingPathComponent("Trash/" + id.uuidString)
+        return FileManager.default.fileExists(atPath: trash.path) ? trash : root.appendingPathComponent(id.uuidString)
+    }
+
     private func connection(_ id: UUID) throws -> OpaquePointer {
         if let db = connections[id] { return db }
-        let trash = root.appendingPathComponent("Trash/" + id.uuidString)
-        let folder = FileManager.default.fileExists(atPath: trash.path) ? trash : root.appendingPathComponent(id.uuidString)
+        let folder = folder(for: id)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var handle: OpaquePointer?
-        guard sqlite3_open(folder.appendingPathComponent("session.sqlite").path, &handle) == SQLITE_OK, let db = handle else { throw HistoryFailure.invalid }
+        guard sqlite3_open(folder.appendingPathComponent("session-v3.sqlite").path, &handle) == SQLITE_OK, let db = handle else {
+            if let handle { sqlite3_close(handle) }
+            throw HistoryFailure.storage("Cannot open the recovery journal.")
+        }
         do {
-            try sql(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS journal_meta(id INTEGER PRIMARY KEY,payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS journal_assets(id TEXT PRIMARY KEY,payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS journal_entries(id TEXT PRIMARY KEY,ordinal INTEGER NOT NULL,payload BLOB NOT NULL);")
+            try sql(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA user_version=3; CREATE TABLE IF NOT EXISTS journal_meta(id INTEGER PRIMARY KEY,payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS journal_head(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL,payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS journal_assets(id TEXT PRIMARY KEY,payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS journal_entries(id TEXT PRIMARY KEY,ordinal INTEGER NOT NULL,payload BLOB NOT NULL);")
+            sqlite3_busy_timeout(db, 1000)
             connections[id] = db
             return db
         } catch { sqlite3_close(db); throw error }
@@ -43,15 +50,23 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(statement) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         var index: Int32 = 1
-        if let key { sqlite3_bind_text(statement, index, key, -1, transient); index += 1 }
-        if let ordinal { sqlite3_bind_int64(statement, index, Int64(ordinal)); index += 1 }
+        if let key {
+            guard sqlite3_bind_text(statement, index, key, -1, transient) == SQLITE_OK else { throw HistoryFailure.invalid }
+            index += 1
+        }
+        if let ordinal {
+            guard sqlite3_bind_int64(statement, index, Int64(ordinal)) == SQLITE_OK else { throw HistoryFailure.invalid }
+            index += 1
+        }
         let status = data.withUnsafeBytes { bytes in
-            sqlite3_bind_blob64(statement, index, bytes.baseAddress, UInt64(bytes.count), transient)
+            let bind = data.isEmpty ? sqlite3_bind_zeroblob(statement, index, 0)
+                : sqlite3_bind_blob64(statement, index, bytes.baseAddress, UInt64(bytes.count), transient)
+            guard bind == SQLITE_OK else { return bind }
             return sqlite3_step(statement)
         }
         guard status == SQLITE_DONE else { throw HistoryFailure.storage(String(cString: sqlite3_errmsg(db))) }
     }
-    private func archive(_ snapshot: AnnotationSnapshot?, db: OpaquePointer, referenced: inout Set<String>, available: inout Set<String>) throws -> AnnotationSnapshot? {
+    private func archive(_ snapshot: AnnotationSnapshot?, artifacts: RecoveryArtifacts, newAssets: inout [String: Data], referenced: inout Set<String>, available: inout Set<String>) throws -> AnnotationSnapshot? {
         guard let snapshot else { return nil }
         switch snapshot {
         case .drawing(var drawing):
@@ -59,7 +74,7 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
             let key = "asset-" + ImageDocumentIO.digest(png)
             referenced.insert(key)
             if !available.contains(key) {
-                try put(db, "INSERT OR IGNORE INTO journal_assets(id,payload) VALUES(?,?)", data: png, key: key)
+                newAssets[key] = try artifacts.publish(png, fingerprint: String(key.dropFirst(6)))
                 available.insert(key)
             }
             drawing.signaturePNG = nil
@@ -68,7 +83,7 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
             let key = "asset-" + ImageDocumentIO.digest(bytes)
             referenced.insert(key)
             if !available.contains(key) {
-                try put(db, "INSERT OR IGNORE INTO journal_assets(id,payload) VALUES(?,?)", data: bytes, key: key)
+                newAssets[key] = try artifacts.publish(bytes, fingerprint: String(key.dropFirst(6)))
                 available.insert(key)
             }
             return .nativeResource(key)
@@ -81,13 +96,53 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
     }
     @discardableResult
     func store(_ record: RecoveryRecord, destructive: Bool) throws -> Int {
+        let artifacts = RecoveryArtifacts(folder: folder(for: record.id))
+        return try artifacts.withAccess { try store(record, destructive: destructive, artifacts: artifacts) }
+    }
+
+    private func store(_ record: RecoveryRecord, destructive: Bool, artifacts: RecoveryArtifacts) throws -> Int {
         let span = HistoryInstrumentation.begin("JournalCommit")
         defer { HistoryInstrumentation.end("JournalCommit", span) }
         try fault?("beforeTransaction")
         let db = try connection(record.id)
-        if let latest = revisions[record.id], latest > (record.journalRevision ?? 0) { return latest }
+        let revision = record.journalRevision ?? 0
+        guard revision >= 0 else { throw HistoryFailure.invalid }
         let entries = (record.history.retired ?? []) + record.history.entries
         let ids = Set(entries.map(\.id))
+        guard ids.count == entries.count, record.history.cursor >= 0, record.history.cursor <= record.history.entries.count else {
+            throw HistoryFailure.invalid
+        }
+        var metadata = record
+        metadata.history.checkpointData = nil
+        metadata.version = 3
+        metadata.history.baseline = Data()
+        metadata.history.sourceBaseline = nil
+        metadata.history.retired = []
+        metadata.history.entries = []
+        metadata.imageSource = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let meta = try encoder.encode(metadata)
+        var signature = meta
+        signature.append(try encoder.encode(entries.map(\.id)))
+        signature.append(try encoder.encode(record.history.retired?.count ?? 0))
+        let seal = Data(ImageDocumentIO.digest(signature).utf8)
+        if let latestBytes = try Self.blobRows(db, "SELECT revision FROM journal_head WHERE id=1").first,
+           let latest = Int(String(decoding: latestBytes, as: UTF8.self)) {
+            guard revision >= latest else { throw HistoryFailure.storage("Rejected an older recovery revision.") }
+            if revision == latest {
+                guard try Self.blobRows(db, "SELECT payload FROM journal_head WHERE id=1").first == seal else {
+                    throw HistoryFailure.storage("Conflicting recovery updates used the same revision.")
+                }
+                return revision
+            }
+            if let cached = revisions[record.id], cached != latest {
+                knownEntries.removeValue(forKey: record.id)
+                knownAssets.removeValue(forKey: record.id)
+                baselineIDs.removeValue(forKey: record.id)
+                checkpoints.removeValue(forKey: record.id)
+            }
+        }
         if knownEntries[record.id] == nil {
             var query: OpaquePointer?
             guard sqlite3_prepare_v2(db, "SELECT id FROM journal_entries", -1, &query, nil) == SQLITE_OK else { throw HistoryFailure.invalid }
@@ -111,32 +166,48 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
         var available = knownAssets[record.id] ?? []
         let previous = knownEntries[record.id] ?? []
         let replace = destructive || !previous.isSubset(of: ids) || (record.history.baselineID != nil && baselineIDs[record.id] != record.history.baselineID)
+        let initial = !initialized.contains(record.id)
+        let baseline = initial || replace ? try artifacts.publish(record.history.baseline) : nil
+        let immutableSource: Data?
+        if initial, let baseline {
+            if let source = record.history.sourceBaseline, source != record.history.baseline {
+                immutableSource = try artifacts.publish(source)
+            } else { immutableSource = baseline }
+        } else { immutableSource = nil }
+        let image = initial ? try record.imageSource.map { try artifacts.publish($0) } : nil
+        let checkpoint = checkpoints[record.id] != record.history.checkpointState
+            ? try record.history.checkpointData.map { try artifacts.publish($0) } : nil
+        var referenced = Set<String>()
+        var newAssets: [String: Data] = [:]
+        var payloads: [(UUID, Int, Data)] = []
+        for (index, original) in entries.enumerated() where replace || !previous.contains(original.id) {
+            var entry = original
+            if var operation = entry.operation {
+                operation.changes = try operation.changes.map { change in
+                    .init(page: change.page, id: change.id,
+                        before: try archive(change.before, artifacts: artifacts, newAssets: &newAssets, referenced: &referenced, available: &available),
+                        after: try archive(change.after, artifacts: artifacts, newAssets: &newAssets, referenced: &referenced, available: &available),
+                        beforeIndex: change.beforeIndex, afterIndex: change.afterIndex)
+                }
+                entry.operation = operation
+            }
+            payloads.append((entry.id, index, try encoder.encode(entry)))
+        }
+        try fault?("afterArtifactPublication")
         try sql(db, "BEGIN IMMEDIATE")
         do {
-            if !initialized.contains(record.id) {
-                try put(db, "INSERT OR IGNORE INTO journal_assets(id,payload) VALUES(?,?)", data: record.history.baseline, key: "baseline")
-                try put(db, "INSERT OR IGNORE INTO journal_assets(id,payload) VALUES(?,?)", data: record.history.sourceBaseline ?? record.history.baseline, key: "source")
-                if let source = record.imageSource { try put(db, "INSERT OR IGNORE INTO journal_assets(id,payload) VALUES(?,?)", data: source, key: "image") }
+            if replace { try sql(db, "DELETE FROM journal_entries") }
+            if let baseline {
+                let mode = replace ? "REPLACE" : "IGNORE"
+                try put(db, "INSERT OR " + mode + " INTO journal_assets(id,payload) VALUES(?,?)", data: baseline, key: "baseline")
             }
-            if replace {
-                try sql(db, "DELETE FROM journal_entries; DELETE FROM journal_meta;")
-                try put(db, "INSERT OR REPLACE INTO journal_assets(id,payload) VALUES(?,?)", data: record.history.baseline, key: "baseline")
-                // No legacy fallback is allowed to resurrect a confirmed deleted branch.
-                try sql(db, "CREATE TABLE IF NOT EXISTS recovery(id INTEGER PRIMARY KEY,payload BLOB NOT NULL); DELETE FROM recovery;")
+            if let immutableSource { try put(db, "INSERT OR IGNORE INTO journal_assets(id,payload) VALUES(?,?)", data: immutableSource, key: "source") }
+            if let image { try put(db, "INSERT OR IGNORE INTO journal_assets(id,payload) VALUES(?,?)", data: image, key: "image") }
+            for (key, bytes) in newAssets {
+                try put(db, "INSERT OR IGNORE INTO journal_assets(id,payload) VALUES(?,?)", data: bytes, key: key)
             }
-            var referenced = Set<String>()
-            for (index, original) in entries.enumerated() where replace || !previous.contains(original.id) {
-                var entry = original
-                if var operation = entry.operation {
-                    operation.changes = try operation.changes.map { change in
-                        .init(page: change.page, id: change.id,
-                              before: try archive(change.before, db: db, referenced: &referenced, available: &available),
-                              after: try archive(change.after, db: db, referenced: &referenced, available: &available),
-                              beforeIndex: change.beforeIndex, afterIndex: change.afterIndex)
-                    }
-                    entry.operation = operation
-                }
-                try put(db, "INSERT OR REPLACE INTO journal_entries(id,ordinal,payload) VALUES(?,?,?)", data: JSONEncoder().encode(entry), key: entry.id.uuidString, ordinal: index)
+            for (id, index, bytes) in payloads {
+                try put(db, "INSERT OR REPLACE INTO journal_entries(id,ordinal,payload) VALUES(?,?,?)", data: bytes, key: id.uuidString, ordinal: index)
             }
             if replace {
                 var query: OpaquePointer?
@@ -158,70 +229,111 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
                     available.remove(name)
                 }
             }
-            if let data = record.history.checkpointData, let state = record.history.checkpointState, checkpoints[record.id] != state {
-                try put(db, "INSERT OR REPLACE INTO journal_assets(id,payload) VALUES(?,?)", data: data, key: "checkpoint")
-            } else if replace && record.history.checkpointState == nil { try sql(db, "DELETE FROM journal_assets WHERE id='checkpoint'") }
-            var metadata = record
-            metadata.history.checkpointData = nil
-            metadata.version = 2
-            metadata.history.baseline = Data()
-            metadata.history.sourceBaseline = nil
-            metadata.history.retired = []
-            metadata.history.entries = []
-            metadata.imageSource = nil
+            if let checkpoint {
+                try put(db, "INSERT OR REPLACE INTO journal_assets(id,payload) VALUES(?,?)", data: checkpoint, key: "checkpoint")
+            } else if record.history.checkpointState == nil && (initial || checkpoints[record.id] != nil) { try sql(db, "DELETE FROM journal_assets WHERE id='checkpoint'") }
             // Retired operations precede the visible timeline; keep its boundary independently.
             let floor = record.history.retired?.count ?? 0
             try put(db, "INSERT OR REPLACE INTO journal_assets(id,payload) VALUES(?,?)", data: JSONEncoder().encode(floor), key: "floor")
-            try put(db, "INSERT OR REPLACE INTO journal_meta(id,payload) VALUES(1,?)", data: JSONEncoder().encode(metadata))
-            // The converted operation stream is verified before it reaches this store.
-            // Its first commit switches readers to v2 and removes the obsolete v1 payload atomically.
-            if !initialized.contains(record.id) {
-                try sql(db, "CREATE TABLE IF NOT EXISTS recovery(id INTEGER PRIMARY KEY,payload BLOB NOT NULL); DELETE FROM recovery;")
-            }
+            try put(db, "INSERT OR REPLACE INTO journal_meta(id,payload) VALUES(1,?)", data: meta)
+            try put(db, "INSERT OR REPLACE INTO journal_head(id,revision,payload) VALUES(1,?,?)", data: seal, ordinal: revision)
             try fault?("beforeCommit")
             try sql(db, "COMMIT")
-            try fault?("afterCommit")
             initialized.insert(record.id)
             baselineIDs[record.id] = record.history.baselineID
-            revisions[record.id] = record.journalRevision ?? 0
+            revisions[record.id] = revision
             checkpoints[record.id] = record.history.checkpointState
             knownEntries[record.id] = ids
             knownAssets[record.id] = available
-            return record.journalRevision ?? 0
+            try fault?("afterCommit")
+            for ledger in FileCommitLedger.read(root: root, session: record.id)
+                where ledger.fingerprint == record.sourceDigest && ledger.state == record.history.savedDigest && ledger.target.url == record.file.url {
+                try? FileManager.default.removeItem(at: ledger.location(root: root, session: record.id))
+            }
+            if initial || replace || checkpoint != nil {
+                try? artifacts.prune(keeping: Self.blobRows(db, "SELECT payload FROM journal_assets WHERE id!='floor'"))
+            }
+            return revision
         } catch { try? sql(db, "ROLLBACK"); throw error }
     }
-    static func readV2(_ folder: URL, metadataOnly: Bool = false) throws -> RecoveryRecord? {
+
+    private static func blobRows(_ db: OpaquePointer, _ query: String) throws -> [Data] {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else {
+            throw HistoryFailure.storage(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(statement) }
+        var result: [Data] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_DONE: return result
+            case SQLITE_ROW:
+                if let bytes = sqlite3_column_blob(statement, 0) {
+                    result.append(Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0))))
+                } else { result.append(Data()) }
+            default: throw HistoryFailure.storage(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+    }
+
+    static func readJournal(_ folder: URL, version: Int, metadataOnly: Bool = false) throws -> RecoveryRecord? {
+        if version == 3 && !metadataOnly {
+            let artifacts = RecoveryArtifacts(folder: folder)
+            return try artifacts.withAccess { try readJournalUnlocked(folder, version: version, metadataOnly: false) }
+        }
+        return try readJournalUnlocked(folder, version: version, metadataOnly: metadataOnly)
+    }
+
+    private static func readJournalUnlocked(_ folder: URL, version: Int, metadataOnly: Bool) throws -> RecoveryRecord? {
+        let url = folder.appendingPathComponent(version == 3 ? "session-v3.sqlite" : "session.sqlite")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         var handle: OpaquePointer?
-        guard sqlite3_open_v2(folder.appendingPathComponent("session.sqlite").path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db = handle else {
-            if let handle { sqlite3_close(handle) }; return nil
+        guard sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db = handle else {
+            if let handle { sqlite3_close(handle) }
+            throw HistoryFailure.storage("Cannot read the recovery journal.")
         }
         defer { sqlite3_close(db) }
         guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { throw HistoryFailure.invalid }
         defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
-        func values(_ query: String) -> [Data] {
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return [] }
-            defer { sqlite3_finalize(statement) }
-            var result: [Data] = []
-            while sqlite3_step(statement) == SQLITE_ROW {
-                if let bytes = sqlite3_column_blob(statement, 0) { result.append(Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))) }
-            }
-            return result
+        func values(_ query: String) throws -> [Data] {
+            try blobRows(db, query)
         }
-        guard let bytes = values("SELECT payload FROM journal_meta WHERE id=1").first else { return nil }
+        func hasTable(_ name: String) throws -> Bool {
+            try !values("SELECT name FROM sqlite_master WHERE type='table' AND name='" + name + "'").isEmpty
+        }
+        guard try hasTable("journal_meta"), let bytes = try values("SELECT payload FROM journal_meta WHERE id=1").first else { return nil }
         var record = try JSONDecoder().decode(RecoveryRecord.self, from: bytes)
+        guard record.version == version, (record.journalRevision ?? 0) >= 0 else { throw HistoryFailure.invalid }
+        let root = folder.deletingLastPathComponent().lastPathComponent == "Trash"
+            ? folder.deletingLastPathComponent().deletingLastPathComponent() : folder.deletingLastPathComponent()
+        var reconciledState: String?
+        if record.discardedAt == nil {
+            for ledger in FileCommitLedger.read(root: root, session: record.id) {
+                if reconcile(&record, receipt: ledger) { reconciledState = ledger.state; break }
+            }
+        }
         if metadataOnly { return record }
-        guard record.version == 2, let baseline = values("SELECT payload FROM journal_assets WHERE id='baseline'").first else { throw HistoryFailure.invalid }
+        let artifacts = RecoveryArtifacts(folder: folder)
+        func asset(_ id: String) throws -> Data? {
+            guard let raw = try values("SELECT payload FROM journal_assets WHERE id='" + id + "'").first else { return nil }
+            return try version == 3 ? artifacts.read(raw) : raw
+        }
+        guard let baseline = try asset("baseline") else { throw HistoryFailure.invalid }
         record.history.baseline = baseline
-        if record.history.checkpointState != nil { record.history.checkpointData = values("SELECT payload FROM journal_assets WHERE id='checkpoint'").first }
-        record.history.sourceBaseline = values("SELECT payload FROM journal_assets WHERE id='source'").first
-        record.imageSource = values("SELECT payload FROM journal_assets WHERE id='image'").first
+        if record.history.checkpointState != nil {
+            guard let checkpoint = try asset("checkpoint") else { throw HistoryFailure.invalid }
+            record.history.checkpointData = checkpoint
+        }
+        record.history.sourceBaseline = try asset("source")
+        record.imageSource = try asset("image")
+        if version == 3 && record.history.sourceBaseline == nil { throw HistoryFailure.invalid }
+        if record.imageMetadata != nil && record.imageSource == nil { throw HistoryFailure.invalid }
         var assets: [String: Data] = [:]
         func resource(_ key: String) throws -> Data {
             if let data = assets[key] { return data }
             // Keys are generated from SHA-256, never supplied by a SQL interpolation caller.
             guard key.hasPrefix("asset-"), key.dropFirst(6).allSatisfy({ $0.isHexDigit }),
-                  let data = values("SELECT payload FROM journal_assets WHERE id='" + key + "'").first else { throw HistoryFailure.invalid }
+                  let data = try asset(key) else { throw HistoryFailure.invalid }
             assets[key] = data
             return data
         }
@@ -244,7 +356,7 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
         guard floor >= 0, floor <= entries.count, record.history.cursor >= 0, record.history.cursor <= entries.count - floor else { throw HistoryFailure.invalid }
         record.history.retired = Array(entries.prefix(floor))
         record.history.entries = Array(entries.dropFirst(floor))
-        if let bytes = values("SELECT payload FROM journal_save WHERE id=1").first,
+        if version == 2, try hasTable("journal_save"), let bytes = try values("SELECT payload FROM journal_save WHERE id=1").first,
            let intent = try? JSONDecoder().decode([String: String].self, from: bytes),
            let path = intent["url"], let digest = intent["digest"], let state = intent["state"],
            let data = try? Data(contentsOf: URL(fileURLWithPath: path)), ImageDocumentIO.digest(data) == digest {
@@ -253,6 +365,9 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
             let destination = URL(fileURLWithPath: path)
             record.file = RecentDocument(url: destination.lastPathComponent == "annotations.pdf" ? destination.deletingLastPathComponent() : destination)
             record.needsRecovery = record.history.currentDigest != state || record.draftDrawing != nil || !record.commentDraft.isEmpty
+        }
+        if let reconciledState {
+            record.needsRecovery = record.history.currentDigest != reconciledState || record.draftDrawing != nil || !record.commentDraft.isEmpty
         }
         return record
     }
@@ -276,15 +391,22 @@ nonisolated final class JournalDatabase: @unchecked Sendable {
         throw HistoryFailure.invalid
     }
     deinit { for db in connections.values { sqlite3_close(db) } }
-    func intent(_ id: UUID, url: URL, digest: String, state: String) throws {
-        let db = try connection(id)
-        try sql(db, "CREATE TABLE IF NOT EXISTS journal_save(id INTEGER PRIMARY KEY,payload BLOB NOT NULL)")
-        let data = try JSONEncoder().encode(["url": url.path, "digest": digest, "state": state])
-        try put(db, "INSERT OR REPLACE INTO journal_save(id,payload) VALUES(1,?)", data: data)
+    private static func reconcile(_ record: inout RecoveryRecord, receipt: FileCommitLedger) -> Bool {
+        guard receipt.revision >= (record.fileCommitRevision ?? 0), let url = try? receipt.target.resolveURL() else { return false }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let payload = ImageDocumentIO.isPackage(url) ? url.appendingPathComponent("annotations.pdf") : url
+        guard let data = try? Data(contentsOf: payload, options: .mappedIfSafe), ImageDocumentIO.digest(data) == receipt.fingerprint else { return false }
+        record.sourceDigest = receipt.fingerprint
+        record.fileCommitRevision = receipt.revision
+        record.history.savedDigest = receipt.state
+        record.file = receipt.target
+        if record.history.cursor == 0 {
+            record.needsRecovery = record.history.currentDigest != receipt.state || record.draftDrawing != nil || !record.commentDraft.isEmpty
+        }
+        return true
     }
-    func recordIntent(_ id: UUID, url: URL, digest: String, state: String) throws {
-        try queue.sync { try intent(id, url: url, digest: digest, state: state) }
-    }
+
     func close(_ id: UUID) {
         if let db = connections.removeValue(forKey: id) { sqlite3_close(db) }
         knownEntries.removeValue(forKey: id); knownAssets.removeValue(forKey: id); initialized.remove(id)
@@ -301,14 +423,20 @@ nonisolated struct HistoryAcknowledgement: Sendable {
 actor HistoryJournal {
     static let shared = HistoryJournal(root: RecoveryStore.shared.root)
     private let database: JournalDatabase
-    private let pdfWorker: JournalDatabase
-    init(root: URL, fault: (@Sendable (String) throws -> Void)? = nil) { database = JournalDatabase(root: root, fault: fault); pdfWorker = JournalDatabase(root: root, fault: fault) }
+    nonisolated let saveService: SaveService
+    private let fault: (@Sendable (String) throws -> Void)?
+
+    init(root: URL, fault: (@Sendable (String) throws -> Void)? = nil) {
+        database = JournalDatabase(root: root, fault: fault)
+        saveService = SaveService(root: root, fault: fault)
+        self.fault = fault
+    }
     @discardableResult
     func save(_ record: RecoveryRecord, destructive: Bool = false, generation: UUID? = nil) async throws -> HistoryAcknowledgement {
         var value = record
         if value.version == 1 {
             value.sourceDigest = value.sourceDigest ?? value.history.savedDigest
-            value.history = try await pdfWorker.run { _ in try HistoryCodec.migrate(record.history) }
+            value.history = try await PDFEngine.run(.migration) { try HistoryCodec.migrate(record.history) }
             value.version = 2
         }
         let snapshot = value
@@ -320,58 +448,31 @@ actor HistoryJournal {
         let loaded = try await database.run { _ -> RecoveryRecord? in
             let store = RecoveryStore(root: root)
             let records = try store.records(metadataOnly: true)
-            guard let summary = records.first(where: { $0.discardedAt == nil && ImageDocumentIO.sameFile($0.file.url, file) }),
-                  let record = try store.record(summary.id), !record.needsRecovery else { return nil }
-            return record
+            for summary in records.sorted(by: { $0.updatedAt > $1.updatedAt }) where summary.discardedAt == nil && summary.standaloneSnapshotURL == nil && ImageDocumentIO.sameFile(summary.file.url, file) {
+                if let record = try? store.record(summary.id), !record.needsRecovery { return record }
+            }
+            return nil
         }
         guard var record = loaded else { return nil }
         if record.version == 1 {
             record.sourceDigest = record.sourceDigest ?? record.history.savedDigest
             let legacy = record.history
-            record.history = try await pdfWorker.run { _ in try HistoryCodec.migrate(legacy) }
+            record.history = try await PDFEngine.run(.migration) { try HistoryCodec.migrate(legacy) }
             record.version = 2
         }
         return record
     }
     func materialize(_ history: DocumentHistory) async throws -> Data {
-        try await pdfWorker.run { worker in
-            try worker.boundary("beforeMaterialize")
+        let fault = self.fault
+        return try await PDFEngine.run(.maintenance) {
+            try fault?("beforeMaterialize")
             return try HistoryCodec.materialize(history)
         }
     }
-    func writeSource(record: RecoveryRecord, target: URL, expected: Data?, comments: CommentState,
-                     commentURL: URL, image: ImageDocumentIO.Payload?, requiresIntent: Bool = true) async throws -> Data {
-        let store = database
-        return try await pdfWorker.run { worker in
-            try worker.boundary("beforeSourceWrite")
-            let document = try HistoryCodec.render(record.history)
-            return try SourceWriteCoordinator.withAccess(target) {
-                let access = target.startAccessingSecurityScopedResource()
-                defer { if access { target.stopAccessingSecurityScopedResource() } }
-                let destination = image == nil ? target : target.appendingPathComponent("annotations.pdf")
-                if let expected {
-                    let actual = try Data(contentsOf: destination)
-                    guard SourceWriteCoordinator.accepts(actual, expected: expected, at: destination) else { throw CocoaError(.fileWriteFileExists) }
-                }
-                let latest = requiresIntent ? (try? Data(contentsOf: commentURL)).flatMap { try? JSONDecoder().decode(CommentState.self, from: $0) } ?? comments : comments
-                CommentIO.apply(latest.comments, to: document)
-                let data = try HistoryCodec.encode(document)
-                let digest = ImageDocumentIO.digest(data)
-                if requiresIntent {
-                    try store.recordIntent(record.id, url: destination, digest: digest, state: record.history.currentDigest ?? record.history.savedDigest)
-                }
-                if let image {
-                    try ImageDocumentIO.writePackage(.init(source: image.source, pdf: data, metadata: image.metadata), to: target)
-                } else { try data.write(to: target, options: .atomic) }
-                SourceWriteCoordinator.didWrite(data, to: destination, digest: digest)
-                return data
-            }
-        }
-    }
     func export(_ history: DocumentHistory, comments: CommentState, to url: URL, asPDF: Bool) async throws {
-        try await pdfWorker.run { _ in
+        try await PDFEngine.run(.interactive) {
             let document = try HistoryCodec.render(history)
-            CommentIO.apply(comments.comments, to: document)
+            CommentIO.apply(comments, to: document)
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             let output: Data

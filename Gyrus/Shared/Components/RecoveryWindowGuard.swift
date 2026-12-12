@@ -72,7 +72,9 @@ final class RecoveryLifecycle: NSObject, NSApplicationDelegate {
         for document in documents {
             await document.waitForHistory()
             if Task.isCancelled { return false }
-            if document.hasChanges || document.hasUnsubmittedComment {
+            let restriction = document.beginClosing()
+            defer { document.endClosing(restriction) }
+            if document.hasSaveableChanges || document.hasUnsubmittedComment {
                 let alert = NSAlert()
                 alert.messageText = "Save changes to “\(document.filename)”?"
                 alert.informativeText = "Discarded work stays in Recovery Trash for 7 days."
@@ -81,7 +83,6 @@ final class RecoveryLifecycle: NSObject, NSApplicationDelegate {
                 alert.addButton(withTitle: "Cancel")
                 switch alert.runModal() {
                 case .alertFirstButtonReturn:
-                    guard document.commitPendingDrafts() else { return false }
                     let saving = BackgroundActivityRegistry.shared.begin("Finishing saves", document: document.id, blocksEditing: true, priority: 4, cancel: cancel)
                     defer { BackgroundActivityRegistry.shared.end(saving) }
                     do {

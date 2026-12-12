@@ -8,40 +8,69 @@ import SwiftUI
     @ObservationIgnored private var journal: HistoryJournal!
     @ObservationIgnored private var historyLoadTask: Task<Void, Never>?
     @ObservationIgnored private var journalTail: Task<Void, Never>?
+    @ObservationIgnored private var historyBarriers: [UUID: (Int, CheckedContinuation<Void, Error>)] = [:]
     @ObservationIgnored private var historyControlTask: Task<Void, Never>?
     @ObservationIgnored private var commentActivity: UUID?
     @ObservationIgnored private var checkpointTask: Task<Void, Never>?
+    @ObservationIgnored private var snapshotTask: Task<Void, Never>?
+    private var snapshotPending = false
+    private var snapshotSuspended = false
     @ObservationIgnored private var historySource: PDFDocument!
     private var nextJournalRevision = 0
+    private var recoverySessionID = UUID()
     private var historyGeneration = UUID()
     private var checkpointGeneration = UUID()
     private var sourceSaveInFlight = false
-    @ObservationIgnored private var deferredHistoryMetadata: RecoveryRecord?
+    @ObservationIgnored private var ordinarySave: Task<Void, Error>?
+    @ObservationIgnored private var pendingOrdinarySave: Task<Void, Error>?
+    @ObservationIgnored private var pendingJournalSnapshot: RecoveryRecord?
+    private var durableJournalRevision = 0
     private var pendingHistoryWrites = 0
     private var pendingHistoryBytes = 0
+    private let historyAdmission = HistoryAdmission()
     private var checkpointRunning = false
     private var checkpointNeeded = false
+    private var checkpointRequestedAt: ContinuousClock.Instant?
     private var editsSinceCheckpoint = 0
     private var bytesSinceCheckpoint = 0
     private var historyLoading = true
     private var historyLoadFailed = false
     private var backlogActivity: UUID?
-    var editingBlocked: Bool { historyLoading || historyLoadFailed || journalFailure != nil || pendingHistoryWrites >= 1024 || pendingHistoryBytes >= 64 * 1024 * 1024 || BackgroundActivityRegistry.shared.blocksEditing(id) }
+    private var mutationRestrictions: Set<UUID> = []
+    private var storageBackpressured: Bool { pendingHistoryWrites >= 1024 || pendingHistoryBytes >= 64 * 1024 * 1024 }
+    private var transitioning: Bool { historyLoading || !mutationRestrictions.isEmpty }
+    var editingBlocked: Bool { transitioning || storageBackpressured }
+
+    private func restrictMutations() -> UUID {
+        let token = UUID()
+        mutationRestrictions.insert(token)
+        return token
+    }
+
+    func beginClosing() -> UUID {
+        if !editingBlocked { finishDrawingText() }
+        return restrictMutations()
+    }
+
+    func endClosing(_ restriction: UUID) { mutationRestrictions.remove(restriction) }
 
     @ObservationIgnored private var commentWriter: CommentAutosave!
     private var commentState = CommentState(comments: [], draft: nil)
     private var commentGeneration = 0
     private var commentRevision = 0
     private var commentCompletedRevision = 0
-    private var commentMaterializationRevision = 0
-    private var commentWriteInFlight = false
+    private var commentContentRevision = 0
+    private var savedCommentRevision = 0
+    private var sourceFingerprint: String?
+    var saveWarning: String?
+    var hasSaveableChanges: Bool { hasChanges || commentContentRevision != savedCommentRevision }
     @ObservationIgnored private var commentGroups: [String: [PDFAnnotation]] = [:]
     var commentSaveError: String?
     var commentSaveStatus: String {
         if let commentSaveError { return commentSaveError }
-        if commentWriteInFlight || commentCompletedRevision < commentRevision { return "Saving comments…" }
+        if commentCompletedRevision < commentRevision { return "Saving comments…" }
         if commentState.draft != nil { return "Draft saved" }
-        return needsImageSaveLocation || requiresRecoverySaveAs ? "Saved locally — Save As to export" : "Comments saved"
+        return commentContentRevision == savedCommentRevision ? "Comments saved" : "Comments saved locally"
     }
 
     var isPreview = false
@@ -67,7 +96,7 @@ import SwiftUI
     @ObservationIgnored private var observedDiskVersion: FileVersion?
     private var deferredDiskVersion: FileVersion?
     var hasDeferredDiskRefresh: Bool {
-        deferredDiskVersion != nil && (hasChanges || hasUnsubmittedComment)
+        deferredDiskVersion != nil && (hasSaveableChanges || hasUnsubmittedComment)
     }
     @ObservationIgnored private var unlockPassword: String?
     var recoveryDiscarded = false
@@ -77,10 +106,11 @@ import SwiftUI
             commentGeneration += 1
             commentWriter = CommentAutosave(root: recoveryStore.root,
                 file: recentFile.url.appendingPathExtension("recovered-" + id.uuidString))
-            enqueueComments(materialize: false)
+            enqueueComments()
         }
     }
-    var recovery: RecoveryRecord?
+    private(set) var recovery: RecoveryRecord?
+    var recoveryIdentity: UUID { recovery?.id ?? recoverySessionID }
     var recoveryError: String?
     private var journalFailure: String?
     var showsHistoryBranchWarning = false
@@ -100,12 +130,13 @@ import SwiftUI
     var filename: String { imagePayload?.metadata.filename ?? recentFile.filename }
     var canEdit: Bool { !editingBlocked && document.allowsDocumentChanges && !document.isEncrypted }
     var canAnnotate: Bool { !editingBlocked && document.allowsCommenting && !document.isEncrypted }
+    var canEditComments: Bool { !historyLoading && mutationRestrictions.isEmpty && document.allowsCommenting && !document.isEncrypted }
     var hasChanges: Bool {
         (recovery.map { $0.history.currentDigest != $0.history.savedDigest } ?? (undoStack.last?.id != savedEditID)) || workspace.drawing.textEdit.map {
             $0.isNew || workspace.drawing.textDraft != $0.drawing.text
         } == true
     }
-    private var canMoveHistory: Bool { !editingBlocked && pendingHistoryEdit == nil && !hasUnsubmittedComment && workspace.drawing.textEdit == nil }
+    var canMoveHistory: Bool { !transitioning && pendingHistoryEdit == nil && !hasUnsubmittedComment && workspace.drawing.textEdit == nil }
     var canUndo: Bool { canMoveHistory && (recovery.map { $0.history.cursor > 0 } ?? !undoStack.isEmpty) }
     var canRedo: Bool { canMoveHistory && (recovery.map { $0.history.cursor < $0.history.entries.count } ?? !redoStack.isEmpty) }
 
@@ -128,34 +159,49 @@ import SwiftUI
         HistoryCodec.tag(document)
         historySource = PDFDocument(data: data)
         if let historySource { HistoryCodec.tag(historySource) }
-        journal = historyJournal ?? (recoveryStore.root == RecoveryStore.shared.root ? .shared : HistoryJournal(root: recoveryStore.root))
+        journal = historyJournal ?? HistoryJournal(root: recoveryStore.root)
         BackgroundActivityRegistry.shared.name(document: id, filename: filename)
         let token = BackgroundActivityRegistry.shared.begin("Converting history", document: id, blocksEditing: true)
         historyLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.historyLoading = false; BackgroundActivityRegistry.shared.end(token) }
+            let writer = self.commentWriter!
+            let generation = self.commentGeneration
+            let fingerprint = await Task.detached { ImageDocumentIO.digest(data) }.value
+            self.sourceFingerprint = fingerprint
+            let root = self.recoveryStore.root
+            let binding = await Task.detached { writer.binding(root: root, file: packageURL ?? url, fingerprint: fingerprint, data: data) }.value
+            if self.commentGeneration == generation {
+                self.commentWriter = binding.0
+                self.commentSaveError = binding.2
+                if let state = binding.1 {
+                    self.commentState = state
+                    self.commentWriter.restoreArchives(state.pendingArchives)
+                    if state.needsEmbedding == true { self.commentContentRevision = 1 }
+                    CommentIO.apply(state, to: self.document)
+                    self.restoreCommentDraft()
+                    self.annotationRevision += 1
+                }
+            }
+            self.commentState.file = self.recentFile
             do {
                 if let record = try await self.journal.load(packageURL ?? url) {
                     if await self.historyMatchesSource(record, data: data) {
                         guard self.recovery == nil else { return }
                         self.recovery = record
                         self.nextJournalRevision = record.journalRevision ?? 0
+                        self.durableJournalRevision = self.nextJournalRevision
                         self.historySource = PDFDocument(data: record.history.sourceBaseline ?? record.history.baseline)
                         if let source = self.historySource { HistoryCodec.tag(source) }
-                        try await self.journal.save(record)
+                        if record.version < 3 { try await self.journal.save(record) }
                     }
                 }
-            } catch { self.historyLoadFailed = true; self.recoveryError = "History could not be loaded: \(error.localizedDescription)" }
+            } catch {
+                self.historyLoadFailed = true
+                self.journalFailure = error.localizedDescription
+                self.recoveryError = "History could not be loaded: " + error.localizedDescription
+            }
         }
-        do {
-            if let state = try commentWriter.load() {
-                commentState = state
-                CommentIO.apply(state.comments, to: document)
-                collectComments()
-                restoreCommentDraft()
-            } else { collectComments() }
-        } catch { commentSaveError = "Comments could not be loaded: \(error.localizedDescription)" }
-        commentState.file = recentFile
     }
 
     func unlock(with password: String) -> Bool {
@@ -166,7 +212,7 @@ import SwiftUI
     }
 
     func refreshIfChanged() async {
-        guard !commentWriteInFlight, !sourceSaveInFlight, !editingBlocked else { return }
+        guard !sourceSaveInFlight, !editingBlocked else { return }
         let file = recentFile
         let version = try? await Self.readFileVersion(for: file)
         guard !Task.isCancelled, recentFile == file else { return }
@@ -180,7 +226,7 @@ import SwiftUI
         let previousObservation = observedDiskVersion
         observedDiskVersion = version
         guard previousObservation == version,
-              deferredDiskVersion != version || (!hasChanges && !hasUnsubmittedComment) else { return }
+              deferredDiskVersion != version || (!hasSaveableChanges && !hasUnsubmittedComment) else { return }
         do {
             try await refreshFromDisk(expectedVersion: version)
         } catch RefreshError.unsavedChanges {
@@ -197,6 +243,8 @@ import SwiftUI
 
     private func refreshFromDisk(expectedVersion: FileVersion?) async throws {
         guard imagePayload == nil, !sourceSaveInFlight else { return }
+        let restriction = restrictMutations()
+        defer { mutationRestrictions.remove(restriction) }
         let activity = BackgroundActivityRegistry.shared.begin("Refreshing PDFs", document: id, blocksEditing: true, priority: 2)
         defer { BackgroundActivityRegistry.shared.end(activity) }
         try await flushHistory()
@@ -212,7 +260,7 @@ import SwiftUI
             return
         }
 
-        guard !hasChanges, !hasUnsubmittedComment else { throw RefreshError.unsavedChanges }
+        guard !hasSaveableChanges, !hasUnsubmittedComment else { throw RefreshError.unsavedChanges }
         guard let updated = PDFDocument(data: data) else { throw RefreshError.unreadablePDF }
         let password = updated.isEncrypted ? unlockPassword : nil
         let unlockedWithPassword = updated.isLocked && password.map { updated.unlock(withPassword: $0) } == true
@@ -231,10 +279,12 @@ import SwiftUI
         _ = setVectorDisplayedAnnotations([])
         if var previous = recovery {
             previous.needsRecovery = true
+            previous.journalRevision = (previous.journalRevision ?? 0) + 1
             try await journal.save(previous)
         }
         checkpointGeneration = UUID()
         historyGeneration = UUID()
+        recoverySessionID = UUID()
         checkpointTask?.cancel()
         recovery = nil
         undoStack.removeAll()
@@ -258,7 +308,7 @@ import SwiftUI
         commentState = CommentState(comments: [], draft: nil)
         commentGroups = [:]
         collectComments()
-        enqueueComments(materialize: false)
+        enqueueComments()
         annotationRevision += 1
     }
 
@@ -342,7 +392,7 @@ import SwiftUI
 
     @discardableResult
     func addComment(_ contents: String, to selection: PDFSelection) -> PDFAnnotation? {
-        guard capabilities.sourceText, canAnnotate, !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard capabilities.sourceText, canEditComments, !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let commentID = UUID().uuidString
         let added = selectedLines(in: selection).compactMap { page, lines in
             PDFMarkup.makeComment(contents, lines: lines, id: commentID).map { PageAnnotation(page: page, annotation: $0) }
@@ -353,36 +403,37 @@ import SwiftUI
     }
 
     func updateComment(_ annotation: PDFAnnotation, text: String) -> Bool {
-        guard canAnnotate, annotation.page?.document === document,
+        guard canEditComments, annotation.page?.document === document,
               let before = PDFMarkup.commentText(in: annotation) ?? annotation.contents,
               before != text else { return false }
         let name = annotation.value(forAnnotationKey: .name) as? String
-        let targets: [PDFAnnotation]
-        if let name, name.hasPrefix("gyrus-comment/") {
-            targets = commentGroups[name] ?? [annotation]
-        } else {
-            targets = [annotation]
+        let targets = commentGroup(for: name, fallback: annotation)
+        if text.isEmpty && !before.isEmpty {
+            for annotation in targets { collectComment(annotation, trackNative: true) }
+            guard commentWriter.archive(commentState) else { return false }
         }
-        if text.isEmpty && !before.isEmpty { commentWriter.archive(commentState) }
         for target in targets { PDFMarkup.setCommentText(text, on: target) }
         workspace.commentIndex = workspace.commentIndex.map { marker in
             guard targets.contains(where: { $0 === marker.annotation }) else { return marker }
             return CommentMarker(id: marker.id, number: marker.number, pageNumber: marker.pageNumber,
                 page: marker.page, annotation: marker.annotation, bounds: marker.bounds, textBounds: marker.textBounds, text: text)
         }
-        for annotation in targets { collectComment(annotation) }
+        for annotation in targets { collectComment(annotation, trackNative: true) }
         autosaveComments()
         return true
     }
 
     @discardableResult
     func deleteComment(_ annotation: PDFAnnotation) -> Bool {
-        guard canAnnotate, annotation.page?.document === document else { return false }
+        guard canEditComments, annotation.page?.document === document else { return false }
         let name = annotation.value(forAnnotationKey: .name) as? String
-        let targets = name.flatMap { $0.hasPrefix("gyrus-comment/") ? commentGroups[$0] : nil } ?? [annotation]
-        for target in targets { collectComment(target) }
-        commentWriter.archive(commentState)
+        let targets = commentGroup(for: name, fallback: annotation)
+        for target in targets { collectComment(target, trackNative: true) }
+        guard commentWriter.archive(commentState) else { return false }
         let ids = Set(targets.compactMap { $0.value(forAnnotationKey: CommentIO.identity) as? String })
+        commentState.removed = (commentState.removed ?? []) + commentState.comments.filter { ids.contains($0.id) }.map {
+            RemovedComment(page: $0.page, id: $0.id, nativeID: $0.nativeID)
+        }
         commentState.comments.removeAll { ids.contains($0.id) }
         for target in targets {
             if PDFDrawing.id(of: target) != nil {
@@ -460,7 +511,7 @@ import SwiftUI
     }
 
     func addPageComment(_ text: String, to target: PDFCommentDraftTarget) -> PDFAnnotation? {
-        guard canAnnotate, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard canEditComments, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         switch target {
         case .regions(let targets):
             let id = UUID().uuidString
@@ -476,6 +527,7 @@ import SwiftUI
             guard page.document === document else { return nil }
             let annotation = PDFAnnotation(bounds: bounds, forType: .text, withProperties: nil)
             annotation.color = .systemYellow
+            annotation.setValue("gyrus-comment/" + UUID().uuidString, forAnnotationKey: .name)
             annotation.contents = text
             applyCommentAction(.annotations(added: [PageAnnotation(page: page, annotation: annotation)], removed: []))
             return annotation
@@ -510,28 +562,29 @@ import SwiftUI
     func redo() { restoreHistory(to: historyCursor + 1) }
 
     func restoreHistory(to position: Int) {
-        guard !editingBlocked, pendingHistoryEdit == nil, var record = recovery,
-              position >= 0, position <= record.history.entries.count,
-              !hasUnsubmittedComment, workspace.drawing.textEdit == nil else { return }
+        guard canMoveHistory, var record = recovery, position >= 0, position <= record.history.entries.count else { return }
+        guard position != record.history.cursor else { return }
+        let range = record.history.entries[min(position, record.history.cursor)..<max(position, record.history.cursor)]
+        if range.count >= 64 && range.contains(where: { $0.operation?.changes.isEmpty == false }) {
+            restoreHistoryInBackground(record, to: position)
+            return
+        }
+        let span = HistoryInstrumentation.begin("HistoryReplay")
+        defer { HistoryInstrumentation.end("HistoryReplay", span) }
         let token = BackgroundActivityRegistry.shared.begin("Restoring history", document: id, priority: 2)
         defer { BackgroundActivityRegistry.shared.end(token) }
         do {
+            let transition = try HistoryEngine.transition(in: record.history, to: position)
+            guard let historySource else { throw HistoryFailure.invalid }
+            let mutation = try PreparedHistoryMutation(transition.operations, document: document, source: historySource, reverse: transition.reverse)
             _ = setVectorDisplayedAnnotations([])
-            if position < record.history.cursor {
-                for entry in record.history.entries[position..<record.history.cursor].reversed() {
-                    guard let operation = entry.operation else { throw HistoryFailure.invalid }
-                    try operation.apply(to: document, source: historySource, reverse: true)
-                }
-            } else {
-                for entry in record.history.entries[record.history.cursor..<position] {
-                    guard let operation = entry.operation else { throw HistoryFailure.invalid }
-                    try operation.apply(to: document, source: historySource)
-                }
-            }
+            mutation.apply()
             record.history.cursor = position
-            CommentIO.apply(commentState.comments, to: document)
-            commentGroups = [:]
-            collectComments()
+            let changedPages = Set(transition.operations.flatMap { $0.changes.map(\.page) })
+            if !changedPages.isEmpty, !commentState.comments.isEmpty || commentState.removed?.isEmpty == false {
+                CommentIO.apply(commentState, to: document, pages: changedPages)
+                commentGroups = [:]
+            }
             workspace.drawing = PDFDrawingSession()
             workspace.comment = nil
             workspace.textSelection = nil
@@ -542,6 +595,41 @@ import SwiftUI
         } catch { recoveryError = error.localizedDescription }
     }
 
+    private func restoreHistoryInBackground(_ captured: RecoveryRecord, to position: Int) {
+        let restriction = restrictMutations()
+        let token = BackgroundActivityRegistry.shared.begin("Restoring history", document: id, blocksEditing: true, priority: 2)
+        let generation = historyGeneration
+        let identity = ObjectIdentifier(document)
+        let comments = commentState
+        var target = captured.history
+        target.cursor = position
+        let history = target
+        historyControlTask = Task { @MainActor in
+            defer { mutationRestrictions.remove(restriction); BackgroundActivityRegistry.shared.end(token) }
+            do {
+                let data = try await PDFEngine.run(.interactive) {
+                    let candidate = try HistoryCodec.render(history)
+                    CommentIO.apply(comments, to: candidate)
+                    return try HistoryCodec.encode(candidate)
+                }
+                guard generation == historyGeneration, identity == ObjectIdentifier(document), var current = recovery,
+                      current.id == captured.id, current.history.currentDigest == captured.history.currentDigest else { return }
+                guard let restored = PDFDocument(data: data), restored.pageCount == document.pageCount else { throw HistoryFailure.invalid }
+                _ = setVectorDisplayedAnnotations([])
+                document = restored
+                current.history.cursor = position
+                recovery = current
+                commentGroups = [:]
+                workspace.drawing = PDFDrawingSession()
+                workspace.comment = nil
+                workspace.textSelection = nil
+                layoutRevision += 1
+                annotationRevision += 1
+                persistRecovery()
+            } catch { recoveryError = error.localizedDescription }
+        }
+    }
+
     private func collectComments() {
         for index in 0..<document.pageCount {
             for annotation in document.page(at: index)?.annotations ?? [] {
@@ -550,13 +638,27 @@ import SwiftUI
         }
     }
 
-    private func collectComment(_ annotation: PDFAnnotation) {
+    private func commentGroup(for name: String?, fallback: PDFAnnotation) -> [PDFAnnotation] {
+        guard let name, name.hasPrefix("gyrus-comment/"), fallback.type != "Text" else { return [fallback] }
+        if let group = commentGroups[name], group.contains(where: { $0 === fallback }) { return group }
+        let group = (0..<document.pageCount).flatMap { index in
+            (document.page(at: index)?.annotations ?? []).filter { $0.value(forAnnotationKey: .name) as? String == name }
+        }
+        commentGroups[name] = group
+        return group.isEmpty ? [fallback] : group
+    }
+
+    private func collectComment(_ annotation: PDFAnnotation, trackNative: Bool = false) {
         guard let page = annotation.page else { return }
         let drawingHost = PDFDrawing.id(of: annotation).map { "gyrus-drawing-v1/" + $0.uuidString }
+        let name = annotation.value(forAnnotationKey: .name) as? String
+        let isNative = drawingHost == nil && name?.hasPrefix("gyrus-comment/") != true && PDFMarkup.commentText(in: annotation) == nil
+        if isNative && !trackNative { return }
+        let nativeID = isNative ? HistoryCodec.identity(annotation) : nil
         let existingHostID = drawingHost.flatMap { host in commentState.comments.first { $0.host == host }?.id }
         let id = annotation.value(forAnnotationKey: CommentIO.identity) as? String ?? existingHostID ?? UUID().uuidString
         annotation.setValue(id, forAnnotationKey: CommentIO.identity)
-        if let name = annotation.value(forAnnotationKey: .name) as? String, name.hasPrefix("gyrus-comment/") {
+        if let name, name.hasPrefix("gyrus-comment/") {
             if !(commentGroups[name] ?? []).contains(where: { $0 === annotation }) { commentGroups[name, default: []].append(annotation) }
         }
         let text = PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""
@@ -566,20 +668,16 @@ import SwiftUI
         }
         let host: String?
         var payload: Data?
+        var pointBounds: CGRect?
         if let drawingID = PDFDrawing.id(of: annotation) {
             let target = "gyrus-drawing-v1/" + drawingID.uuidString
             host = target
             annotation.setValue(target, forAnnotationKey: CommentIO.host)
-            let carrier = PDFDocument()
-            let sheet = PDFPage()
-            sheet.setBounds(page.bounds(for: .mediaBox), for: .mediaBox)
-            let fallback = PDFAnnotation(bounds: CGRect(x: annotation.bounds.midX, y: annotation.bounds.midY, width: 18, height: 18), forType: .text, withProperties: nil)
-            fallback.contents = text
-            fallback.color = .systemYellow
-            sheet.addAnnotation(fallback)
-            carrier.insert(sheet, at: 0)
-            payload = carrier.dataRepresentation()
-        } else {
+            pointBounds = CGRect(x: annotation.bounds.midX, y: annotation.bounds.midY, width: 18, height: 18)
+        } else if !isNative && annotation.type == "Text" {
+            host = nil
+            pointBounds = annotation.bounds
+        } else if !isNative {
             host = nil
             let carrier = PDFDocument()
             let sheet = PDFPage()
@@ -587,8 +685,8 @@ import SwiftUI
             if let copy = annotation.copy() as? PDFAnnotation { sheet.addAnnotation(copy) }
             carrier.insert(sheet, at: 0)
             payload = carrier.dataRepresentation()
-        }
-        commentState.comments.append(SavedComment(id: id, page: document.index(for: page), host: host, annotationPDF: payload, text: text))
+        } else { host = nil; payload = nil }
+        commentState.comments.append(SavedComment(id: id, page: document.index(for: page), host: host, annotationPDF: payload, text: text, nativeID: nativeID, pointBounds: pointBounds))
     }
 
     private func applyCommentAction(_ action: Edit.Action) {
@@ -614,7 +712,15 @@ import SwiftUI
     }
 
     func saveCommentDraft() {
-        if case .note = workspace.comment?.content { return }
+        if case .note(let annotation) = workspace.comment?.content {
+            if hasUnsubmittedComment, let page = annotation.page {
+                commentState.draft = CommentDraft(text: workspace.commentDraft,
+                    regions: [.init(page: document.index(for: page), bounds: annotation.bounds)], host: nil,
+                    isTextSelection: false, noteID: HistoryCodec.identity(annotation))
+                enqueueComments()
+            }
+            return
+        }
         if workspace.comment == nil && commentState.draft == nil { return }
         if case .draft(let target) = workspace.comment?.content, !workspace.commentDraft.isEmpty {
             let host: String?
@@ -637,13 +743,15 @@ import SwiftUI
             if commentState.draft != nil { commentWriter.archive(commentState) }
             commentState.draft = nil
         }
-        enqueueComments(materialize: false)
+        enqueueComments()
     }
 
     private func restoreCommentDraft() {
         guard let draft = commentState.draft, let first = draft.regions.first,
               let page = document.page(at: first.page) else { return }
-        if let host = draft.host, let id = UUID(uuidString: String(host.dropFirst("gyrus-drawing-v1/".count))) {
+        if let id = draft.noteID, let annotation = page.annotations.first(where: { HistoryCodec.identity($0) == id }) {
+            workspace.comment = .note(annotation, page: page, bounds: first.bounds)
+        } else if let host = draft.host, let id = UUID(uuidString: String(host.dropFirst("gyrus-drawing-v1/".count))) {
             workspace.comment = .draft(.drawing(page, id))
         } else if draft.isTextSelection {
             workspace.comment = .draft(.regions(draft.regions.compactMap { region in document.page(at: region.page).map { ($0, region.bounds) } }))
@@ -653,46 +761,37 @@ import SwiftUI
 
     func retryCommentAutosave() {
         saveCommentDraft()
-        enqueueComments(materialize: true)
+        enqueueComments()
     }
 
     func autosaveComments() {
         commentState.draft = nil
-        enqueueComments(materialize: true)
+        commentContentRevision += 1
+        enqueueComments()
+        requestStandaloneSnapshot()
     }
 
-    private func enqueueComments(materialize: Bool) {
-        commentState.file = recentFile
+    private func enqueueComments() {
         guard !recoveryDiscarded else { return }
+        commentState.file = recentFile
+        commentState.sourceFingerprint = sourceFingerprint
+        commentState.needsEmbedding = commentContentRevision != savedCommentRevision
         commentRevision += 1
-        if commentActivity == nil { commentActivity = BackgroundActivityRegistry.shared.begin(materialize ? "Saving comments" : "Saving draft", document: id) }
         let revision = commentRevision
         let generation = commentGeneration
-        let target: URL? = requiresRecoverySaveAs ? nil : (capabilities.isImage ? imagePackageURL?.appendingPathComponent("annotations.pdf") : recentFile.url)
-        if materialize { commentWriteInFlight = true; commentMaterializationRevision = revision }
+        if commentActivity == nil {
+            commentActivity = BackgroundActivityRegistry.shared.begin("Saving comments", document: id)
+        }
         commentWriter.enqueue(CommentAutosave.Request(revision: revision, state: commentState,
-            target: target, baseline: savedData, image: imagePayload, file: recentFile, completion: { [weak self] revision, result in
-                guard let self, self.commentGeneration == generation else { return }
-                switch result {
-                case .success(let data):
-                    if let data {
-                        self.savedData = data
-                        self.savedVersion = FileVersion(url: self.recentFile.url)
-                        self.packageVersion = self.imagePackageURL.flatMap { FileVersion(url: $0.appendingPathComponent("annotations.pdf")) }
-                        self.searchIndex = PDFSearchIndex(data: data)
-                    }
-                    self.commentCompletedRevision = max(self.commentCompletedRevision, revision)
-                    if revision == self.commentMaterializationRevision {
-                        self.commentWriteInFlight = false
-                        self.commentSaveError = nil
-                    } else if revision == self.commentRevision && !self.commentWriteInFlight { self.commentSaveError = nil }
-                    if !self.commentWriteInFlight && self.commentCompletedRevision >= self.commentRevision { self.endCommentActivity() }
-                case .failure(let error):
-                    self.commentSaveError = "Comments could not be saved: \(error.localizedDescription)"
-                    if revision >= self.commentMaterializationRevision { self.commentWriteInFlight = false }
-                    self.endCommentActivity()
+            baseline: savedData, image: imagePayload, completion: { [weak self] revision, error in
+                guard let self, self.commentGeneration == generation, revision >= self.commentCompletedRevision else { return }
+                if let error { self.commentSaveError = "Comments could not be saved: " + error }
+                else {
+                    self.commentCompletedRevision = revision
+                    if revision == self.commentRevision { self.commentSaveError = nil }
                 }
-            }), materialize: materialize)
+                if revision == self.commentRevision { self.endCommentActivity() }
+            }))
     }
 
     private func endCommentActivity() {
@@ -700,19 +799,16 @@ import SwiftUI
     }
 
     func flushCommentsAsync() async throws {
-        defer { endCommentActivity() }
-        let error = await commentWriter.flushAsync()
-        commentGeneration += 1
-        commentCompletedRevision = commentRevision
-        commentWriteInFlight = false
-        if let error { commentSaveError = "Comments could not be saved: " + error; throw HistoryFailure.storage(error) }
-        let currentTarget = capabilities.isImage ? imagePackageURL?.appendingPathComponent("annotations.pdf") : recentFile.url
-        if let (data, target) = await commentWriter.latestWrite(), ImageDocumentIO.sameFile(target, currentTarget) {
-            savedData = data
-            savedVersion = FileVersion(url: recentFile.url)
-            packageVersion = imagePackageURL.flatMap { FileVersion(url: $0.appendingPathComponent("annotations.pdf")) }
+        let generation = commentGeneration
+        let revision = commentRevision
+        let result = try await commentWriter.flushAsync(through: revision)
+        guard generation == commentGeneration else { return }
+        commentCompletedRevision = max(commentCompletedRevision, result.revision)
+        if let error = result.error {
+            if revision == commentRevision { commentSaveError = "Comments could not be saved: " + error }
+            throw HistoryFailure.storage(error)
         }
-        commentSaveError = nil
+        if revision == commentRevision { commentSaveError = nil; endCommentActivity() }
     }
 
     func captureDraftRecovery() {
@@ -722,7 +818,7 @@ import SwiftUI
         if recovery == nil {
             let baseline = savedData
             let state = UUID().uuidString
-            recovery = RecoveryRecord(version: 2, file: recentFile, history: DocumentHistory(sourceBaseline: baseline, baseline: baseline,
+            recovery = RecoveryRecord(version: 2, id: recoverySessionID, file: recentFile, history: DocumentHistory(sourceBaseline: baseline, baseline: baseline,
                 savedDigest: state, baselineDigest: state), readingState: readingState,
                 imageSource: imagePayload?.source, imageMetadata: imagePayload?.metadata)
         }
@@ -753,6 +849,8 @@ import SwiftUI
     }
 
     func installRecoveredHistory(_ input: RecoveryRecord) async throws {
+        let restriction = restrictMutations()
+        defer { mutationRestrictions.remove(restriction) }
         let token = BackgroundActivityRegistry.shared.begin("Converting history", document: id, blocksEditing: true, priority: 3)
         defer { BackgroundActivityRegistry.shared.end(token) }
         await waitForHistory()
@@ -760,30 +858,34 @@ import SwiftUI
             var value = input
             value.history = try HistoryCodec.migrate(value.history)
             value.version = 2
+            value.standaloneSnapshotURL = nil
             return value
         }.value
         recovery = record
+        historyGeneration = UUID()
         nextJournalRevision = record.journalRevision ?? 0
+        durableJournalRevision = 0
         historySource = PDFDocument(data: record.history.sourceBaseline ?? record.history.baseline)
         if let source = historySource { HistoryCodec.tag(source) }
-        restoreDrafts()
+        let url = record.commentStorageURL
+        let storedComments = await Task.detached {
+            url.flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode(CommentState.self, from: $0) }
+        }.value
+        restoreDrafts(storedComments: storedComments)
         persistRecovery()
         try await flushHistory()
     }
 
-    func restoreDrafts() {
+    private func restoreDrafts(storedComments: CommentState?) {
         guard let record = recovery else { return }
-        let storedComments = record.commentStorageURL.flatMap { url in
-            (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(CommentState.self, from: $0) }
-        }
         if let comments = storedComments ?? record.independentComments {
             commentState = comments
-            CommentIO.apply(comments.comments, to: document)
+            CommentIO.apply(comments, to: document)
             commentGroups = [:]
             collectComments()
             restoreCommentDraft()
             recovery?.independentComments = nil
-            enqueueComments(materialize: false)
+            enqueueComments()
         }
         if let drawing = record.draftDrawing, let index = record.draftDrawingPage,
            let page = document.page(at: index) {
@@ -808,80 +910,75 @@ import SwiftUI
         }
     }
 
-    func commitPendingDrafts() -> Bool {
-        finishDrawingText()
-        guard workspace.drawing.textEdit == nil && !showsHistoryBranchWarning else { return false }
-        guard hasUnsubmittedComment, let comment = workspace.comment else { return true }
-        guard !workspace.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        switch comment.content {
-        case .draft(let target):
-            guard addPageComment(workspace.commentDraft, to: target) != nil else { return false }
-        case .note(let annotation):
-            _ = updateComment(annotation, text: workspace.commentDraft)
-        }
-        workspace.comment = nil
-        workspace.commentDraft = ""
-        captureDraftRecovery()
-        return true
-    }
-
-    func persistRecovery(clean: Bool = false) {
+    func persistRecovery(clean: Bool = false, operationBytes: Int = 0) {
         guard !recoveryDiscarded, var record = recovery else { return }
         record.version = 2
         record.readingState = readingState
         record.commentStorageURL = commentWriter.url
         record.updatedAt = Date()
-        record.needsRecovery = !clean && (hasChanges || hasUnsubmittedComment)
+        record.needsRecovery = !clean && (hasSaveableChanges || hasUnsubmittedComment)
         record.commentDraft = workspace.commentDraft
         do { try record.history.trim(historyLimit) } catch { recoveryError = error.localizedDescription; return }
         recovery = record
-        enqueueHistory(record)
+        enqueueHistory(record, operationBytes: operationBytes)
     }
 
-    private func enqueueHistory(_ snapshot: RecoveryRecord) {
-        if pendingHistoryWrites >= 1024 || pendingHistoryBytes >= 64 * 1024 * 1024 {
-            // Mutations are already suspended. Coalesce only subsequent metadata updates.
-            deferredHistoryMetadata = snapshot
-            return
-        }
+    /// The latest snapshot covers the accepted transitions in this batch, including any
+    /// confirmed branch replacement. At most one write and one pending snapshot are retained.
+    @discardableResult
+    private func enqueueHistory(_ snapshot: RecoveryRecord, operationBytes: Int = 0) -> Int {
         var record = snapshot
         nextJournalRevision += 1
         record.journalRevision = nextJournalRevision
         recovery?.journalRevision = nextJournalRevision
-        let predecessor = journalTail
-        let generation = historyGeneration
-        let cost = record.history.entries.last?.operation?.estimatedBytes ?? 128
-        pendingHistoryWrites += 1
-        pendingHistoryBytes += cost
-        if editingBlocked && backlogActivity == nil && !historyLoading {
+        pendingJournalSnapshot = record
+        if operationBytes > 0 {
+            pendingHistoryWrites += 1
+            pendingHistoryBytes += operationBytes
+        }
+        if storageBackpressured && backlogActivity == nil {
             backlogActivity = BackgroundActivityRegistry.shared.begin("Waiting for storage", document: id, blocksEditing: true, priority: 3)
         }
+        startJournalDrain()
+        return nextJournalRevision
+    }
+
+    private func startJournalDrain() {
+        guard journalFailure == nil, journalTail == nil, pendingJournalSnapshot != nil else { return }
+        let generation = historyGeneration
         let token = BackgroundActivityRegistry.shared.begin("Saving history", document: id)
         journalTail = Task { @MainActor [weak self] in
-            await predecessor?.value
-            guard let self else { BackgroundActivityRegistry.shared.end(token); return }
-            defer {
-                self.pendingHistoryWrites -= 1
-                self.pendingHistoryBytes -= cost
-                BackgroundActivityRegistry.shared.end(token)
-                if self.pendingHistoryWrites < 1024 && self.pendingHistoryBytes < 64 * 1024 * 1024, let activity = self.backlogActivity {
-                    BackgroundActivityRegistry.shared.end(activity); self.backlogActivity = nil
-                }
-                if let latest = self.deferredHistoryMetadata, generation == self.historyGeneration {
-                    self.deferredHistoryMetadata = nil
-                    self.enqueueHistory(latest)
+            defer { BackgroundActivityRegistry.shared.end(token) }
+            guard let self else { return }
+            defer { self.journalTail = nil }
+            while generation == self.historyGeneration, let record = self.pendingJournalSnapshot {
+                self.pendingJournalSnapshot = nil
+                let writes = self.pendingHistoryWrites
+                let bytes = self.pendingHistoryBytes
+                do {
+                    let acknowledgement = try await self.journal.save(record, generation: generation)
+                    guard acknowledgement.session == record.id, acknowledgement.generation == self.historyGeneration,
+                          acknowledgement.durableRevision >= (record.journalRevision ?? 0) else { throw HistoryFailure.invalid }
+                    self.durableJournalRevision = acknowledgement.durableRevision
+                    self.pendingHistoryWrites -= writes
+                    self.pendingHistoryBytes -= bytes
+                    self.historyAdmission.release(bytes)
+                    self.journalFailure = nil
+                    if self.recoveryError?.hasPrefix("Recovery unavailable:") == true { self.recoveryError = nil }
+                    self.finishHistoryBarriers()
+                    if !self.storageBackpressured, let activity = self.backlogActivity {
+                        BackgroundActivityRegistry.shared.end(activity)
+                        self.backlogActivity = nil
+                    }
+                } catch {
+                    guard generation == self.historyGeneration else { return }
+                    if self.pendingJournalSnapshot == nil { self.pendingJournalSnapshot = record }
+                    self.journalFailure = error.localizedDescription
+                    self.recoveryError = "Recovery unavailable: " + error.localizedDescription
+                    self.finishHistoryBarriers(error)
+                    return
                 }
             }
-            guard generation == self.historyGeneration else { return }
-            do {
-                let acknowledgement = try await self.journal.save(record, generation: generation)
-                guard acknowledgement.session == record.id, acknowledgement.generation == self.historyGeneration,
-                      acknowledgement.durableRevision >= (record.journalRevision ?? 0) else { return }
-                self.journalFailure = nil; self.recoveryError = nil
-            }
-            catch {
-                guard generation == self.historyGeneration else { return }
-                self.journalFailure = error.localizedDescription; self.recoveryError = "Recovery unavailable: \(error.localizedDescription)" }
         }
     }
 
@@ -893,7 +990,12 @@ import SwiftUI
     }
 
     func retryHistoryPersistence() {
-        if !historyLoadFailed { persistRecovery(); return }
+        if !historyLoadFailed || recovery != nil {
+            historyLoadFailed = false
+            journalFailure = nil
+            persistRecovery()
+            return
+        }
         historyLoadFailed = false; historyLoading = true
         let token = BackgroundActivityRegistry.shared.begin("Converting history", document: id, blocksEditing: true)
         historyLoadTask = Task { @MainActor in
@@ -901,12 +1003,14 @@ import SwiftUI
             do {
                 if let record = try await journal.load(imagePackageURL ?? recentFile.url),
                    await historyMatchesSource(record, data: savedData) {
-                    try await journal.save(record)
+                    if record.version < 3 { try await journal.save(record) }
                     recovery = record
                     nextJournalRevision = record.journalRevision ?? 0
+                    durableJournalRevision = nextJournalRevision
                     historySource = PDFDocument(data: record.history.sourceBaseline ?? record.history.baseline)
                     if let source = historySource { HistoryCodec.tag(source) }
                 }
+                journalFailure = nil
                 recoveryError = nil
             } catch { historyLoadFailed = true; recoveryError = error.localizedDescription }
         }
@@ -922,25 +1026,46 @@ import SwiftUI
 
     private func flushJournal() async throws {
         await historyLoadTask?.value
-        while let tail = journalTail {
-            let revision = nextJournalRevision
-            await tail.value
-            if revision == nextJournalRevision && deferredHistoryMetadata == nil { break }
+        let revision = nextJournalRevision
+        try Task.checkCancellation()
+        if durableJournalRevision >= revision { return }
+        if let journalFailure, journalTail == nil { throw HistoryFailure.storage(journalFailure) }
+        let token = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                else { historyBarriers[token] = (revision, continuation) }
+            }
+        } onCancel: {
+            Task { @MainActor in self.historyBarriers.removeValue(forKey: token)?.1.resume(throwing: CancellationError()) }
         }
-        if let journalFailure { throw HistoryFailure.storage(journalFailure) }
+    }
+
+    private func finishHistoryBarriers(_ error: Error? = nil) {
+        let ready = historyBarriers.filter { error != nil || $0.value.0 <= durableJournalRevision }
+        for (token, (_, continuation)) in ready {
+            historyBarriers.removeValue(forKey: token)
+            if let error { continuation.resume(throwing: error) }
+            else { continuation.resume() }
+        }
     }
 
     private func requestCheckpoint() {
+        guard editsSinceCheckpoint >= 64 || bytesSinceCheckpoint >= 8 * 1024 * 1024 else { return }
         if checkpointRunning { checkpointNeeded = true; return }
         checkpointTask?.cancel()
-        guard editsSinceCheckpoint >= 64 || bytesSinceCheckpoint >= 8 * 1024 * 1024 else { return }
+        let now = ContinuousClock.now
+        let first = checkpointRequestedAt ?? now
+        checkpointRequestedAt = first
+        let deadline = min(now.advanced(by: .seconds(1)), first.advanced(by: .seconds(4)))
         let generation = historyGeneration
         let checkpointEpoch = checkpointGeneration
         checkpointTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             guard let self, generation == self.historyGeneration, checkpointEpoch == self.checkpointGeneration, let captured = self.recovery else { return }
             self.checkpointRunning = true
             self.checkpointNeeded = false
+            self.checkpointRequestedAt = nil
             defer {
                 self.checkpointRunning = false
                 if self.checkpointNeeded { self.requestCheckpoint() }
@@ -966,11 +1091,42 @@ import SwiftUI
                     current.history.checkpointState = captured.history.currentDigest
                 }
                 self.recovery = current
-                self.enqueueHistory(current)
-                await self.journalTail?.value
+                let revision = self.enqueueHistory(current)
+                try await self.flushJournal()
+                guard self.durableJournalRevision >= revision else { return }
                 self.editsSinceCheckpoint = max(0, self.editsSinceCheckpoint - capturedEdits)
                 self.bytesSinceCheckpoint = max(0, self.bytesSinceCheckpoint - capturedBytes)
-            } catch { self.recoveryError = "Recovery checkpoint failed: \(error.localizedDescription)" }
+            } catch PDFEngine.Deferred.memoryPressure {}
+            catch { self.recoveryError = "Recovery checkpoint failed: \(error.localizedDescription)" }
+        }
+    }
+
+    private func requestStandaloneSnapshot() {
+        guard !snapshotSuspended, !recoveryDiscarded else { return }
+        snapshotPending = true
+        guard snapshotTask == nil else { return }
+        snapshotTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.snapshotTask = nil }
+            while self.snapshotPending {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                self.snapshotPending = false
+                guard !self.snapshotSuspended, self.hasSaveableChanges else { continue }
+                let state = UUID().uuidString
+                let history = DocumentHistory(baseline: self.savedData, savedDigest: state, baselineDigest: state)
+                let snapshot = self.recovery ?? RecoveryRecord(id: self.recoverySessionID, file: self.recentFile, history: history, readingState: self.readingState)
+                let comments = self.commentState
+                let generation = self.historyGeneration
+                let revision = self.commentContentRevision
+                let root = self.recoveryStore.root
+                do {
+                    try await PDFEngine.run(.maintenance) {
+                        try RecoverySnapshot.publish(snapshot, comments: comments, commentRevision: revision, generation: generation, root: root)
+                    }
+                } catch is CancellationError { return }
+                catch PDFEngine.Deferred.memoryPressure {}
+                catch { if self.recoveryError == nil { self.recoveryError = "Recovery copy could not be written: " + error.localizedDescription } }
+            }
         }
     }
 
@@ -1000,97 +1156,107 @@ import SwiftUI
     }
 
     func saveAsync() async throws {
-        finishDrawingText()
-        guard !showsHistoryBranchWarning && workspace.drawing.textEdit == nil else { return }
-        if needsImageSaveLocation { throw ImageDocumentIO.failure("Choose Save As to save this image document.") }
-        try await writeAsync(to: imagePackageURL ?? recentFile.resolveURL(), checkOriginal: true)
+        if needsImageSaveLocation || requiresRecoverySaveAs {
+            throw ImageDocumentIO.failure("Choose Save As to save this document.")
+        }
+        if let pendingOrdinarySave { return try await pendingOrdinarySave.value }
+        if let ordinarySave {
+            let pending = Task { @MainActor in
+                _ = await ordinarySave.result
+                pendingOrdinarySave = nil
+                try await saveAsync()
+            }
+            pendingOrdinarySave = pending
+            return try await pending.value
+        }
+        let url = try imagePackageURL ?? recentFile.resolveURL()
+        let task = Task { @MainActor in
+            defer { ordinarySave = nil }
+            try await writeAsync(to: url)
+        }
+        ordinarySave = task
+        try await task.value
     }
 
-    func writeAsync(to url: URL, checkOriginal: Bool = false) async throws {
+    func writeAsync(to url: URL, emergency: Bool = false) async throws {
         guard !sourceSaveInFlight else { throw HistoryFailure.storage("A document save is already in progress.") }
         if capabilities.isImage && !ImageDocumentIO.isPackage(url) {
             throw ImageDocumentIO.failure("Save editable image annotations as a .gyrusimage document.")
         }
-        guard commitPendingDrafts(), workspace.drawing.textEdit == nil, !showsHistoryBranchWarning else { return }
+        let sameDestination = ImageDocumentIO.sameFile(url, imagePackageURL ?? recentFile.url)
+        if sameDestination && (requiresRecoverySaveAs || emergency) {
+            throw ImageDocumentIO.failure("Choose a new destination for this recovery copy.")
+        }
+        if !editingBlocked { finishDrawingText() }
+        guard !showsHistoryBranchWarning else { throw HistoryFailure.storage("Confirm or cancel the pending history edit before saving.") }
+        saveCommentDraft()
+
         sourceSaveInFlight = true
         defer { sourceSaveInFlight = false }
         let token = BackgroundActivityRegistry.shared.begin("Saving document", document: id, priority: 3)
         defer { BackgroundActivityRegistry.shared.end(token) }
-        let sameDestination = ImageDocumentIO.sameFile(url, imagePackageURL ?? recentFile.url)
-        let protectionUnavailable = journalFailure != nil || pendingHistoryWrites >= 1024 || pendingHistoryBytes >= 64 * 1024 * 1024
-        var journalAvailable = sameDestination || !protectionUnavailable
-        do {
-            if journalAvailable { try await flushCommentsAsync(); try await flushHistory() }
-        } catch {
-            // Save As remains an escape hatch when the local recovery volume is unavailable.
-            guard !sameDestination, recovery != nil, !historyLoadFailed else { throw error }
-            journalAvailable = false
-        }
+
         if recovery == nil {
             let state = UUID().uuidString
-            recovery = RecoveryRecord(version: 2, file: recentFile,
+            recovery = RecoveryRecord(version: 2, id: recoverySessionID, file: recentFile,
                 history: DocumentHistory(sourceBaseline: savedData, baseline: savedData, savedDigest: state, baselineDigest: state),
-                readingState: readingState, imageSource: imagePayload?.source, imageMetadata: imagePayload?.metadata)
+                readingState: readingState, sourceDigest: sourceFingerprint, imageSource: imagePayload?.source, imageMetadata: imagePayload?.metadata)
         }
         guard let captured = recovery else { throw HistoryFailure.invalid }
-        let oldData = savedData
-        let preserveOriginalHistory = !requiresRecoverySaveAs
-        let previousCommentWriter = sameDestination ? nil : commentWriter
-        if journalAvailable {
-            do { try await journal.save(captured) }
-            catch { guard !sameDestination else { throw error }; journalAvailable = false }
+        let state = DocumentStateID(rawValue: captured.history.currentDigest ?? captured.history.savedDigest)
+        let livePDF: Data?
+        if emergency {
+            livePDF = withNativeDrawingVisibility { document.dataRepresentation() }
+            guard livePDF != nil else { throw HistoryFailure.invalid }
+        } else { livePDF = nil }
+        let access = url.startAccessingSecurityScopedResource()
+        let selectedVersion = DestinationVersion(url, package: capabilities.isImage)
+        if access { url.stopAccessingSecurityScopedResource() }
+        let capturedCommentRevision = commentContentRevision
+        let request = SaveRequest(session: captured.id, generation: historyGeneration, history: captured.history, state: state, revision: captured.journalRevision ?? 0,
+                                  comments: commentState, commentRevision: capturedCommentRevision, destination: url, expectedData: sameDestination ? savedData : nil,
+                                  selectedVersion: selectedVersion, image: imagePayload, emergencyPDF: livePDF)
+        let receipt = try await journal.saveService.write(request)
+        if emergency {
+            saveWarning = receipt.warning ?? "Saved a copy of the open PDF. Its recovery history is unchanged."
+            return
         }
-        let data = try await journal.writeSource(record: captured, target: url,
-            expected: checkOriginal || sameDestination ? savedData : nil,
-            comments: commentState, commentURL: commentWriter.url, image: imagePayload, requiresIntent: journalAvailable)
-        let digest = await Task.detached { ImageDocumentIO.digest(data) }.value
-        savedData = data
-        savedVersion = FileVersion(url: url)
-        observedDiskVersion = nil; deferredDiskVersion = nil
+
+        savedData = receipt.data
+        savedVersion = receipt.destinationVersion.container
+        savedCommentRevision = capturedCommentRevision
+        sourceFingerprint = receipt.fingerprint
+        observedDiskVersion = nil
+        deferredDiskVersion = nil
         if capabilities.isImage {
             imagePackageURL = url
-            packageVersion = FileVersion(url: url.appendingPathComponent("annotations.pdf"))
+            packageVersion = receipt.destinationVersion.members?.first ?? nil
             if let sourceImageURL { ImageCompanions.record(source: sourceImageURL, package: url) }
         }
-        recovery?.history.savedDigest = captured.history.currentDigest ?? captured.history.savedDigest
-        recovery?.sourceDigest = digest
+        recovery?.history.savedDigest = receipt.state.rawValue
+        recovery?.sourceDigest = receipt.fingerprint
+        recovery?.fileCommitRevision = request.revision
         recovery?.file = RecentDocument(url: url)
         recentFile = RecentDocument(url: url)
         BackgroundActivityRegistry.shared.name(document: id, filename: filename)
         requiresRecoverySaveAs = false
-        if previousCommentWriter != nil {
-            // Swap paths before yielding so future comment changes always use the new ordered writer.
+        if !sameDestination {
             commentGeneration += 1
             commentWriter = CommentAutosave(root: recoveryStore.root, file: url)
-            enqueueComments(materialize: true)
         }
+        if commentRevision > 0 || !commentState.comments.isEmpty { enqueueComments() }
         readingState.store(for: url)
         persistRecovery()
-        if journalAvailable {
-            do { try await flushHistory() }
-            catch { guard !sameDestination else { throw error }; journalAvailable = false }
-        }
-        if journalAvailable && preserveOriginalHistory && !sameDestination && !captured.file.url.path.isEmpty {
-            var previous = captured
-            previous.id = UUID()
-            if let saved = previous.history.savedPosition { previous.history.cursor = saved }
-            else {
-                previous.history = DocumentHistory(baseline: oldData, savedDigest: UUID().uuidString)
-                previous.history.baselineDigest = previous.history.savedDigest
-            }
-            previous.needsRecovery = false
-            previous.sourceDigest = await Task.detached { ImageDocumentIO.digest(oldData) }.value
-            try await journal.save(previous)
-        }
-        if let previousCommentWriter, let failure = await previousCommentWriter.flushAsync() {
-            commentSaveError = "Comments in the previous file could not be saved: " + failure
-        }
-        if !journalAvailable {
-            recoveryError = "The document was saved. Local recovery could not be completed; free storage and choose Retry."
-        }
+        saveWarning = receipt.warning ?? (journalFailure == nil ? nil : "The document was saved. Local recovery needs attention.")
     }
 
     func discardRecoveryAsync() async throws {
+        let restriction = restrictMutations()
+        defer { mutationRestrictions.remove(restriction) }
+        snapshotSuspended = true
+        defer { snapshotSuspended = false }
+        snapshotTask?.cancel()
+        await snapshotTask?.value
         let token = BackgroundActivityRegistry.shared.begin("Updating recovery", document: id, blocksEditing: true)
         defer { BackgroundActivityRegistry.shared.end(token) }
         checkpointGeneration = UUID(); checkpointTask?.cancel()
@@ -1098,47 +1264,68 @@ import SwiftUI
         captureDraftRecovery()
         try await flushCommentsAsync()
         try await flushHistory()
-        guard var record = recovery else { cancelCommentDraft(); try await flushCommentsAsync(); return }
+        guard let record = recovery else { cancelCommentDraft(); try await flushCommentsAsync(); return }
+        if commentState.draft != nil {
+            guard commentWriter.archive(commentState) else { throw HistoryFailure.storage("The comment archive is full.") }
+            try await flushCommentsAsync()
+        }
         recoveryDiscarded = true
         var completed = false
         defer { if !completed { recoveryDiscarded = false } }
-        record.discardedAt = Date()
-        try await journal.save(record)
         await journal.close(record.id)
-        let root = recoveryStore.root
-        try await Task.detached {
-            let from = root.appendingPathComponent(record.id.uuidString)
-            let trash = root.appendingPathComponent("Trash")
-            try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
-            try FileManager.default.moveItem(at: from, to: trash.appendingPathComponent(record.id.uuidString))
-        }.value
+        let store = recoveryStore
+        try await Task.detached { try store.moveToTrash(record.id) }.value
         historyGeneration = UUID()
         workspace.comment = nil; workspace.commentDraft = ""
         recoveryDiscarded = false
-        saveCommentDraft()
-        try await flushCommentsAsync()
+        if commentState.draft != nil {
+            commentState.draft = nil
+            enqueueComments()
+        }
         recovery = nil; recoveryDiscarded = true; completed = true
     }
 
     func prepareToClose() async throws {
+        try Task.checkCancellation()
+        let restriction = restrictMutations()
+        defer { mutationRestrictions.remove(restriction) }
         checkpointGeneration = UUID()
         checkpointTask?.cancel()
         let token = BackgroundActivityRegistry.shared.begin("Finishing saves", document: id, priority: 4)
         defer { BackgroundActivityRegistry.shared.end(token) }
         saveCommentDraft()
-        try await flushCommentsAsync()
-        if historyLoadFailed && !hasChanges && !hasUnsubmittedComment { return }
-        persistRecovery(clean: !hasChanges && !hasUnsubmittedComment)
-        try await flushHistory()
-        if let id = recovery?.id { await journal.close(id) }
+        do { try await waitForCloseWrite { try await self.flushCommentsAsync() } }
+        catch is CancellationError { throw CancellationError() }
+        catch { if hasSaveableChanges || hasUnsubmittedComment { throw error } }
+        if (historyLoading || historyLoadFailed || journalFailure != nil) && !hasSaveableChanges && !hasUnsubmittedComment { return }
+        persistRecovery(clean: !hasSaveableChanges && !hasUnsubmittedComment)
+        do {
+            try await waitForCloseWrite { try await self.flushJournal() }
+            if let id = recovery?.id { await journal.close(id) }
+        }
+        catch is CancellationError { throw CancellationError() }
+        catch { if hasChanges { throw error } }
         try Task.checkCancellation()
     }
 
+    private func waitForCloseWrite(_ flush: @escaping @Sendable () async throws -> Void) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await flush() }
+            group.addTask {
+                try await Task.sleep(for: .seconds(3))
+                throw HistoryFailure.storage("Recovery storage is taking too long. Save a copy or wait and try closing again.")
+            }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
+    }
+
     func exportImageAsync(to url: URL, asPDF: Bool) async throws {
-        guard imagePayload != nil, commitPendingDrafts() else { return }
+        guard imagePayload != nil else { return }
+        if !editingBlocked { finishDrawingText() }
+        guard !showsHistoryBranchWarning else { throw HistoryFailure.invalid }
         let token = BackgroundActivityRegistry.shared.begin("Exporting document", document: id, priority: 2)
         defer { BackgroundActivityRegistry.shared.end(token) }
-        try await flushHistory()
         let history = recovery?.history ?? DocumentHistory(baseline: savedData, savedDigest: UUID().uuidString)
         try await journal.export(history, comments: commentState, to: url, asPDF: asPDF)
     }
@@ -1173,25 +1360,22 @@ import SwiftUI
         guard !editingBlocked, pendingHistoryEdit == nil else { return }
         captureDraftRecovery()
         guard let captured = recovery else { return }
+        let restriction = restrictMutations()
         let token = BackgroundActivityRegistry.shared.begin("Updating history", document: id, blocksEditing: true, priority: 3)
         checkpointGeneration = UUID()
         checkpointTask?.cancel()
         historyControlTask = Task { @MainActor in
-            defer { BackgroundActivityRegistry.shared.end(token) }
+            defer { mutationRestrictions.remove(restriction); BackgroundActivityRegistry.shared.end(token) }
             do {
-                try await flushJournal()
                 let baseline = try await journal.materialize(captured.history)
-                var record = captured
+                guard var record = recovery, record.id == captured.id else { return }
                 record.history = DocumentHistory(lastSequence: captured.history.lastSequence,
                     sourceBaseline: captured.history.sourceBaseline ?? captured.history.baseline,
-                    baseline: baseline, savedDigest: captured.history.savedDigest, baselineDigest: captured.history.currentDigest)
-                record.needsRecovery = hasChanges || hasUnsubmittedComment
-                nextJournalRevision += 1; record.journalRevision = nextJournalRevision
+                    baseline: baseline, savedDigest: record.history.savedDigest, baselineDigest: captured.history.currentDigest)
+                record.needsRecovery = hasSaveableChanges || hasUnsubmittedComment
                 record.history.baselineID = UUID()
-                try await journal.save(record, destructive: true)
-                historyGeneration = UUID()
                 recovery = record
-                recoveryError = nil
+                enqueueHistory(record)
             } catch { recoveryError = "History could not be cleared: \(error.localizedDescription)" }
         }
     }
@@ -1205,49 +1389,17 @@ import SwiftUI
     }
 
     func proceedWithHistoryBranchEdit() {
-        guard let action = pendingHistoryEdit, var record = recovery,
+        guard !editingBlocked, let action = pendingHistoryEdit, let record = recovery,
               pendingHistoryDocument == ObjectIdentifier(document), pendingHistoryCursor == record.history.cursor,
               pendingHistoryTip == record.history.entries.last?.id else { cancelHistoryBranchEdit(); return }
-        let token = BackgroundActivityRegistry.shared.begin("Updating history", document: id, blocksEditing: true, priority: 3)
-        checkpointGeneration = UUID()
-        checkpointTask?.cancel()
-        historyControlTask = Task { @MainActor in
-            do {
-                try await flushJournal()
-                let operation = portableOperation(action)
-                let entry = historyEntry(action, operation: operation, history: record.history)
-                record.history.entries = Array(record.history.entries.prefix(record.history.cursor)) + [entry]
-                record.history.cursor += 1
-                record.history.lastSequence = entry.sequence
-                record.history.checkpointData = nil; record.history.checkpointState = nil
-                record.needsRecovery = true
-                nextJournalRevision += 1; record.journalRevision = nextJournalRevision
-                record.history.baselineID = UUID()
-                // The new operation and removal of the future branch share one durable transaction.
-                try await journal.save(record, destructive: true)
-                historyGeneration = UUID()
-                recovery = record
-                _ = setVectorDisplayedAnnotations([])
-                try operation.apply(to: document, source: historySource)
-                CommentIO.apply(commentState.comments, to: document)
-                commentGroups = [:]; collectComments()
-                layoutRevision += 1; annotationRevision += 1
-                editsSinceCheckpoint += 1; bytesSinceCheckpoint += operation.estimatedBytes
-                cancelHistoryBranchEdit()
-                BackgroundActivityRegistry.shared.end(token)
-                if workspace.drawing.textEdit != nil { finishDrawingText() }
-                requestCheckpoint()
-            } catch {
-                recoveryError = "Later history could not be deleted: \(error.localizedDescription)"
-                cancelHistoryBranchEdit()
-                BackgroundActivityRegistry.shared.end(token)
-            }
-        }
+        cancelHistoryBranchEdit()
+        if perform(action, replacingFuture: true), workspace.drawing.textEdit != nil { finishDrawingText() }
     }
 
     @discardableResult
-    private func perform(_ action: Edit.Action) -> Bool {
-        if let history = recovery?.history, history.cursor < history.entries.count {
+    private func perform(_ action: Edit.Action, replacingFuture: Bool = false) -> Bool {
+        guard !editingBlocked else { return false }
+        if !replacingFuture, let history = recovery?.history, history.cursor < history.entries.count {
             if pendingHistoryEdit == nil {
                 pendingHistoryEdit = action
                 pendingHistoryDocument = ObjectIdentifier(document)
@@ -1257,14 +1409,22 @@ import SwiftUI
             }
             return false
         }
-        guard !editingBlocked else { return false }
         if recovery == nil {
             let state = UUID().uuidString
-            recovery = RecoveryRecord(version: 2, file: recentFile,
+            recovery = RecoveryRecord(version: 2, id: recoverySessionID, file: recentFile,
                 history: DocumentHistory(sourceBaseline: savedData, baseline: savedData, savedDigest: state, baselineDigest: state),
-                readingState: readingState, sourceDigest: nil, imageSource: imagePayload?.source, imageMetadata: imagePayload?.metadata)
+                readingState: readingState, sourceDigest: sourceFingerprint, imageSource: imagePayload?.source, imageMetadata: imagePayload?.metadata)
         }
         var operation = portableOperation(action)
+        let cost = operation.estimatedBytes
+        guard cost <= 64 * 1024 * 1024 - pendingHistoryBytes, historyAdmission.reserve(cost) else {
+            recoveryError = "This edit exceeds the available recovery buffer. Wait for storage or save a copy."
+            return false
+        }
+        if replacingFuture {
+            checkpointGeneration = UUID()
+            checkpointTask?.cancel()
+        }
         apply(action)
         operation.changes = operation.changes.map { change in
             let index = document.page(at: change.page)?.annotations.filter { !HistoryCodec.isComment($0) }.firstIndex { HistoryCodec.identity($0) == change.id }
@@ -1272,12 +1432,11 @@ import SwiftUI
                 beforeIndex: change.beforeIndex, afterIndex: change.after == nil ? nil : index)
         }
         let entry = historyEntry(action, operation: operation, history: recovery!.history)
-        recovery?.history.lastSequence = entry.sequence
-        recovery?.history.entries.append(entry)
-        recovery?.history.cursor += 1
+        HistoryEngine.accept(entry, in: &recovery!.history, replacingFuture: replacingFuture)
         editsSinceCheckpoint += 1; bytesSinceCheckpoint += operation.estimatedBytes
-        persistRecovery()
+        persistRecovery(operationBytes: cost)
         requestCheckpoint()
+        requestStandaloneSnapshot()
         return true
     }
 
@@ -1334,20 +1493,6 @@ import SwiftUI
                     afterValue: changes.first { $0.after.map(HistoryCodec.identity) == id }?.afterValue)
             }
         case .commentText: break // Comments use their independent autosave store.
-        }
-        result.changes = result.changes.map { change in
-            guard let page = document.page(at: change.page) else { return change }
-            let next: [PDFAnnotation]
-            switch action {
-            case .annotations(let added, let removed):
-                let removedIDs = Set(removed.filter { $0.page === page }.map { ObjectIdentifier($0.annotation) })
-                next = page.annotations.filter { !removedIDs.contains(ObjectIdentifier($0)) } + added.filter { $0.page === page }.map(\.annotation)
-            case .drawingAnnotations(_, let changes): next = drawingResult(changes, on: page)
-            default: next = page.annotations
-            }
-            let index = next.filter { !HistoryCodec.isComment($0) }.firstIndex { HistoryCodec.identity($0) == change.id }
-            return .init(page: change.page, id: change.id, before: change.before, after: change.after,
-                beforeIndex: change.beforeIndex, afterIndex: change.after == nil ? nil : index)
         }
         return result
     }
@@ -1426,22 +1571,6 @@ import SwiftUI
     private struct PageAnnotation {
         let page: PDFPage
         let annotation: PDFAnnotation
-    }
-
-    private nonisolated struct FileVersion: Equatable, Sendable {
-        let fileNumber: NSNumber
-        let modified: Date
-        let size: NSNumber
-
-        init?(url: URL) {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let fileNumber = attributes[.systemFileNumber] as? NSNumber,
-                  let modified = attributes[.modificationDate] as? Date,
-                  let size = attributes[.size] as? NSNumber else { return nil }
-            self.fileNumber = fileNumber
-            self.modified = modified
-            self.size = size
-        }
     }
 
     private nonisolated enum RefreshError: LocalizedError {

@@ -1,12 +1,13 @@
 import SwiftUI
 import PDFKit
+import UniformTypeIdentifiers
 
 struct HistorySidebar: View {
     @Bindable var tab: OpenedDocument
     @State private var confirmsClear = false
 
     private var canRestore: Bool {
-        !tab.editingBlocked && !tab.hasUnsubmittedComment && tab.workspace.drawing.textEdit == nil && !tab.showsHistoryBranchWarning
+        tab.canMoveHistory
     }
 
     var body: some View {
@@ -122,6 +123,10 @@ struct RecoveryManager: View {
                 HStack {
                     VStack(alignment: .leading) {
                         Text(record.file.filename)
+                        if record.standaloneSnapshotURL != nil {
+                            Text("Recovery PDF from \(record.updatedAt.formatted()). More recent edits may be missing.")
+                                .font(.caption)
+                        }
                         if let date = record.discardedAt {
                             Text("Trash expires \(date.addingTimeInterval(7 * 86400).formatted())").font(.caption)
                         }
@@ -132,7 +137,10 @@ struct RecoveryManager: View {
                             do { try await restore(record); dismiss() } catch { self.error = error.localizedDescription }
                         }
                     }
-                    if record.discardedAt == nil {
+                    if let snapshot = record.standaloneSnapshotURL {
+                        Button("Reveal PDF") { NSWorkspace.shared.activateFileViewerSelecting([snapshot]) }
+                        Button("Export PDF…") { exportSnapshot(snapshot, filename: record.file.filename) }
+                    } else if record.discardedAt == nil {
                         Button("Move to Trash") { update(record) }
                     } else {
                         Button("Delete Permanently", role: .destructive) {
@@ -164,6 +172,28 @@ struct RecoveryManager: View {
                         reload()
                     } catch { self.error = error.localizedDescription }
                 }
+            }
+        }
+    }
+
+    private func exportSnapshot(_ snapshot: URL, filename: String) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = (filename as NSString).deletingPathExtension + " Recovered.pdf"
+        panel.begin { response in
+            guard response == .OK, let destination = panel.url else { return }
+            Task { @MainActor in
+                do {
+                    try await Task.detached {
+                        let access = destination.startAccessingSecurityScopedResource()
+                        defer { if access { destination.stopAccessingSecurityScopedResource() } }
+                        let version = DestinationVersion(destination, package: false)
+                        let data = try Data(contentsOf: snapshot, options: .mappedIfSafe)
+                        let staged = try FileCommitCoordinator.stage(data, image: nil, at: destination)
+                        defer { try? FileManager.default.removeItem(at: staged.deletingLastPathComponent()) }
+                        try FileCommitCoordinator.replace(staged, destination: destination, expected: version)
+                    }.value
+                } catch { self.error = error.localizedDescription }
             }
         }
     }
@@ -208,7 +238,7 @@ struct RecoveryManager: View {
             } else { original = nil }
             let bytes = try original ?? Data(contentsOf: source)
             guard let document = PDFDocument(data: bytes) else { throw HistoryFailure.invalid }
-            CommentIO.apply(state.comments, to: document)
+            CommentIO.apply(state, to: document)
             guard let data = document.dataRepresentation() else { throw HistoryFailure.invalid }
             var record = RecoveryRecord(file: file,
                 history: DocumentHistory(baseline: data, savedDigest: "recovered-comments", baselineDigest: ImageDocumentIO.digest(data)),
@@ -256,12 +286,13 @@ struct RecoveryManager: View {
                 let root = RecoveryStore.shared.root
                 let result = try await Task.detached {
                     let store = RecoveryStore(root: root)
-                    try store.purge()
-                    return (try store.records(metadataOnly: true), try CommentRecovery.drafts(root: root), try CommentRecovery.trash(root: root))
+                    try? store.purge()
+                    return (try store.discover(), CommentRecovery.discover(root: root))
                 }.value
-                let active = Set(RecoveryLifecycle.windows.values.flatMap { $0.1 }.compactMap { $0.recovery?.id })
-                records = result.0.filter { !active.contains($0.id) }
-                commentDrafts = result.1; commentTrash = result.2
+                let active = Set(RecoveryLifecycle.windows.values.flatMap { $0.1 }.map(\.recoveryIdentity))
+                records = result.0.records.filter { !active.contains($0.id) }
+                error = (result.0.issues + result.1.issues).first
+                commentDrafts = result.1.drafts; commentTrash = result.1.trash
             } catch { self.error = error.localizedDescription }
         }
     }
@@ -270,18 +301,8 @@ struct RecoveryManager: View {
             let activity = BackgroundActivityRegistry.shared.begin("Updating recovery", document: UUID(), priority: 2)
             defer { BackgroundActivityRegistry.shared.end(activity) }
             do {
-                guard var record = try await Task.detached(operation: { try RecoveryStore.shared.record(summary.id) }).value else { return }
-                record.discardedAt = Date()
-                let journal = HistoryJournal.shared
-                try await journal.save(record)
-                await journal.close(record.id)
-                let id = record.id
-                try await Task.detached {
-                    let root = RecoveryStore.shared.root
-                    let trash = root.appendingPathComponent("Trash")
-                    try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
-                    try FileManager.default.moveItem(at: root.appendingPathComponent(id.uuidString), to: trash.appendingPathComponent(id.uuidString))
-                }.value
+                await HistoryJournal.shared.close(summary.id)
+                try await Task.detached { try RecoveryStore.shared.moveToTrash(summary.id) }.value
                 reload()
             } catch { self.error = error.localizedDescription }
         }

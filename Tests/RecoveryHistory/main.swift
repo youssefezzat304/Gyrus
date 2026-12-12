@@ -79,6 +79,7 @@ image.rotate(page: 0, by: 90)
 let packageURL = root.appendingPathComponent("Saved.gyrusimage")
 try await image.writeAsync(to: packageURL)
 precondition(!image.hasChanges && image.canUndo)
+try await image.flushHistory()
 let package = try ImageDocumentIO.readPackage(packageURL)
 let reopened = OpenedDocument(recentFile: RecentDocument(url: packageURL), document: PDFDocument(data: package.pdf)!, data: package.pdf, url: packageURL, image: package, packageURL: packageURL, recoveryStore: store)
 await reopened.waitForHistory()
@@ -99,11 +100,11 @@ let draftPage = reopened.document.page(at: 0)!
 reopened.workspace.comment = .draft(.point(draftPage, CGRect(x: 5, y: 5, width: 20, height: 20)))
 reopened.workspace.commentDraft = "Unsubmitted text"
 reopened.captureDraftRecovery()
-let draftRecord = reopened.recovery!
+var draftRecord = reopened.recovery!
+draftRecord.id = UUID()
 let draftDocument = OpenedDocument(recentFile: draftRecord.file, document: PDFDocument(data: try draftRecord.history.current)!, data: try draftRecord.history.current, url: packageURL, recoveryStore: store)
 await draftDocument.waitForHistory()
-draftDocument.recovery = draftRecord
-draftDocument.restoreDrafts()
+try await draftDocument.installRecoveredHistory(draftRecord)
 precondition(draftDocument.workspace.commentDraft == "Unsubmitted text" && draftDocument.hasUnsubmittedComment)
 try await draftDocument.discardRecoveryAsync()
 precondition(try! store.records().contains { $0.id == draftRecord.id && $0.discardedAt != nil })
@@ -134,7 +135,9 @@ precondition(commentTab.commentSaveError == nil)
 precondition(commentTab.historyEntries.count == editCount && commentTab.hasChanges)
 let commentOnDisk = PDFDocument(url: commentURL)!
 precondition(commentOnDisk.page(at: 0)!.rotation == 0, "Comment autosave must not save the pending rotation")
-precondition(commentOnDisk.page(at: 0)!.annotations.contains { $0.contents == "Latest" })
+precondition(commentOnDisk.page(at: 0)!.annotations.isEmpty, "Comment autosave must not rewrite the original")
+let localComments = try JSONDecoder().decode(CommentState.self, from: Data(contentsOf: commentTab.commentDraftStorageURL))
+precondition(localComments.comments.contains { $0.text == "Latest" })
 commentTab.undo()
 precondition(commentTab.document.page(at: 0)!.rotation == 0)
 precondition(commentTab.document.page(at: 0)!.annotations.contains { $0.contents == "Latest" })
@@ -144,7 +147,11 @@ precondition(commentTab.document.page(at: 0)!.annotations.contains { $0.contents
 let currentComment = commentTab.document.page(at: 0)!.annotations.first { $0.contents == "Latest" }!
 precondition(commentTab.updateComment(currentComment, text: ""), "Clearing text must also autosave")
 try await commentTab.flushCommentsAsync()
-precondition(PDFDocument(url: commentURL)!.page(at: 0)!.annotations.contains { $0.type == "Text" && ($0.contents ?? "").isEmpty })
+let clearedComments = try JSONDecoder().decode(CommentState.self, from: Data(contentsOf: commentTab.commentDraftStorageURL))
+precondition(clearedComments.comments.contains { $0.text.isEmpty })
+try await commentTab.saveAsync()
+let afterClear = PDFDocument(url: commentURL)!.page(at: 0)!.annotations
+precondition(afterClear.contains { $0.type == "Text" && ($0.contents ?? "").isEmpty }, "Saved annotations: \(afterClear.map { ($0.type, $0.contents) })")
 // A new draft remains a draft across reopening and is stored separately from document history.
 commentTab.workspace.comment = .draft(.point(commentTab.document.page(at: 0)!, CGRect(x: 30, y: 30, width: 18, height: 18)))
 commentTab.workspace.commentDraft = "Never submitted"
@@ -155,4 +162,41 @@ let commentReopen = OpenedDocument(recentFile: RecentDocument(url: commentURL), 
 await commentReopen.waitForHistory()
 precondition(commentReopen.workspace.commentDraft == "Never submitted")
 precondition(commentReopen.hasUnsubmittedComment)
-print("PASS: immediate comment autosave, independent undo/redo, unrelated edits remain unsaved, empty edits, draft reopening")
+print("PASS: local comment autosave, explicit PDF embedding, independent undo/redo, empty edits, draft reopening")
+
+let externallyChanged = PDFDocument()
+externallyChanged.insert(PDFPage(), at: 0)
+let thirdParty = PDFAnnotation(bounds: CGRect(x: 12, y: 12, width: 18, height: 18), forType: .text, withProperties: nil)
+thirdParty.contents = "Added outside Gyrus"
+externallyChanged.page(at: 0)!.addAnnotation(thirdParty)
+let externalData = externallyChanged.dataRepresentation()!
+try externalData.write(to: commentURL, options: .atomic)
+let externalTab = OpenedDocument(recentFile: RecentDocument(url: commentURL), document: PDFDocument(data: externalData)!,
+    data: externalData, url: commentURL, recoveryStore: store)
+await externalTab.waitForHistory()
+precondition(!externalTab.hasUnsubmittedComment && externalTab.commentDraftStorageURL != commentTab.commentDraftStorageURL)
+let externalPage = externalTab.document.page(at: 0)!
+precondition(externalPage.annotations.contains { $0.contents == "Added outside Gyrus" })
+precondition(externalTab.addPageComment("Local addition", to: .point(externalPage, CGRect(x: 40, y: 40, width: 18, height: 18))) != nil)
+try await externalTab.saveAsync()
+let mergedPDF = PDFDocument(url: commentURL)!
+let notes = Set(mergedPDF.page(at: 0)!.annotations.compactMap(\.contents))
+precondition(notes.contains("Added outside Gyrus") && notes.contains("Local addition"))
+let oldDraft = try JSONDecoder().decode(CommentState.self, from: Data(contentsOf: commentTab.commentDraftStorageURL))
+precondition(oldDraft.draft?.text == "Never submitted")
+print("PASS: stale sidecar isolation, native comments preserved, and earlier draft retained")
+
+let sidecarFailureFile = root.appendingPathComponent("Unavailable-sidecar.pdf")
+try originalData.write(to: sidecarFailureFile)
+let sidecarFailure = OpenedDocument(recentFile: RecentDocument(url: sidecarFailureFile), document: PDFDocument(data: originalData)!,
+    data: originalData, url: sidecarFailureFile, recoveryStore: RecoveryStore(root: blockedRoot))
+await sidecarFailure.waitForHistory()
+sidecarFailure.rotate(page: 0, by: 90)
+let sidecarPage = sidecarFailure.document.page(at: 0)!
+precondition(sidecarFailure.addPageComment("Rescue from memory", to: .point(sidecarPage, CGRect(x: 10, y: 10, width: 18, height: 18))) != nil)
+do { try await sidecarFailure.flushCommentsAsync(); fatalError("Sidecar write must fail") } catch {}
+try await sidecarFailure.saveAsync()
+let savedFromMemory = PDFDocument(url: sidecarFailureFile)!
+precondition(savedFromMemory.page(at: 0)!.rotation == 90 && savedFromMemory.page(at: 0)!.annotations.contains { $0.contents == "Rescue from memory" })
+try await sidecarFailure.prepareToClose()
+print("PASS: original Save and Close with both local stores unavailable")

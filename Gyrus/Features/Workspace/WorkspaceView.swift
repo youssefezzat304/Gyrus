@@ -88,7 +88,7 @@ struct WorkspaceView: View {
         .onChange(of: historyCapacity) { _, _ in tab.persistRecovery() }
         .onChange(of: runtime.commentDraft) { _, _ in tab.saveCommentDraft() }
         .onChange(of: runtime.drawing.textDraft) { _, _ in scheduleDraftRecovery() }
-        .onChange(of: tab.hasChanges) { _, hasChanges in
+        .onChange(of: tab.hasSaveableChanges) { _, hasChanges in
             if hasChanges { tab.isPreview = false }
         }
         .onChange(of: tab.annotationRevision) { _, _ in
@@ -316,7 +316,7 @@ struct WorkspaceView: View {
                                            dismissTextSelection()
                                        },
                                        close: closeComment, delete: deleteOpenComment,
-                                       saveStatus: tab.commentSaveStatus, canEdit: tab.canAnnotate,
+                                       saveStatus: tab.commentSaveStatus, canEdit: tab.canEditComments,
                                        updateNote: updateOpenComment,
                                        onFrameChange: { runtime.commentCardFrame = $0 }, draft: $runtime.commentDraft)
                             .id(comment.id)
@@ -543,7 +543,10 @@ struct WorkspaceView: View {
 
     private func closeComment() {
         if case .note(let annotation) = runtime.comment?.content {
-            _ = tab.updateComment(annotation, text: runtime.commentDraft)
+            if tab.hasUnsubmittedComment && !tab.updateComment(annotation, text: runtime.commentDraft) {
+                tab.saveCommentDraft()
+                return
+            }
         }
         dismissComment()
     }
@@ -712,7 +715,7 @@ struct ReaderWindowToolbar: ToolbarContent {
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .navigation) {
-            ReaderButton("Save", symbol: "square.and.arrow.down", action: tab.hasChanges ? save : nil)
+            ReaderButton("Save", symbol: "square.and.arrow.down", action: tab.hasSaveableChanges ? save : nil)
                 .help("Save")
         }
         .sharedBackgroundVisibility(.hidden)

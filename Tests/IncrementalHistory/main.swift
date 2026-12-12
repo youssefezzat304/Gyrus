@@ -31,6 +31,20 @@ if CommandLine.arguments.count == 5 && CommandLine.arguments[1] == "--journal-in
     try JournalDatabase(root: root, fault: { if $0 == stage { kill(getpid(), SIGKILL) } }).store(record, destructive: false)
     fatalError("Crash boundary was not reached")
 }
+if CommandLine.arguments.count == 5 && CommandLine.arguments[1] == "--save-interrupt" {
+    let application = NSApplication.shared
+    let root = URL(fileURLWithPath: CommandLine.arguments[2])
+    let id = UUID(uuidString: CommandLine.arguments[3])!
+    let stage = CommandLine.arguments[4]
+    let record = try RecoveryStore(root: root).record(id)!
+    let file = record.file.url
+    let request = SaveRequest(session: id, generation: UUID(), history: record.history,
+        state: DocumentStateID(rawValue: record.history.currentDigest!), revision: record.journalRevision ?? 0, comments: CommentState(comments: [], draft: nil),
+        commentRevision: 0, destination: file, expectedData: try Data(contentsOf: file), selectedVersion: nil,
+        image: nil, emergencyPDF: nil)
+    _ = try await SaveService(root: root, fault: { if $0 == stage { kill(getpid(), SIGKILL) } }).write(request)
+    fatalError("Save crash boundary was not reached")
+}
 nonisolated final class ManualActivityClock: @unchecked Sendable {
     private let lock = NSLock()
     private var current: UInt64 = 0
@@ -104,7 +118,7 @@ catch is CancellationError {}
 precondition(tab.hasChanges && tab.historyEntries.count == 2)
 let recordID = tab.recovery!.id
 let stored = try await Task.detached { try store.record(recordID) }.value!
-precondition(stored.version == 2 && stored.history.entries.count == 2)
+precondition(stored.version == 3 && stored.history.entries.count == 2)
 tab.undo()
 precondition(document.page(at: 1)!.rotation == 0 && tab.canRedo)
 tab.redo()
@@ -177,7 +191,8 @@ operationPage.addAnnotation(nativeComment)
 try drawingOperation.apply(to: operationDoc, source: operationDoc)
 precondition(operationPage.annotations.compactMap(PDFDrawing.read).first?.id == signature.id)
 try drawingOperation.apply(to: operationDoc, source: operationDoc, reverse: true)
-precondition(operationPage.annotations == [nativeComment])
+// PDFKit may materialize the text note's native popup when the page is edited.
+precondition(operationPage.annotations.filter { $0.type != "Popup" } == [nativeComment])
 
 // Checkpoints and bounded retention replay the same state, including the redo side of the cursor.
 var bounded = DocumentHistory(baseline: original, savedDigest: "start", baselineDigest: "start")
@@ -197,8 +212,10 @@ bounded.cursor += 1
 let boundedTip = try await journal.materialize(bounded)
 precondition(PDFDocument(data: boundedTip)!.page(at: 0)!.rotation == 0)
 
-for boundary in ["beforeCommit", "afterCommit"] {
-    let crashRoot = root.appendingPathComponent(boundary)
+let crashTrials = max(1, Int(ProcessInfo.processInfo.environment["GYRUS_CRASH_TRIALS"] ?? "1") ?? 1)
+for boundary in ["afterArtifactPublication", "beforeCommit", "afterCommit"] {
+  for index in 0..<crashTrials {
+    let crashRoot = root.appendingPathComponent("\(boundary)-\(index)")
     let crashJournal = HistoryJournal(root: crashRoot)
     var base = RecoveryRecord(version: 2, file: RecentDocument(url: file),
         history: DocumentHistory(baseline: original, savedDigest: "start", baselineDigest: "start"), readingState: PDFReadingState())
@@ -212,9 +229,10 @@ for boundary in ["beforeCommit", "afterCommit"] {
     await Task.detached { child.waitUntilExit() }.value
     precondition(child.terminationReason == .uncaughtSignal)
     let restarted = try await Task.detached { [base] in try RecoveryStore(root: crashRoot).record(base.id) }.value!
-    precondition(restarted.history.entries.count == (boundary == "beforeCommit" ? 0 : 1))
+    precondition(restarted.history.entries.count == (boundary == "afterCommit" ? 1 : 0))
     let restartBytes = try await crashJournal.materialize(restarted.history)
-    precondition(PDFDocument(data: restartBytes)!.page(at: 0)!.rotation == (boundary == "beforeCommit" ? 0 : 90))
+    precondition(PDFDocument(data: restartBytes)!.page(at: 0)!.rotation == (boundary == "afterCommit" ? 90 : 0))
+  }
 }
 // Failed commits preserve the last durable state and remain retryable.
 let failing = HistoryJournal(root: root, fault: { stage in
@@ -272,9 +290,12 @@ saveGate.release.signal()
 try await savingTask.value
 precondition(racing.hasChanges && racing.document.page(at: 0)!.rotation == 180)
 let raceSaved = PDFDocument(url: raceFile)!
-precondition(raceSaved.page(at: 0)!.rotation == 90 && raceSaved.page(at: 0)!.annotations.contains { $0.contents == "During Save" })
+precondition(raceSaved.page(at: 0)!.rotation == 90 && !raceSaved.page(at: 0)!.annotations.contains { $0.contents == "During Save" })
+precondition(racing.hasSaveableChanges && racing.document.page(at: 0)!.annotations.contains { $0.contents == "During Save" })
 racing.undo()
 precondition(!racing.hasChanges && racing.document.page(at: 0)!.annotations.contains { $0.contents == "During Save" })
+try await racing.saveAsync()
+precondition(PDFDocument(url: raceFile)!.page(at: 0)!.annotations.contains { $0.contents == "During Save" })
 _ = raceComment
 
 // Imported native annotations retain properties through immutable source references.
@@ -373,7 +394,7 @@ let unavailable = OpenedDocument(recentFile: RecentDocument(url: unavailableFile
 await unavailable.waitForHistory()
 unavailable.rotate(page: 0, by: 90)
 do { try await unavailable.flushHistory(); fatalError("Storage failure must be reported") } catch {}
-precondition(unavailable.editingBlocked && unavailable.recoveryError != nil)
+precondition(!unavailable.editingBlocked && unavailable.recoveryError != nil)
 let rescue = root.appendingPathComponent("Rescued.pdf")
 try await unavailable.writeAsync(to: rescue)
 precondition(PDFDocument(url: rescue)!.page(at: 0)!.rotation == 90)
@@ -382,3 +403,148 @@ precondition(unavailable.recoveryError != nil)
 precondition(afterFailure.history.baseline == beforeFailure.history.baseline)
 precondition(afterFailure.history.checkpointData == beforeFailure.history.checkpointData)
 print("PASS: Save As escape hatch preserves original and visible edits during a recovery failure")
+
+let atomic = PDFDocument()
+atomic.insert(PDFPage(), at: 0)
+let goodRotation = HistoryOperation(rotations: [.init(page: 0, before: 0, after: 90)])
+let invalidRotation = HistoryOperation(rotations: [.init(page: 3, before: 0, after: 90)])
+do {
+    try PreparedHistoryMutation([goodRotation, invalidRotation], document: atomic, source: atomic, reverse: false).apply()
+    fatalError("An invalid transition must throw")
+} catch {}
+precondition(atomic.page(at: 0)!.rotation == 0)
+
+let originalRescue = root.appendingPathComponent("Original-rescue.pdf")
+try original.write(to: originalRescue)
+let recoveryFailure = OpenedDocument(recentFile: RecentDocument(url: originalRescue), document: PDFDocument(data: original)!,
+    data: original, url: originalRescue, recoveryStore: RecoveryStore(root: unavailableRoot),
+    historyJournal: HistoryJournal(root: unavailableRoot, fault: { stage in
+        if stage == "beforeTransaction" { throw HistoryFailure.storage("Injected write failure") }
+    }))
+await recoveryFailure.waitForHistory()
+recoveryFailure.rotate(page: 0, by: 90)
+do { try await recoveryFailure.flushHistory(); fatalError("Injected write failure must throw") } catch {}
+try await recoveryFailure.saveAsync()
+precondition(PDFDocument(url: originalRescue)!.page(at: 0)!.rotation == 90 && !recoveryFailure.hasChanges)
+try await recoveryFailure.prepareToClose()
+
+let conflictFile = root.appendingPathComponent("Conflict.pdf")
+try original.write(to: conflictFile)
+let conflictGate = WriterGate(stage: "beforeSourceReplacement")
+let conflictRoot = root.appendingPathComponent("Conflict-recovery")
+let conflicting = OpenedDocument(recentFile: RecentDocument(url: conflictFile), document: PDFDocument(data: original)!,
+    data: original, url: conflictFile, recoveryStore: RecoveryStore(root: conflictRoot),
+    historyJournal: HistoryJournal(root: conflictRoot, fault: conflictGate.intercept))
+await conflicting.waitForHistory()
+conflicting.rotate(page: 0, by: 90)
+let conflict = Task { @MainActor in try await conflicting.saveAsync() }
+await Task.detached { conflictGate.entered.wait() }.value
+let replacement = PDFDocument(data: original)!
+replacement.page(at: 0)!.rotation = 180
+let replacementBytes = replacement.dataRepresentation()!
+try replacementBytes.write(to: conflictFile, options: .atomic)
+conflictGate.release.signal()
+do { try await conflict.value; fatalError("Replacement must detect an external writer") } catch FileCommitFailure.externalChange {}
+precondition(conflicting.hasChanges && PDFDocument(url: conflictFile)!.page(at: 0)!.rotation == 180)
+print("PASS: atomic replay preparation, original Save and Close with failed journal, versioned external-change conflict")
+
+let isolatedRoot = root.appendingPathComponent("Isolated-recovery")
+let isolatedStore = RecoveryStore(root: isolatedRoot)
+let corrupt = isolatedRoot.appendingPathComponent(UUID().uuidString)
+try FileManager.default.createDirectory(at: corrupt, withIntermediateDirectories: true)
+try Data("broken".utf8).write(to: corrupt.appendingPathComponent("session-v3.sqlite"))
+var healthy = RecoveryRecord(version: 3, file: RecentDocument(url: file),
+    history: DocumentHistory(baseline: original, savedDigest: "initial", baselineDigest: "initial"), readingState: PDFReadingState())
+healthy.history.entries = [.init(title: "Rotation", page: 1, date: Date(), operation: goodRotation, resultDigest: "changed")]
+healthy.history.cursor = 1
+try await HistoryJournal(root: isolatedRoot).save(healthy)
+let isolated = try isolatedStore.discover()
+precondition(isolated.records.map(\.id) == [healthy.id] && isolated.issues.count == 1)
+try RecoverySnapshot.publish(healthy, comments: CommentState(comments: [], draft: nil), commentRevision: 0, generation: UUID(), root: isolatedRoot)
+let healthyDB = isolatedRoot.appendingPathComponent(healthy.id.uuidString).appendingPathComponent("session-v3.sqlite")
+try Data("broken".utf8).write(to: healthyDB, options: .atomic)
+let fallback = try isolatedStore.record(healthy.id)!
+precondition(fallback.standaloneSnapshotURL != nil && PDFDocument(data: fallback.history.baseline)!.page(at: 0)!.rotation == 90)
+print("PASS: damaged journal isolation and standalone recovery without SQLite")
+
+let maintenanceGate = WriterGate(stage: "beforeMaterialize")
+let maintenanceJournal = HistoryJournal(root: isolatedRoot, fault: { maintenanceGate.intercept($0) })
+let maintenanceHistory = healthy.history
+let maintenanceTask = Task { try await maintenanceJournal.materialize(maintenanceHistory) }
+let maintenanceEntered = await Task.detached { maintenanceGate.entered.wait(timeout: .now() + .seconds(5)) == .success }.value
+precondition(maintenanceEntered)
+do {
+    defer { maintenanceGate.release.signal() }
+    let anotherFile = root.appendingPathComponent("Independent-save.pdf")
+    try original.write(to: anotherFile)
+    let independent = OpenedDocument(recentFile: RecentDocument(url: anotherFile), document: PDFDocument(data: original)!,
+        data: original, url: anotherFile, recoveryStore: isolatedStore)
+    await independent.waitForHistory()
+    independent.rotate(page: 0, by: 90)
+    try await independent.flushHistory()
+    try await independent.saveAsync()
+    precondition(PDFDocument(url: anotherFile)!.page(at: 0)!.rotation == 90)
+}
+_ = try await maintenanceTask.value
+print("PASS: blocked maintenance leaves another session's journal and Save available")
+
+let smallCrashPDF = PDFDocument()
+smallCrashPDF.insert(PDFPage(), at: 0)
+let smallCrashBytes = smallCrashPDF.dataRepresentation()!
+for boundary in ["beforeSourceReplacement", "afterSourceReplacement"] {
+    for index in 0..<crashTrials {
+        let crashRoot = root.appendingPathComponent("\(boundary)-\(index)")
+        try FileManager.default.createDirectory(at: crashRoot, withIntermediateDirectories: true)
+        let pdf = crashRoot.appendingPathComponent("Commit.pdf")
+        try smallCrashBytes.write(to: pdf)
+        var record = RecoveryRecord(version: 3, file: RecentDocument(url: pdf),
+            history: DocumentHistory(baseline: smallCrashBytes, savedDigest: "initial", baselineDigest: "initial"), readingState: PDFReadingState())
+        record.history.entries = [.init(title: "Rotation", page: 1, date: Date(), operation: goodRotation, resultDigest: "changed")]
+        record.history.cursor = 1
+        let journal = HistoryJournal(root: crashRoot)
+        try await journal.save(record)
+        await journal.close(record.id)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        child.arguments = ["--save-interrupt", crashRoot.path, record.id.uuidString, boundary]
+        try child.run()
+        await Task.detached { child.waitUntilExit() }.value
+        precondition(child.terminationReason == .uncaughtSignal && child.terminationStatus == SIGKILL)
+        let after = boundary == "afterSourceReplacement"
+        let repaired = try RecoveryStore(root: crashRoot).record(record.id)!
+        precondition(repaired.history.savedDigest == (after ? "changed" : "initial") && repaired.needsRecovery == !after)
+        precondition(PDFDocument(url: pdf)!.page(at: 0)!.rotation == (after ? 90 : 0))
+    }
+}
+print("PASS: \(5 * crashTrials) process interruptions across five journal and file publication boundaries")
+
+var seed: UInt64 = 0x5245564953494F4E
+var model = [0]
+var cursor = 0
+var timeline = DocumentHistory(baseline: smallCrashBytes, savedDigest: "start", baselineDigest: "start")
+let modelPDF = PDFDocument(data: smallCrashBytes)!
+for index in 0..<4_000 {
+    seed = seed &* 2_862_933_555_777_941_757 &+ 3_037_000_493
+    let choice = Int((seed >> 32) % 4)
+    switch choice {
+    case 0, 1:
+        let before = model[cursor]
+        let next = (before + 90) % 360
+        let operation = HistoryOperation(rotations: [.init(page: 0, before: before, after: next)])
+        let action = HistoryAction(title: "Rotate", page: 1, date: Date(), operation: operation,
+            sequence: index + 1, resultDigest: String(index + 1))
+        try operation.apply(to: modelPDF, source: modelPDF)
+        HistoryEngine.accept(action, in: &timeline, replacingFuture: cursor + 1 < model.count)
+        model = Array(model.prefix(cursor + 1)) + [next]
+        cursor += 1
+    default:
+        let destination = min(model.count - 1, max(0, cursor + (choice == 2 ? -1 : 1)))
+        let transition = try HistoryEngine.transition(in: timeline, to: destination)
+        try PreparedHistoryMutation(transition.operations, document: modelPDF, source: modelPDF, reverse: transition.reverse).apply()
+        timeline.cursor = destination
+        cursor = destination
+    }
+    precondition(timeline.cursor == cursor && timeline.entries.count + 1 == model.count)
+    precondition(modelPDF.page(at: 0)!.rotation == model[cursor])
+}
+print("PASS: 4,000 deterministic edit, undo, redo, and branch transitions against a reference model")
