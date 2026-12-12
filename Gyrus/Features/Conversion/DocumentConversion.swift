@@ -24,7 +24,7 @@ enum ConversionFormat: String {
 
     var contentType: UTType {
         switch self {
-        case .docx: UTType(importedAs: "org.openxmlformats.wordprocessingml.document")
+        case .docx: UTType("org.openxmlformats.wordprocessingml.document")!
         case .rtf: .rtf
         case .text: .plainText
         case .png: .png

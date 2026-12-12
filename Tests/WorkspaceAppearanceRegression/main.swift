@@ -38,6 +38,7 @@ var reading = PDFReadingState()
 reading.sidebar.select(.outline)
 let tab = OpenedDocument(recentFile: RecentDocument(url: url), document: document,
                     data: document.dataRepresentation()!, url: url, readingState: reading)
+await tab.waitForHistory()
 let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1280, height: 820),
                       styleMask: [.titled, .resizable], backing: .buffered, defer: false)
 func render<V: View>(_ content: V, size: CGSize, name: String) throws -> NSHostingView<V> {
@@ -113,7 +114,7 @@ let homeFiles: [RecentDocument] = try (1...30).map { index in
     if index < 30 { try document.dataRepresentation()!.write(to: file) }
     return RecentDocument(url: file)
 }
-try MainActor.assumeIsolated {
+try await { @MainActor in
     for scheme: ColorScheme in [.dark, .light] {
         for size in [CGSize(width: 960, height: 600), CGSize(width: 1280, height: 820), CGSize(width: 1600, height: 1000)] {
             let root = ContentView.workspaceFixture(tabs: [tab], home: false, defaults: defaults)
@@ -167,6 +168,7 @@ try MainActor.assumeIsolated {
         return OpenedDocument(recentFile: RecentDocument(url: file), document: document,
                          data: document.dataRepresentation()!, url: file, readingState: reading)
     }
+    for tab in longTabs { await tab.waitForHistory() }
     for scheme: ColorScheme in [.dark, .light] {
         _ = try render(ContentView.workspaceFixture(tabs: longTabs, home: false, defaults: defaults)
             .defaultAppStorage(defaults).environment(\.colorScheme, scheme),
@@ -179,6 +181,7 @@ try MainActor.assumeIsolated {
         return OpenedDocument(recentFile: source.recentFile, document: PDFDocument(data: source.document.dataRepresentation()!)!,
                          data: source.document.dataRepresentation()!, url: source.recentFile.url, readingState: state)
     }
+    for tab in splitDocuments { await tab.waitForHistory() }
     let splitSidebars = WorkspaceSidebarState(layout: splitDocuments[0].readingState.sidebar)
     let splitHost = try render(ContentView.workspaceFixture(tabs: splitDocuments, home: false, defaults: defaults, split: true, sidebars: splitSidebars)
         .defaultAppStorage(defaults).environment(\.colorScheme, .dark),
@@ -198,7 +201,7 @@ try MainActor.assumeIsolated {
     let splitSizes = splitCanvases.map { $0.bounds.size }
     let splitScales = splitCanvases.map { $0.scaleFactor }
     splitSidebars.showsSearch = true
-    RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+    try await Task.sleep(for: .seconds(0.4))
     check(splitCanvases.map { $0.bounds.size } == splitSizes, "Opening overlays must not resize either split PDF")
     check(zip(splitCanvases, splitScales).allSatisfy { abs($0.0.scaleFactor - $0.1) < 0.001 }, "Opening overlays must preserve both PDF scales")
     let firstCanvas = splitCanvases.first { $0.document === splitDocuments[0].document }!
@@ -208,7 +211,7 @@ try MainActor.assumeIsolated {
     check(firstCanvas.isActive && !secondCanvas.isActive, "Interacting with the right sidebar must not activate the PDF below it")
     click(splitHost.convert(CGPoint(x: secondCanvas.bounds.midX, y: secondCanvas.bounds.midY), from: secondCanvas), in: splitHost)
     splitSidebars.showsSearch = false
-    RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+    try await Task.sleep(for: .seconds(0.4))
     let inactivePageBeforeThumbnail = splitDocuments[0].readingState.page
     click(CGPoint(x: 180, y: 310), in: splitHost)
     check(splitDocuments[1].readingState.page == 2 && splitDocuments[0].readingState.page == inactivePageBeforeThumbnail,
@@ -240,6 +243,7 @@ try MainActor.assumeIsolated {
     let thirdURL = output.appendingPathComponent("Third.pdf")
     let third = OpenedDocument(recentFile: RecentDocument(url: thirdURL), document: document,
                           data: document.dataRepresentation()!, url: thirdURL, readingState: reading)
+    await third.waitForHistory()
     let grouped = [splitDocuments[0], splitDocuments[1], third]
     let reversedPaneOrder = [splitDocuments[1].id, splitDocuments[0].id]
     let screenOrdered = DocumentTabOrdering.connected(grouped, group: reversedPaneOrder)
@@ -295,12 +299,12 @@ try MainActor.assumeIsolated {
     let darkGroupColor = try captureGroupTheme("group-theme-dark")
     check(darkGroupColor.redComponent < 0.1, "Dark grouped-tab background")
     theme.scheme = .light
-    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    try await Task.sleep(for: .seconds(0.25))
     let lightGroupColor = try captureGroupTheme("group-theme-switched-light")
     check(lightGroupColor.redComponent > 0.6,
           "An existing grouped tab bar must update to a light background when the theme changes")
     theme.scheme = .dark
-    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    try await Task.sleep(for: .seconds(0.25))
     let restoredGroupColor = try captureGroupTheme("group-theme-restored-dark")
     check(restoredGroupColor.redComponent < 0.1,
           "The same grouped tab bar must switch back to dark appearance")
@@ -328,7 +332,7 @@ try MainActor.assumeIsolated {
     check(sharedSidebars.layout.isSelected(.outline), "Outline rail button must update workspace panel selection")
     sharedSidebars.showsSearch = true
     // Let the floating panel transition finish before comparing native PDF view widths.
-    RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+    try await Task.sleep(for: .seconds(0.4))
     let beforeSwitch = descendants(sidebarHost).compactMap { $0 as? PDFCanvas.DocumentView }.first!
     let widthWithBothSidebars = beforeSwitch.bounds.width
     check(beforeSwitch === fullCanvas && beforeSwitch.bounds.size == fullBounds,
@@ -383,19 +387,19 @@ try MainActor.assumeIsolated {
     let zoomView = descendants(reader).compactMap { $0 as? PDFCanvas.DocumentView }.first!
     let center = CGPoint(x: zoomView.bounds.midX, y: zoomView.bounds.midY)
     zoomView.magnify(by: 0.2, at: center)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    try await Task.sleep(for: .seconds(0.2))
     check(tab.readingState.zoomPercent == 120, "Pinching out must synchronize the zoom percentage")
     let scale = zoomView.scaleFactor
     zoomView.updateScale()
     check(abs(zoomView.scaleFactor - scale) < 0.001, "Layout must retain pinch zoom")
     zoomView.magnify(by: -0.25, at: center)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    try await Task.sleep(for: .seconds(0.2))
     check(tab.readingState.zoomPercent == 90, "Pinching in must reduce the zoom percentage")
     zoomView.magnify(by: 100, at: center)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    try await Task.sleep(for: .seconds(0.2))
     check(tab.readingState.zoomPercent == 400, "Pinch zoom upper limit")
     zoomView.magnify(by: -1, at: center)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    try await Task.sleep(for: .seconds(0.2))
     check(tab.readingState.zoomPercent == 50, "Pinch zoom lower limit")
     tab.readingState.zoomPercent = 100
     tab.readingState.sidebar.select(.outline)
@@ -407,7 +411,7 @@ try MainActor.assumeIsolated {
     click(CGPoint(x: 23, y: 288), in: annotated)
     check(descendants(annotated).contains { $0 is PDFDrawingInspectorHostingView }, "Annotation rail button must open its inspector")
     annotationSidebars.showsSearch = true
-    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    try await Task.sleep(for: .seconds(0.2))
     check(descendants(annotated).contains { $0 is PDFDrawingInspectorHostingView }, "Opening search must retain annotation mode")
     let bitmap = annotated.bitmapImageRepForCachingDisplay(in: annotated.bounds)!
     annotated.cacheDisplay(in: annotated.bounds, to: bitmap)
@@ -438,12 +442,12 @@ try MainActor.assumeIsolated {
     if let event = app.nextEvent(matching: .leftMouseUp, until: Date().addingTimeInterval(0.2), inMode: .default, dequeue: true) {
         app.sendEvent(event)
     }
-    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    try await Task.sleep(for: .seconds(0.2))
     check(!finished && session.textEdit != nil, "Inspector interaction must retain editing")
     check(session.textEdit!.drawing.resolvedTextStyle.fontSize == 12, "Font button must apply formatting")
     check(input.selectedRange() == selection && input.string == note.text, "Formatting must preserve selected text")
     print("PASS: themed native inspector applies formatting without losing editing or selection")
-}
+}()
 window.orderOut(nil)
 print("Artifacts: \(output.path)")
 

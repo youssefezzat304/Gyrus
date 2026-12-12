@@ -38,12 +38,13 @@ check(document.pageCount == 1, "Image has a single canvas")
 check(document.page(at: 0)!.bounds(for: .mediaBox).size == CGSize(width: 120, height: 80), "Pixel dimensions define 100%")
 let tab = OpenedDocument(recentFile: RecentDocument(url: sourceURL), document: document,
                          data: payload.pdf, url: sourceURL, image: payload)
+await tab.waitForHistory()
 check(tab.capabilities.isImage && !tab.capabilities.sourceText && !tab.capabilities.paginated && !tab.capabilities.outline,
       "Images disable PDF-only capabilities")
 check(tab.canAnnotate && tab.canEdit && tab.needsImageSaveLocation, "Images allow editing with separate save")
 let page = document.page(at: 0)!
 let clearExport = root.appendingPathComponent("Transparency.png")
-try tab.exportImage(to: clearExport, asPDF: false)
+try await tab.exportImageAsync(to: clearExport, asPDF: false)
 let clearBitmap = NSBitmapImageRep(data: try Data(contentsOf: clearExport))!
 check(clearBitmap.colorAt(x: 100, y: 1)!.alphaComponent < 0.1, "Transparent image pixels survive PNG export")
 let note = PDFDrawing(kind: .note, style: .standard(for: .note), points: [CGPoint(x: 5, y: 5), CGPoint(x: 110, y: 70)], text: "Editable note")
@@ -54,7 +55,7 @@ check(page.annotations.isEmpty && !tab.hasChanges, "Undo removes annotation")
 tab.redo()
 check(page.annotations.count == 1, "Redo restores annotation")
 let package = root.appendingPathComponent("Edited.gyrusimage")
-try tab.write(to: package)
+try await tab.writeAsync(to: package)
 check(!tab.hasChanges && !tab.needsImageSaveLocation, "Successful save updates clean state")
 check(ImageDocumentIO.sameFile(ImageCompanions.package(for: sourceURL), package), "Reopening original locates companion")
 check(try! Data(contentsOf: sourceURL) == source, "Save preserves original image bytes")
@@ -65,8 +66,8 @@ check(stored.source == source, "Package embeds original image")
 
 let png = root.appendingPathComponent("Export.png")
 let pdf = root.appendingPathComponent("Export.pdf")
-try tab.exportImage(to: png, asPDF: false)
-try tab.exportImage(to: pdf, asPDF: true)
+try await tab.exportImageAsync(to: png, asPDF: false)
+try await tab.exportImageAsync(to: pdf, asPDF: true)
 check(!tab.hasChanges && tab.recentFile.url == package, "Export does not change document identity or save state")
 check(NSBitmapImageRep(data: try! Data(contentsOf: png))!.pixelsWide == 120, "PNG uses original width")
 let exportedDocument = PDFDocument(url: pdf)!
@@ -77,14 +78,14 @@ let notePixel = nativePreview.colorAt(x: nativePreview.pixelsWide / 2, y: native
 check(notePixel.redComponent > 0.7 && notePixel.greenComponent > 0.5 && notePixel.blueComponent < 0.7,
       "Exported note is visible in native PDF rendering, not only the Gyrus overlay")
 tab.rotate(page: 0, by: 90)
-try tab.exportImage(to: png, asPDF: false)
+try await tab.exportImageAsync(to: png, asPDF: false)
 let rotatedPNG = NSBitmapImageRep(data: try Data(contentsOf: png))!
 check(rotatedPNG.pixelsWide == 80 && rotatedPNG.pixelsHigh == 120, "Rotation swaps PNG dimensions")
 check(rotatedPNG.colorAt(x: 2, y: 100)!.usingColorSpace(.deviceRGB)!.greenComponent > 0.7,
       "Rotated PNG moves pixels with the page rather than clipping the original")
 check(rotatedPNG.colorAt(x: 77, y: 100)!.alphaComponent < 0.1, "Rotation preserves transparency")
 check(tab.hasChanges, "Export does not mark rotated document saved")
-try tab.save()
+try await tab.saveAsync()
 check(!tab.hasChanges, "Subsequent Save updates companion")
 
 // Move the package away from its source: it remains self-contained.
@@ -94,7 +95,7 @@ check(try! ImageDocumentIO.readPackage(portable).source == source, "Moved packag
 // A changed on-disk companion must not be overwritten silently.
 try Data("corrupt".utf8).write(to: package.appendingPathComponent("annotations.pdf"))
 tab.rotate(page: 0, by: 90)
-do { try tab.save(); fatalError("External edits must be detected") } catch { check(tab.hasChanges, "Failed save preserves edits") }
+do { try await tab.saveAsync(); fatalError("External edits must be detected") } catch { check(tab.hasChanges, "Failed save preserves edits") }
 let bad = root.appendingPathComponent("Bad.png")
 try Data("bad".utf8).write(to: bad)
 do { _ = try ImageDocumentIO.decode(Data("bad".utf8), filename: "Bad.png"); fatalError("Reject corrupt image") } catch {}
@@ -109,8 +110,7 @@ let multiple = try ImageDocumentIO.decode(encoded(.tiff, frames: 2)!, filename: 
 check(PDFDocument(data: multiple.pdf)!.pageCount == 1, "Use first frame only")
 
 // Exercise asynchronous loading, source-change protection, and both kinds in the native workspace.
-var finished = false
-Task { @MainActor in
+let workspaceTask = Task { @MainActor in
     do {
         let loaded = try await ImageDocumentIO.load(portable, companion: nil)
         check(loaded.image != nil && loaded.packageURL == portable, "Load portable package")
@@ -122,6 +122,8 @@ Task { @MainActor in
         check(pdfTab.capabilities.sourceText && pdfTab.capabilities.paginated, "PDF capabilities remain enabled")
         let imageTab = OpenedDocument(recentFile: RecentDocument(url: portable), document: PDFDocument(data: loaded.data)!,
                                        data: loaded.data, url: portable, image: loaded.image, packageURL: portable)
+        await pdfTab.waitForHistory()
+        await imageTab.waitForHistory()
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1280, height: 820),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         let defaults = UserDefaults(suiteName: "GyrusImageTests")!
@@ -147,6 +149,5 @@ Task { @MainActor in
         defaults.removePersistentDomain(forName: "GyrusImageTests")
         print("PASS: image loading, EXIF orientation, frame limits, annotations, undo/redo, portable saves, export dimensions, source protection, and mixed workspace rendering")
     } catch { fatalError("Image regression failed: \(error)") }
-    finished = true
 }
-while !finished { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+await workspaceTask.value

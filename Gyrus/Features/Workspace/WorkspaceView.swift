@@ -12,7 +12,6 @@ struct WorkspaceView: View {
     let recordFolderVisit: (URL) -> Void
     let openFile: (URL) -> Void
     let openBrowserFile: (URL, Bool) -> Void
-    let saveComment: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @GestureState private var sidebarDragLocation: CGPoint?
@@ -24,6 +23,9 @@ struct WorkspaceView: View {
     var openSplit: () -> Void = {}
     var closeSplit: (() -> Void)? = nil
     var exportImage: ((Bool) -> Void)? = nil
+    @AppStorage("historyCapacity") private var historyCapacity = 100
+    @State private var draftRecoveryTask: Task<Void, Never>?
+    @State private var draftMaximumTask: Task<Void, Never>?
     @FocusState private var isSearchFocused: Bool
 
     private var pageCount: Int { tab.document.pageCount }
@@ -83,6 +85,9 @@ struct WorkspaceView: View {
             }
             if let closeSplit { Button("Return to Single View", systemImage: "rectangle", action: closeSplit) }
         }
+        .onChange(of: historyCapacity) { _, _ in tab.persistRecovery() }
+        .onChange(of: runtime.commentDraft) { _, _ in tab.saveCommentDraft() }
+        .onChange(of: runtime.drawing.textDraft) { _, _ in scheduleDraftRecovery() }
         .onChange(of: tab.hasChanges) { _, hasChanges in
             if hasChanges { tab.isPreview = false }
         }
@@ -252,7 +257,7 @@ struct WorkspaceView: View {
                                 noteLink: runtime.drawing.selection.first?.link, changeNoteLink: changeNoteLink,
                                 isEditingNoteText: runtime.drawing.isEditingNoteText))
                 .id(kind)
-                .disabled(isCommentDraftOpen || (runtime.drawing.textEdit != nil && !runtime.drawing.isEditingNoteText))
+                .disabled(tab.editingBlocked || isCommentDraftOpen || (runtime.drawing.textEdit != nil && !runtime.drawing.isEditingNoteText))
         } else {
             Text("Choose a drawing tool or select an annotation to edit its style.")
                 .font(.callout)
@@ -297,6 +302,7 @@ struct WorkspaceView: View {
                 if isActive, runtime.drawing.enabled, let edit = runtime.drawing.textEdit, let frame = runtime.drawing.textFrame {
                     PDFDrawingTextEditor(edit: edit, frame: frame, scale: runtime.drawing.textScale,
                                          cancel: closeDrawingTextEditor, save: saveDrawingText, text: $runtime.drawing.textDraft)
+                        .disabled(tab.editingBlocked)
                         .id(edit.id)
                 }
             }
@@ -308,9 +314,9 @@ struct WorkspaceView: View {
                                            guard let annotation = tab.addPageComment(contents, to: target) else { return }
                                            runtime.comment = PDFComment(anchor: comment.anchor, content: .note(annotation))
                                            dismissTextSelection()
-                                           saveComment()
                                        },
-                                       close: closeComment, canEdit: tab.canAnnotate,
+                                       close: closeComment, delete: deleteOpenComment,
+                                       saveStatus: tab.commentSaveStatus, canEdit: tab.canAnnotate,
                                        updateNote: updateOpenComment,
                                        onFrameChange: { runtime.commentCardFrame = $0 }, draft: $runtime.commentDraft)
                             .id(comment.id)
@@ -509,13 +515,46 @@ struct WorkspaceView: View {
         runtime.emphasizedComment = marker
     }
 
+    private func scheduleDraftRecovery() {
+        draftRecoveryTask?.cancel()
+        if runtime.commentDraft.isEmpty && runtime.drawing.textDraft.isEmpty {
+            tab.captureDraftRecovery()
+            return
+        }
+        draftRecoveryTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            tab.captureDraftRecovery()
+            draftMaximumTask?.cancel()
+            draftMaximumTask = nil
+        }
+        if draftMaximumTask == nil {
+            draftMaximumTask = Task { @MainActor in
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                tab.captureDraftRecovery()
+                draftMaximumTask = nil
+            }
+        }
+    }
+
     private func updateOpenComment(_ text: String) {
-        guard case .note(let annotation) = runtime.comment?.content,
-              tab.updateComment(annotation, text: text) else { return }
-        saveComment()
+        guard case .note(let annotation) = runtime.comment?.content else { return }
+        _ = tab.updateComment(annotation, text: text)
     }
 
     private func closeComment() {
+        if case .note(let annotation) = runtime.comment?.content {
+            _ = tab.updateComment(annotation, text: runtime.commentDraft)
+        }
+        dismissComment()
+    }
+
+    private func deleteOpenComment() {
+        guard case .note(let annotation) = runtime.comment?.content,
+              tab.deleteComment(annotation) else { return }
+        dismissComment()
+    }
+
+    private func dismissComment() {
         runtime.comment = nil
         runtime.commentPosition = nil
         runtime.commentCardFrame = nil
@@ -575,6 +614,8 @@ struct WorkspaceView: View {
             }
         case .files:
             filesSidebar
+        case .history:
+            HistorySidebar(tab: tab)
         case .comments:
             CommentsSidebar(comments: runtime.commentIndex, selected: runtime.emphasizedComment, open: openCommentMarker)
         }
@@ -637,6 +678,7 @@ struct ReaderWindowToolbar: ToolbarContent {
     let goHome: () -> Void
     let goBack: (() -> Void)?
     let goForward: (() -> Void)?
+    var activity: BackgroundActivityRegistry.Activity? = nil
     let refreshPDFs: (() -> Void)?
     let save: () -> Void
     let saveAs: () -> Void
@@ -714,21 +756,30 @@ struct ReaderWindowToolbar: ToolbarContent {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 10))
                             .accessibilityHidden(true)
-                        Text("Gyrus")
-                            .font(.system(size: 12, weight: .medium))
+                        Text(activity?.displayLabel(for: tab.id) ?? (tab.recoveryError != nil ? "History save failed" : tab.commentSaveError != nil ? "Comment save failed" : "Gyrus"))
+                            .font(.system(size: activity == nil ? 12 : 11, weight: .medium))
+                            .lineLimit(1)
+                            .help(activity?.displayLabel(for: tab.id) ?? tab.recoveryError ?? tab.commentSaveError ?? "Gyrus")
                     }
                     .foregroundStyle(.secondary)
                     HStack {
                         Spacer()
-                        ReaderButton("Refresh Open PDFs", symbol: "arrow.clockwise",
-                                     circularHighlightSize: 24, action: refreshPDFs)
-                            .help("Refresh Open PDFs")
+                        if let activity {
+                            if let cancel = activity.cancel { ReaderButton("Cancel close", symbol: "xmark", action: cancel).help("Cancel close") }
+                            ProgressView().controlSize(.small).frame(width: 32, height: 32)
+                                .accessibilityLabel(activity.displayLabel(for: tab.id))
+                        } else {
+                            ReaderButton("Refresh Open PDFs", symbol: "arrow.clockwise",
+                                         circularHighlightSize: 24, action: refreshPDFs)
+                                .help("Refresh Open PDFs")
+                        }
                     }
                 }
                 .frame(width: 472, height: 32)
                 .background { WorkspaceSurface(kind: .field, radius: 6) }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Gyrus document bar")
+                .onChange(of: activity?.displayLabel(for: tab.id) ?? tab.recoveryError ?? tab.commentSaveError) { _, status in announceBackgroundActivity(status) }
             }
         }
         .sharedBackgroundVisibility(.hidden)
@@ -1031,11 +1082,12 @@ private struct ReaderFieldBackground: ViewModifier {
     }
 }
 
-enum SidebarPanel: String, CaseIterable, Codable {
+nonisolated enum SidebarPanel: String, CaseIterable, Codable {
     case thumbnails = "Thumbnails"
     case outline = "Outline"
     case files = "Files"
     case comments = "Comments"
+    case history = "History"
 
     var symbol: String {
         switch self {
@@ -1043,11 +1095,12 @@ enum SidebarPanel: String, CaseIterable, Codable {
         case .outline: "list.bullet.indent"
         case .files: "folder"
         case .comments: "bubble.left"
+        case .history: "clock.arrow.circlepath"
         }
     }
 }
 
-struct ReaderSidebarLayout: Codable, Equatable {
+nonisolated struct ReaderSidebarLayout: Codable, Equatable {
     static let railWidth: CGFloat = 46
     private(set) var top: SidebarPanel = .thumbnails
     private(set) var bottom: SidebarPanel?

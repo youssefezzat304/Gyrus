@@ -1,6 +1,6 @@
 import Foundation
 
-struct PDFReadingState: Codable, Equatable {
+nonisolated struct PDFReadingState: Codable, Equatable {
     static let zoomLevels = [50, 75, 100, 125, 150, 200, 300, 400]
     struct Viewport: Codable, Equatable {
         let page: Int

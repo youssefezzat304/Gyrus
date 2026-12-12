@@ -348,6 +348,8 @@ final class PDFDrawingOverlay: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let span = HistoryInstrumentation.begin("AnnotationMouseUp")
+        defer { HistoryInstrumentation.end("AnnotationMouseUp", span) }
         if panStart != nil {
             endPan()
             if spaceDown || session?.tool == .hand { NSCursor.openHand.set() }

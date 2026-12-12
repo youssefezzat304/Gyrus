@@ -13,12 +13,15 @@ struct PDFCommentAnchor {
 }
 
 enum PDFCommentDraftTarget {
+    case regions([(PDFPage, CGRect)])
     case text(PDFSelection)
     case point(PDFPage, CGRect)
     case drawing(PDFPage, UUID)
 
     var regions: [PDFCommentAnchor.Region] {
         switch self {
+        case .regions(let targets):
+            targets.map { PDFCommentAnchor.Region(page: $0.0, bounds: $0.1) }
         case .text(let selection):
             selection.pages.map { PDFCommentAnchor.Region(page: $0, bounds: selection.bounds(for: $0)) }
         case .point(let page, let bounds):
@@ -59,6 +62,8 @@ struct PDFCommentCard: View {
     let viewport: CGSize
     let submit: (String, PDFCommentDraftTarget) -> Void
     let close: () -> Void
+    let delete: () -> Void
+    let saveStatus: String
     let canEdit: Bool
     let updateNote: (String) -> Void
     let onFrameChange: (CGRect) -> Void
@@ -109,6 +114,7 @@ struct PDFCommentCard: View {
             .padding(.trailing, 22)
 
             HStack {
+                Text(saveStatus).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 switch comment.content {
                 case .draft(let selection):
@@ -118,6 +124,8 @@ struct PDFCommentCard: View {
                         .keyboardShortcut(.defaultAction)
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 case .note:
+                    Button("Delete Comment", role: .destructive, action: delete)
+                        .disabled(!canEdit)
                     Button("Close", action: close)
                 }
             }

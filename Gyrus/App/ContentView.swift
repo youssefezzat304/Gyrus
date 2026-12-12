@@ -43,6 +43,10 @@ struct ContentView: View {
     @State private var queuedOpens: [(url: URL, previousURL: URL?, asPreview: Bool)] = []
     @State private var saveError: String?
     @State private var showsHome = true
+    @State private var closingTabs: Set<UUID> = []
+    @State private var closeTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var closeActivities: [UUID: UUID] = [:]
+    @State private var showsRecovery = false
     @State private var tabToClose: OpenedDocument?
     @State private var folderAccess = FolderAccess()
     @State private var favoriteFolders = FavoriteFolders()
@@ -82,12 +86,26 @@ struct ContentView: View {
         return Array(folders.prefix(10))
     }
 
-    var body: some View {
+    private var documentContent: some View {
         VStack(spacing: 0) {
             if !tabs.isEmpty {
                 documentBar
                     .modifier(WorkspacePanel())
                 WorkspaceDivider()
+            }
+            if let tab = selectedTab, let error = tab.commentSaveError {
+                HStack {
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Button("Retry") { tab.retryCommentAutosave() }
+                }.padding(8)
+            }
+            if let tab = selectedTab, let error = tab.recoveryError {
+                HStack {
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Button("Retry") { tab.retryHistoryPersistence() }
+                    Button("Save As…") { saveAs(tab) }
+                        .disabled(tab.workspace.drawing.textEdit != nil || tab.hasUnsubmittedComment || tab.showsHistoryBranchWarning)
+                }.padding(8)
             }
             if autoRefreshPDFs && !isHome {
                 ForEach(visibleTabs.filter(\.hasDeferredDiskRefresh)) { tab in
@@ -116,14 +134,21 @@ struct ContentView: View {
                 }
             }
         }
+        .background(RecoveryWindowGuard(documents: tabs, select: selectTab))
         .background(OverlayRegionAnchor(regions: overlayRegions, workspace: true))
         .coordinateSpace(name: "workspaceWindow")
         .frame(minWidth: 960, minHeight: 600)
         .toolbar {
             if isHome {
                 ToolbarItem(placement: .principal) {
-                    Text("Gyrus")
-                        .font(.system(size: 13, weight: .semibold))
+                    HStack {
+                        Text(BackgroundActivityRegistry.shared.activity(for: nil)?.displayLabel(for: nil) ?? "Gyrus")
+                            .font(.system(size: 11, weight: .medium))
+                        if let activity = BackgroundActivityRegistry.shared.activity(for: nil) {
+                            ProgressView().controlSize(.small).accessibilityLabel(activity.displayLabel(for: nil))
+                        }
+                    }
+                    .onChange(of: BackgroundActivityRegistry.shared.activity(for: nil)?.displayLabel(for: nil)) { _, status in announceBackgroundActivity(status) }
                 }
                 .sharedBackgroundVisibility(.hidden)
             } else if let selectedTab {
@@ -131,6 +156,7 @@ struct ContentView: View {
                     tab: selectedTab, goHome: { showsHome = true },
                     goBack: documentHistory.canGoBack ? { navigateDocumentHistory(back: true) } : nil,
                     goForward: documentHistory.canGoForward ? { navigateDocumentHistory(back: false) } : nil,
+                    activity: BackgroundActivityRegistry.shared.activity(for: selectedTab.id),
                     refreshPDFs: isRefreshingPDFs ? nil : {
                         NotificationCenter.default.post(name: .refreshOpenPDFs, object: nil)
                     },
@@ -140,6 +166,10 @@ struct ContentView: View {
                 )
             }
         }
+    }
+
+    private var openingContent: some View {
+        documentContent
         .fileImporter(isPresented: $splitPicker, allowedContentTypes: ImageDocumentIO.openTypes) { result in
             if case .success = result { pendingSplit = true; openDocument(result) }
         }
@@ -184,17 +214,35 @@ struct ContentView: View {
         } message: {
             Text(saveError ?? "")
         }
+    }
+
+    private var commandContent: some View {
+        openingContent
         .alert("Save changes before closing?", isPresented: Binding(
             get: { tabToClose != nil },
             set: { if !$0 { tabToClose = nil } }
         ), presenting: tabToClose) { tab in
             Button("Save") {
-                if save(tab) { closeTab(tab) }
+                _ = save(tab, closeAfter: true)
             }
-            Button("Discard Changes", role: .destructive) { closeTab(tab) }
+            Button("Discard Changes", role: .destructive) {
+                Task { @MainActor in
+                    do { try await tab.discardRecoveryAsync(); closeTab(tab) }
+                    catch { saveError = error.localizedDescription }
+                }
+            }
             Button("Cancel", role: .cancel) {}
         } message: { tab in
             Text("“\(tab.filename)” has unsaved changes.")
+        }
+        .alert("Delete later history?", isPresented: Binding(
+            get: { selectedTab?.showsHistoryBranchWarning == true },
+            set: { selectedTab?.showsHistoryBranchWarning = $0 }
+        )) {
+            Button("Proceed", role: .destructive) { selectedTab?.proceedWithHistoryBranchEdit() }
+            Button("Cancel", role: .cancel) { selectedTab?.cancelHistoryBranchEdit() }
+        } message: {
+            Text("Editing from this restored state will permanently delete all later history. Choose Proceed to delete it and apply your edit, or Cancel to keep it.")
         }
         .focusedSceneValue(\.documentActions, DocumentActions(
             open: { showsFilePicker = true },
@@ -202,13 +250,27 @@ struct ContentView: View {
             saveAs: !isHome ? { if let selectedTab { saveAs(selectedTab) } } : nil,
             exportImage: !isHome && selectedTab?.capabilities.isImage == true ? { asPDF in
                 if let selectedTab { exportImage(selectedTab, asPDF: asPDF) }
-            } : nil))
+            } : nil,
+            reviewRecovery: { showsRecovery = true }))
         .modifier(WorkspaceScope(enabled: true))
+    }
+
+    var body: some View {
+        commandContent
+        .sheet(isPresented: $showsRecovery) { RecoveryManager(restore: restoreRecoveryRecord) }
         .task {
+            if let records = try? await Task.detached(operation: { try RecoveryStore.shared.records(metadataOnly: true) }).value, records.contains(where: { $0.needsRecovery && $0.discardedAt == nil }) { showsRecovery = true }
+            if let drafts = try? CommentRecovery.drafts(root: RecoveryStore.shared.root), !drafts.isEmpty { showsRecovery = true }
             isLoading = true
             await restoreSession()
             isLoading = false
             openNextQueuedFile()
+        }
+        .task {
+            while !Task.isCancelled {
+                _ = try? await Task.detached { try RecoveryStore.shared.purge() }.value
+                do { try await Task.sleep(for: .seconds(3600)) } catch { return }
+            }
         }
         .task(id: monitoredPDFIDs) {
             guard !monitoredPDFIDs.isEmpty else { return }
@@ -227,8 +289,25 @@ struct ContentView: View {
         }
         .onChange(of: readerSession) { _, _ in storeSessionIfActive() }
         .onChange(of: appearsActive) { _, active in
-            if active { storeSessionIfActive() }
+            if active { storeSessionIfActive() } else { for tab in tabs { tab.captureDraftRecovery() } }
         }
+    }
+
+    private func restoreRecoveryRecord(_ summary: RecoveryRecord) async throws {
+        let activity = BackgroundActivityRegistry.shared.begin("Restoring document", document: selectedTab?.id ?? UUID(), blocksEditing: true, priority: 3)
+        defer { BackgroundActivityRegistry.shared.end(activity) }
+        let record = try await Task.detached { try RecoveryStore.shared.record(summary.id) ?? summary }.value
+        let data = try await Task.detached { try record.history.current }.value
+        guard let document = PDFDocument(data: data) else { throw HistoryFailure.invalid }
+        let image = record.imageSource.flatMap { source in record.imageMetadata.map { ImageDocumentIO.Payload(source: source, pdf: data, metadata: $0) } }
+        let restored = OpenedDocument(recentFile: record.file, document: document, data: data,
+            url: record.file.url, readingState: record.readingState, image: image)
+        var copy = record
+        copy.id = UUID(); copy.discardedAt = nil
+        restored.requiresRecoverySaveAs = true
+        try await restored.installRecoveredHistory(copy)
+        try await Task.detached { try RecoveryStore.shared.delete(record.id) }.value
+        showDocument(restored)
     }
 
     private func workspace(_ tab: OpenedDocument, canvasOnly: Bool = false, content: AnyView? = nil) -> some View {
@@ -238,7 +317,7 @@ struct ContentView: View {
                       recentFolders: recentFolders, recordFolderVisit: recordFolderVisit,
                       openFile: { openDocument(.success($0)) },
                       openBrowserFile: { url, asPreview in openDocument(.success(url), asPreview: asPreview && previewFiles) },
-                      saveComment: { if !tab.needsImageSaveLocation { _ = save(tab) } }, runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
+                      runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
                       paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true },
                       closeSplit: isSplitVisible ? { selectTab(tab); splitIDs = [] } : nil,
                       exportImage: tab.capabilities.isImage ? { asPDF in exportImage(tab, asPDF: asPDF) } : nil)
@@ -361,7 +440,7 @@ struct ContentView: View {
     }
 
     private func requestClose(_ tab: OpenedDocument) {
-        if tab.hasChanges {
+        if tab.hasChanges || tab.hasUnsubmittedComment {
             tabToClose = tab
         } else {
             closeTab(tab)
@@ -382,10 +461,16 @@ struct ContentView: View {
             return
         }
         isLoading = true
+        let activity = BackgroundActivityRegistry.shared.begin("Opening document", document: selectedTab?.id ?? UUID(), priority: 2)
         Task {
-            defer { isLoading = false; openNextQueuedFile() }
+            defer { isLoading = false; BackgroundActivityRegistry.shared.end(activity); openNextQueuedFile() }
             do {
                 let url = try result.get()
+                if let owner = RecoveryLifecycle.existingWindow(for: url) {
+                    owner.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                    return
+                }
                 if let existing = (tabs + [lockedPDF].compactMap { $0 }).first(where: {
                     ImageDocumentIO.sameFile($0.recentFile.url, url) ||
                     ImageDocumentIO.sameFile($0.sourceImageURL, url) ||
@@ -441,8 +526,9 @@ struct ContentView: View {
         let openPDFs = tabs.filter { !$0.capabilities.isImage }
         guard !openPDFs.isEmpty else { return }
         isRefreshingPDFs = true
+        let activity = BackgroundActivityRegistry.shared.begin("Refreshing PDFs", document: selectedTab?.id ?? UUID())
         Task { @MainActor in
-            defer { isRefreshingPDFs = false }
+            defer { isRefreshingPDFs = false; BackgroundActivityRegistry.shared.end(activity) }
             var failures: [String] = []
             for tab in openPDFs where tabs.contains(where: { $0.id == tab.id }) {
                 do {
@@ -485,6 +571,8 @@ struct ContentView: View {
         guard !didRestoreSession.wrappedValue else { return }
         didRestoreSession.wrappedValue = true
         guard restoreTabs, let saved = try? JSONDecoder().decode(ReaderSession.self, from: sessionData) else { return }
+        let activity = BackgroundActivityRegistry.shared.begin("Restoring session", document: UUID(), priority: 2)
+        defer { BackgroundActivityRegistry.shared.end(activity) }
         var restored: [OpenedDocument] = []
         var selectedIndex: Int?
         for file in saved.files {
@@ -556,21 +644,18 @@ struct ContentView: View {
     }
 
     @discardableResult
-    private func save(_ tab: OpenedDocument) -> Bool {
-        if tab.needsImageSaveLocation {
-            saveAs(tab, closeAfter: tabToClose?.id == tab.id)
+    private func save(_ tab: OpenedDocument, closeAfter: Bool = false) -> Bool {
+        guard tab.commitPendingDrafts() else { return false }
+        if tab.needsImageSaveLocation || tab.requiresRecoverySaveAs {
+            saveAs(tab, closeAfter: closeAfter)
             return false
         }
-        do {
-            try tab.save()
-            return true
-        } catch {
-            saveError = error.localizedDescription
-            if (error as NSError).code == NSFileWriteNoPermissionError {
-                saveError = "Use Save As to save your edits to a different file."
-            }
-            return false
+        if closeAfter { closeTab(tab, saveFirst: true); return false }
+        Task { @MainActor in
+            do { try await tab.saveAsync() }
+            catch { saveError = error.localizedDescription }
         }
+        return false
     }
 
     private func saveAs(_ tab: OpenedDocument, closeAfter: Bool = false) {
@@ -585,12 +670,11 @@ struct ContentView: View {
                 saveError = "A document at that location is already open. Choose a different filename."
                 return
             }
-            do {
-                try tab.write(to: url)
-                recordRecent(tab.recentFile)
-                if closeAfter { closeTab(tab) }
-            } catch {
-                saveError = error.localizedDescription
+            guard tab.commitPendingDrafts() else { return }
+            if closeAfter { closeTab(tab, savingTo: url); return }
+            Task { @MainActor in
+                do { try await tab.writeAsync(to: url); recordRecent(tab.recentFile) }
+                catch { saveError = error.localizedDescription }
             }
         }
         if let window = NSApp.keyWindow {
@@ -611,8 +695,10 @@ struct ContentView: View {
                 saveError = "Choose a different destination to preserve the original and any open documents."
                 return
             }
-            do { try tab.exportImage(to: url, asPDF: asPDF) }
-            catch { saveError = error.localizedDescription }
+            Task { @MainActor in
+                do { try await tab.exportImageAsync(to: url, asPDF: asPDF) }
+                catch { saveError = error.localizedDescription }
+            }
         }
         if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: complete) }
         else { panel.begin(completionHandler: complete) }
@@ -636,7 +722,32 @@ struct ContentView: View {
         }
     }
 
-    private func closeTab(_ tab: OpenedDocument) {
+    private func closeTab(_ tab: OpenedDocument, saveFirst: Bool = false, savingTo: URL? = nil) {
+        guard !closingTabs.contains(tab.id) else { return }
+        closingTabs.insert(tab.id)
+        let activity = BackgroundActivityRegistry.shared.begin("Finishing saves", document: tab.id, blocksEditing: true, priority: 4, cancel: {
+            closeTasks[tab.id]?.cancel()
+            if let token = closeActivities[tab.id] { BackgroundActivityRegistry.shared.end(token) }
+        })
+        closeActivities[tab.id] = activity
+        closeTasks[tab.id] = Task { @MainActor in
+            defer {
+                closingTabs.remove(tab.id); closeTasks.removeValue(forKey: tab.id); closeActivities.removeValue(forKey: tab.id)
+                BackgroundActivityRegistry.shared.end(activity)
+            }
+            do {
+                if let savingTo { try await tab.writeAsync(to: savingTo); recordRecent(tab.recentFile) }
+                else if saveFirst { try await tab.saveAsync() }
+                try Task.checkCancellation()
+                try await tab.prepareToClose()
+                try Task.checkCancellation()
+                removeClosedTab(tab)
+            }
+            catch is CancellationError {} catch { saveError = error.localizedDescription }
+        }
+    }
+
+    private func removeClosedTab(_ tab: OpenedDocument) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         if splitIDs.contains(tab.id) {
             let remaining = splitIDs.first { $0 != tab.id }

@@ -75,6 +75,7 @@ struct PDFDrawingTextEditor: View {
 }
 
 private struct InlineDrawingInput: NSViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
     @Binding var text: String
     let style: PDFDrawing.Style
     let scale: CGFloat
@@ -98,6 +99,7 @@ private struct InlineDrawingInput: NSViewRepresentable {
         view.drawsBackground = false
         view.isRichText = false
         view.allowsUndo = true
+        view.isEditable = isEnabled
         view.importsGraphics = false
         view.textContainerInset = .zero
         view.textContainer?.lineFragmentPadding = 0
@@ -111,7 +113,7 @@ private struct InlineDrawingInput: NSViewRepresentable {
         view.string = text
         view.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
         view.onCommand = { [weak coordinator = context.coordinator] cancel in
-            guard let coordinator else { return }
+            guard let coordinator, coordinator.parent.isEnabled else { return }
             if cancel { coordinator.parent.cancel() } else { coordinator.finish(view: coordinator.view) }
         }
         context.coordinator.view = view
@@ -122,6 +124,7 @@ private struct InlineDrawingInput: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? InputView else { return }
         context.coordinator.parent = self
+        view.isEditable = isEnabled
         // AppKit setters for font and paragraph attributes can alter the selected range.
         let ranges = view.selectedRanges
         let affinity = view.selectionAffinity
@@ -157,7 +160,7 @@ private struct InlineDrawingInput: NSViewRepresentable {
         init(_ parent: InlineDrawingInput) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {
-            guard let view else { return }
+            guard parent.isEnabled, let view else { return }
             parent.text = view.string
         }
 
@@ -186,8 +189,10 @@ private struct InlineDrawingInput: NSViewRepresentable {
         }
 
         func finish(view: InputView?) {
-            guard !isFinishing, let view else { return }
+            guard parent.isEnabled, !isFinishing, let view else { return }
             isFinishing = true
+            // A branch warning can keep this editor open after Save returns.
+            defer { DispatchQueue.main.async { [weak self] in self?.isFinishing = false } }
             let text = view.string
             if !parent.multiline && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 parent.cancel()

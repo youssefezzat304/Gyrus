@@ -39,7 +39,11 @@ nonisolated enum ImageDocumentIO {
         let pdf: Data
         let metadata: Metadata
     }
-    static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    static func digest(_ data: Data) -> String {
+        let span = HistoryInstrumentation.begin("PDFHash")
+        defer { HistoryInstrumentation.end("PDFHash", span) }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
 
     struct Loaded: Sendable {
         let data: Data

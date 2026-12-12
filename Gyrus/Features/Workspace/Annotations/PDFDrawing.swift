@@ -67,7 +67,7 @@ enum PDFDrawingLayer: String, CaseIterable {
     }
 }
 
-struct PDFDrawing: Codable, Equatable, Identifiable {
+nonisolated struct PDFDrawing: Codable, Equatable, Identifiable, Sendable {
     enum Kind: String, Codable {
         case pen, highlighter, line, arrow, rectangle, ellipse, diamond, text, note, signature
 
@@ -464,7 +464,7 @@ struct PDFDrawing: Codable, Equatable, Identifiable {
     }
 }
 
-private final class StyledDrawingAnnotation: PDFAnnotation {
+private nonisolated final class StyledDrawingAnnotation: PDFAnnotation {
     private let drawing: PDFDrawing
 
     init(drawing: PDFDrawing) {
@@ -481,7 +481,7 @@ private final class StyledDrawingAnnotation: PDFAnnotation {
     }
 }
 
-extension PDFDrawing {
+nonisolated extension PDFDrawing {
     private var routedPoints: [CGPoint] {
         guard kind == .arrow, let first = points.first, let last = points.last else { return points }
         let dx = last.x - first.x, dy = last.y - first.y

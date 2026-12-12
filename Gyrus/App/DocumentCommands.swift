@@ -5,6 +5,7 @@ struct DocumentActions {
     let save: (() -> Void)?
     let saveAs: (() -> Void)?
     let exportImage: ((Bool) -> Void)?
+    let reviewRecovery: () -> Void
 }
 
 private struct DocumentActionsKey: FocusedValueKey {
@@ -22,6 +23,10 @@ struct DocumentCommands: Commands {
     @FocusedValue(\.documentActions) private var actions
 
     var body: some Commands {
+        CommandGroup(before: .appSettings) {
+            Button("Review Recovery and Trash…") { actions?.reviewRecovery() }
+                .disabled(actions == nil)
+        }
         CommandGroup(replacing: .newItem) {
             Button(CommandShortcut.open.title) { actions?.open() }
                 .keyboardShortcut(CommandShortcut.open.binding)
