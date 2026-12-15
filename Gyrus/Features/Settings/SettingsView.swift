@@ -27,6 +27,8 @@ enum SettingsKey {
     static let continuousScrolling = "defaultPDFContinuousScrolling"
     static let sideBySide = "defaultPDFSideBySide"
     static let autoRefreshPDFs = "autoRefreshPDFs"
+    static let textSelectionMenu = "showPDFTextSelectionMenu"
+    static let textSelectionToolbar = "showPDFTextSelectionToolbar"
 }
 
 struct SettingsView: View {
@@ -60,6 +62,8 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.continuousScrolling) private var continuousScrolling = true
     @AppStorage(SettingsKey.sideBySide) private var sideBySide = false
     @AppStorage(SettingsKey.autoRefreshPDFs) private var autoRefreshPDFs = true
+    @AppStorage(SettingsKey.textSelectionMenu) private var showsTextSelectionMenu = true
+    @AppStorage(SettingsKey.textSelectionToolbar) private var showsTextSelectionToolbar = true
 
     private var colors: WorkspaceColors { WorkspaceColors(dark: scheme == .dark) }
 
@@ -126,21 +130,32 @@ struct SettingsView: View {
             }
             .pickerStyle(.segmented)
         case .reading:
-            VStack(alignment: .leading, spacing: 14) {
-                Text("These defaults apply to PDFs without saved reading settings.")
-                    .foregroundStyle(colors.secondary)
-                Picker("Default zoom", selection: $defaultZoom) {
-                    ForEach(PDFReadingState.zoomLevels, id: \.self) { level in
-                        Text("\(level)%").tag(level)
+            VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("These defaults apply to PDFs without saved reading settings.")
+                        .foregroundStyle(colors.secondary)
+                    Picker("Default zoom", selection: $defaultZoom) {
+                        ForEach(PDFReadingState.zoomLevels, id: \.self) { level in
+                            Text("\(level)%").tag(level)
+                        }
                     }
+                    .pickerStyle(.menu)
+                    WorkspaceDivider()
+                    toggle("Continuous scrolling", isOn: $continuousScrolling)
+                    WorkspaceDivider()
+                    toggle("Pages side by side", isOn: $sideBySide)
+                    WorkspaceDivider()
+                    toggle("Automatically refresh changed PDFs", isOn: $autoRefreshPDFs)
                 }
-                .pickerStyle(.menu)
-                WorkspaceDivider()
-                toggle("Continuous scrolling", isOn: $continuousScrolling)
-                WorkspaceDivider()
-                toggle("Pages side by side", isOn: $sideBySide)
-                WorkspaceDivider()
-                toggle("Automatically refresh changed PDFs", isOn: $autoRefreshPDFs)
+
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Text Selection")
+                        .fontWeight(.semibold)
+                        .accessibilityAddTraits(.isHeader)
+                    toggle("Show menu next to selected text", isOn: $showsTextSelectionMenu)
+                    WorkspaceDivider()
+                    toggle("Show text selection toolbar at the bottom", isOn: $showsTextSelectionToolbar)
+                }
             }
             .toggleStyle(.switch)
         case .shortcuts:

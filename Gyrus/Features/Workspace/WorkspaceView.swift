@@ -15,6 +15,8 @@ struct WorkspaceView: View {
     let saveComment: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(SettingsKey.textSelectionMenu) private var showsTextSelectionMenu = true
+    @AppStorage(SettingsKey.textSelectionToolbar) private var showsTextSelectionToolbar = true
     @GestureState private var sidebarDragLocation: CGPoint?
     @Bindable var runtime: WorkspaceRuntime
     @Bindable var sidebars: WorkspaceSidebarState
@@ -205,7 +207,7 @@ struct WorkspaceView: View {
                         .font(.callout).padding(12)
                         .background { WorkspaceSurface(kind: .floating, radius: 10) }
                         .padding(.bottom, 16).allowsHitTesting(false)
-                } else {
+                } else if showsTextSelectionToolbar {
                     selectionToolbar
                 }
             }
@@ -219,7 +221,7 @@ struct WorkspaceView: View {
                 }
             }
             .overlay {
-                if let selection = actionableTextSelection, let anchor = runtime.textSelectionMenuAnchor {
+                if showsTextSelectionMenu, let selection = actionableTextSelection, let anchor = runtime.textSelectionMenuAnchor {
                     let frame = geometry.frame(in: .named("workspaceWindow"))
                     PDFTextSelectionMenuLayout(anchor: anchor.offsetBy(dx: -frame.minX, dy: -frame.minY)) {
                         PDFTextSelectionMenu(actions: selectionActions(for: selection), styles: $tab.readingState.markupStyles,
@@ -289,7 +291,8 @@ struct WorkspaceView: View {
                          pageJump: runtime.pageJump,
                          searchMatches: searchIsVisible ? runtime.search.matches : [],
                          selectedMatchID: searchIsVisible ? runtime.search.selectedMatch?.id : nil,
-                         selectionDismissal: runtime.selectionDismissal, commentsMode: commentsMode,
+                         selectionDismissal: runtime.selectionDismissal, showsTextSelectionMenu: showsTextSelectionMenu,
+                         commentsMode: commentsMode,
                          toggleComments: toggleCommentsMode,
                          onCommentIndex: { runtime.commentIndex = $0 },
                          commentAnchor: runtime.comment?.anchor, commentCardFrame: runtime.commentCardFrame,

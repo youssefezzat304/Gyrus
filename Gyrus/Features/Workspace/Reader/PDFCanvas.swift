@@ -29,6 +29,7 @@ struct PDFCanvas: NSViewRepresentable {
     let searchMatches: [PDFSearchMatch]
     let selectedMatchID: PDFSearchMatch.ID?
     let selectionDismissal: UUID?
+    let showsTextSelectionMenu: Bool
     let commentsMode: Bool
     let toggleComments: () -> Void
     let onCommentIndex: ([CommentMarker]) -> Void
@@ -62,7 +63,7 @@ struct PDFCanvas: NSViewRepresentable {
         if view.isActive && !isActive { view.resetSelectionMenu() }
         view.isActive = isActive
         view.sourceTextEnabled = drawingTab.capabilities.sourceText
-        view.selectionMenuEnabled = view.sourceTextEnabled && !drawingSession.enabled && commentAnchor == nil
+        view.selectionMenuEnabled = showsTextSelectionMenu && view.sourceTextEnabled && !drawingSession.enabled && commentAnchor == nil
         if !view.selectionMenuEnabled { view.resetSelectionMenu() }
         if !view.isMagnifying && !view.zoomPublishScheduled { view.zoomPercent = CGFloat(zoomPercent) }
         view.onZoomChange = onZoomChange
