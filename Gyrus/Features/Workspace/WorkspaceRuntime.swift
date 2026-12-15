@@ -5,6 +5,7 @@ import PDFKit
 final class WorkspaceRuntime {
     var pageJump: PDFPageJump?
     var textSelection: PDFSelection?
+    var textSelectionMenuAnchor: CGRect?
     var selectionDismissal: UUID?
     var emphasizedComment: CommentMarker?
     var commentCardFrame: CGRect?

@@ -2,14 +2,18 @@ import AppKit
 import PDFKit
 import SwiftUI
 
-struct PDFTextSelectionToolbar: View {
+struct PDFTextSelectionActions {
     let copy: (() -> Void)?
     let searchSelection: (() -> Void)?
     let canAnnotate: Bool
-    @Binding var styles: [PDFTextMarkup: PDFMarkupStyle]
     let applyMarkup: (PDFTextMarkup, PDFMarkupStyle, Bool) -> Void
     let comment: () -> Void
     let erase: (() -> Void)?
+}
+
+struct PDFTextSelectionToolbar: View {
+    let actions: PDFTextSelectionActions
+    @Binding var styles: [PDFTextMarkup: PDFMarkupStyle]
     var overlayRegions: WorkspaceOverlayRegions? = nil
 
     @Environment(\.colorScheme) private var colorScheme
@@ -24,9 +28,9 @@ struct PDFTextSelectionToolbar: View {
                 .layoutValue(key: MarkupToolbarPosition.self, value: .back)
                 .accessibilitySortPriority(2)
                 .presentInToolbar(showsOptions)
-            action("Copy", symbol: "square.on.square", perform: copy)
+            action("Copy", symbol: "square.on.square", perform: actions.copy)
                 .presentInToolbar(!showsOptions)
-            ReaderButton("Search for Selected Text", symbol: "magnifyingglass", action: searchSelection)
+            ReaderButton("Search for Selected Text", symbol: "magnifyingglass", action: actions.searchSelection)
                 .help("Search for selected text in this PDF")
                 .presentInToolbar(!showsOptions)
             separator
@@ -41,16 +45,16 @@ struct PDFTextSelectionToolbar: View {
                     optionsButton(markup)
                 }
                 .modifier(ReaderButtonBackground())
-                .disabled(!canAnnotate)
+                .disabled(!actions.canAnnotate)
                 .layoutValue(key: MarkupToolbarPosition.self, value: .title(markup))
                 .accessibilitySortPriority(showsOptions ? 1 : 0)
                 .presentInToolbar(!showsOptions || inspectedMarkup == markup)
             }
             separator
                 .presentInToolbar(!showsOptions)
-            action("Comment", symbol: "bubble.left", perform: canAnnotate ? comment : nil)
+            action("Comment", symbol: "bubble.left", perform: actions.canAnnotate ? actions.comment : nil)
                 .presentInToolbar(!showsOptions)
-            ReaderButton("Erase Markup", symbol: "eraser", action: erase)
+            ReaderButton("Erase Markup", symbol: "eraser", action: actions.erase)
                 .help("Erase highlights, underlines, and strikethroughs touching the selection")
                 .presentInToolbar(!showsOptions)
             palette
@@ -76,33 +80,18 @@ struct PDFTextSelectionToolbar: View {
 
     private var palette: some View {
         let current = style(for: inspectedMarkup)
-        let dark = colorScheme == .dark
         return HStack(spacing: 3) {
             separator
             ForEach(PDFMarkupColor.allCases, id: \.self) { color in
-                let selected = current.color == color
                 Button {
                     changeStyle(PDFMarkupStyle(color: color, stroke: current.stroke))
                 } label: {
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color(nsColor: color.swatchColor(dark: dark)))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 5)
-                                .strokeBorder(.primary.opacity(0.16))
-                        }
-                        .overlay {
-                            if selected {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(dark ? .white : .black.opacity(0.8))
-                            }
-                        }
-                        .frame(width: 19, height: 19)
+                    PDFMarkupSwatch(color: color, isSelected: current.color == color)
                         .frame(minWidth: 23, maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(ReaderButtonStyle(isSelected: false))
                 .accessibilityLabel(color.rawValue.capitalized)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityAddTraits(current.color == color ? .isSelected : [])
                 .help(color.rawValue.capitalized)
             }
             if hasStrokeOptions {
@@ -136,13 +125,8 @@ struct PDFTextSelectionToolbar: View {
     }
 
     private func markupAction(_ markup: PDFTextMarkup) -> some View {
-        let symbol = switch markup {
-        case .highlight: "highlighter"
-        case .underline: "underline"
-        case .strikethrough: "strikethrough"
-        }
-        return action(markup.rawValue, symbol: symbol, showsHover: false, perform: canAnnotate ? {
-            applyMarkup(markup, style(for: markup), true)
+        action(markup.rawValue, symbol: markup.symbol, showsHover: false, perform: actions.canAnnotate ? {
+            actions.applyMarkup(markup, style(for: markup), true)
         } : nil)
     }
 
@@ -175,7 +159,7 @@ struct PDFTextSelectionToolbar: View {
 
     private func changeStyle(_ style: PDFMarkupStyle) {
         styles[inspectedMarkup] = style
-        applyMarkup(inspectedMarkup, style, false)
+        actions.applyMarkup(inspectedMarkup, style, false)
     }
 
     private func closeOptions() {
@@ -186,6 +170,30 @@ struct PDFTextSelectionToolbar: View {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.26)) {
             showsOptions = visible
         }
+    }
+}
+
+struct PDFMarkupSwatch: View {
+    let color: PDFMarkupColor
+    let isSelected: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        RoundedRectangle(cornerRadius: 5)
+            .fill(Color(nsColor: color.swatchColor(dark: dark)))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(.primary.opacity(0.16))
+            }
+            .overlay {
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(dark ? .white : .black.opacity(0.8))
+                }
+            }
+            .frame(width: 19, height: 19)
     }
 }
 

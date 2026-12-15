@@ -36,6 +36,7 @@ struct PDFCanvas: NSViewRepresentable {
     let commentCardFrame: CGRect?
     let emphasizedComment: CommentMarker?
     let onSelectionChange: (PDFSelection?) -> Void
+    let onSelectionMenuAnchorChange: (CGRect?) -> Void
     let onCommentOpen: (PDFComment) -> Void
     let onClickOutsidePDF: (UUID) -> Void
     let onCommentAnchorChange: (CGRect) -> Void
@@ -58,8 +59,11 @@ struct PDFCanvas: NSViewRepresentable {
             WorkspaceColors(dark: context.environment.colorScheme == .dark).canvas : .underPageBackgroundColor
         view.overlayRegions = overlayRegions
         overlayRegions.registerPDF(view)
+        if view.isActive && !isActive { view.resetSelectionMenu() }
         view.isActive = isActive
         view.sourceTextEnabled = drawingTab.capabilities.sourceText
+        view.selectionMenuEnabled = view.sourceTextEnabled && !drawingSession.enabled && commentAnchor == nil
+        if !view.selectionMenuEnabled { view.resetSelectionMenu() }
         if !view.isMagnifying && !view.zoomPublishScheduled { view.zoomPercent = CGFloat(zoomPercent) }
         view.onZoomChange = onZoomChange
         let dark = context.environment.colorScheme == .dark
@@ -67,12 +71,14 @@ struct PDFCanvas: NSViewRepresentable {
         view.usesDarkHighlightColors = dark
         let isOpeningDocument = view.document !== document
         if isOpeningDocument {
+            view.resetSelectionMenu()
             view.document = document
         }
         let currentPage = $currentPage
         view.onPageChange = { currentPage.wrappedValue = $0 }
         view.onViewportChange = onViewportChange
         view.onSelectionChange = onSelectionChange
+        view.onSelectionMenuAnchorChange = onSelectionMenuAnchorChange
         view.commentsMode = commentsMode
         view.toggleComments = toggleComments
         view.onCommentIndex = onCommentIndex
@@ -84,11 +90,13 @@ struct PDFCanvas: NSViewRepresentable {
         view.emphasizeComment(emphasizedComment)
         if view.selectionDismissal != selectionDismissal {
             view.selectionDismissal = selectionDismissal
+            view.resetSelectionMenu()
             view.clearSelection()
         }
         let modeChanged = view.displayMode != displayMode
         let layoutChanged = view.layoutRevision != layoutRevision
         let destination = modeChanged || layoutChanged ? view.currentDestination : nil
+        if modeChanged || layoutChanged { view.hideSelectionMenu() }
         if modeChanged {
             view.displayMode = displayMode
         }
@@ -104,6 +112,7 @@ struct PDFCanvas: NSViewRepresentable {
             view.restoreInitialPage()
         }
         if let pageJump, view.handledJump != pageJump.id {
+            view.hideSelectionMenu()
             view.initialPage = nil
             view.initialViewport = nil
             view.handledJump = pageJump.id
@@ -146,6 +155,12 @@ struct PDFCanvas: NSViewRepresentable {
     }
 
     final class DocumentView: PDFView {
+        private struct SelectionPress {
+            let eventNumber: Int
+            var lastPointerEvent: NSEvent
+            var changed = false
+        }
+
         var isActive = false
         var sourceTextEnabled = true
 
@@ -175,6 +190,8 @@ struct PDFCanvas: NSViewRepresentable {
         var selectionDismissal: UUID?
         var onPageChange: ((Int) -> Void)?
         var onSelectionChange: ((PDFSelection?) -> Void)?
+        var selectionMenuEnabled = false
+        var onSelectionMenuAnchorChange: ((CGRect?) -> Void)?
         var commentsMode = false
         var toggleComments: (() -> Void)?
         var onCommentIndex: (([CommentMarker]) -> Void)?
@@ -192,6 +209,17 @@ struct PDFCanvas: NSViewRepresentable {
             }
         }
         private var selectionUpdateScheduled = false
+        private var selectionPress: SelectionPress?
+        private var selectionMenuAnchor: CGRect? {
+            didSet {
+                guard oldValue != selectionMenuAnchor else { return }
+                let anchor = selectionMenuAnchor
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.selectionMenuAnchor == anchor else { return }
+                    self.onSelectionMenuAnchorChange?(anchor)
+                }
+            }
+        }
         private var commentPositionUpdateScheduled = false
         private var publishedCommentPosition: CGRect?
         private lazy var searchHighlight = SearchHighlightView(pdfView: self)
@@ -227,8 +255,25 @@ struct PDFCanvas: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard window != nil else { return }
-            inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseUp, .magnify]) { [weak self] event in
-                guard let self, self.isActive, let window = self.window, event.window === window else { return event }
+            let events: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .leftMouseDragged, .leftMouseUp,
+                                                 .rightMouseDown, .magnify]
+            inputMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+                guard let self, let window = self.window, event.window === window else { return event }
+                if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                    self.trackSelectionPress(event)
+                    return event
+                }
+                if event.type == .leftMouseDragged {
+                    self.recordSelectionPointer(event)
+                    return event
+                }
+                if event.type == .leftMouseUp, let press = self.selectionPress {
+                    self.recordSelectionPointer(event)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.finishSelectionPress(press.eventNumber)
+                    }
+                }
+                guard self.isActive else { return event }
                 if event.type == .magnify, self.overlayRegions?.contains(windowPoint: event.locationInWindow, window: event.window) == true { return event }
                 if event.type == .magnify {
                     guard self.isMagnifying || self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
@@ -256,6 +301,7 @@ struct PDFCanvas: NSViewRepresentable {
 
         func stopMonitoringInput() {
             isMagnifying = false
+            resetSelectionMenu()
             if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
             inputMonitor = nil
         }
@@ -331,6 +377,7 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         override func mouseDown(with event: NSEvent) {
+            defer { recordSelectionPointer(window?.currentEvent) }
             let point = convert(event.locationInWindow, from: nil)
             if event.modifierFlags.contains(.command), openTextComment(at: point) { return }
             if let page = page(for: point, nearest: false),
@@ -442,7 +489,93 @@ struct PDFCanvas: NSViewRepresentable {
             }
         }
 
+        private func trackSelectionPress(_ event: NSEvent) {
+            selectionPress = nil
+            let location = event.locationInWindow
+            if overlayRegions?.textSelectionMenu?.contains(windowPoint: location, in: window) == true { return }
+            hideSelectionMenu()
+            guard event.type == .leftMouseDown, selectionMenuEnabled,
+                  !event.modifierFlags.contains(.control),
+                  overlayRegions?.contains(windowPoint: location, window: window) != true else { return }
+            let point = convert(location, from: nil)
+            if bounds.contains(point), page(for: point, nearest: false) != nil {
+                selectionPress = SelectionPress(eventNumber: event.eventNumber, lastPointerEvent: event)
+            }
+        }
+
+        private func recordSelectionPointer(_ event: NSEvent?) {
+            guard let event, let press = selectionPress, event.window === window,
+                  press.lastPointerEvent.type != .leftMouseUp, event.timestamp >= press.lastPointerEvent.timestamp,
+                  event.type == .leftMouseDragged || event.type == .leftMouseUp else { return }
+            selectionPress?.lastPointerEvent = event
+        }
+
+        private func checkForSelectionRelease(_ eventNumber: Int) {
+            // PDFKit can consume mouse-up during tracking before the local event monitor sees it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+                guard let self, self.selectionPress?.eventNumber == eventNumber, self.window != nil else { return }
+                self.recordSelectionPointer(self.window?.currentEvent)
+                if NSEvent.pressedMouseButtons & 1 == 0 {
+                    self.finishSelectionPress(eventNumber)
+                } else {
+                    self.checkForSelectionRelease(eventNumber)
+                }
+            }
+        }
+
+        private func finishSelectionPress(_ eventNumber: Int) {
+            guard let press = selectionPress, press.eventNumber == eventNumber else { return }
+            selectionPress = nil
+            guard press.changed, isActive, selectionMenuEnabled, let window,
+                  let workspace = overlayRegions?.workspace, workspace.window === window,
+                  let selection = currentSelection, let text = selection.string,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+            let point = convert(press.lastPointerEvent.locationInWindow, from: nil)
+            guard let anchor = selectionAnchor(for: selection, near: point) else { return }
+            let first = workspace.convert(anchor.origin, from: self)
+            let last = workspace.convert(CGPoint(x: anchor.minX, y: anchor.maxY), from: self)
+            onSelectionChange?(selection)
+            selectionMenuAnchor = CGRect(x: first.x, y: min(first.y, last.y), width: 0, height: abs(first.y - last.y))
+        }
+
+        private func selectionAnchor(for selection: PDFSelection, near point: CGPoint) -> CGRect? {
+            let releasePage = page(for: point, nearest: true)
+            let visible = Set(visiblePages)
+            // Choose the line across the text direction first. Near the end of a short wrapped line,
+            // the line above can otherwise be closer just because it extends farther across the page.
+            let candidates = selection.selectionsByLine().compactMap { line -> (anchor: CGRect, rank: (Int, CGFloat, CGFloat))? in
+                guard let page = line.pages.first, visible.contains(page) else { return nil }
+                let rect = convert(line.bounds(for: page), from: page).intersection(bounds)
+                guard !rect.isEmpty else { return nil }
+                let x = min(max(point.x, rect.minX), rect.maxX)
+                let y = min(max(point.y, rect.minY), rect.maxY)
+                let dx = abs(point.x - x)
+                let dy = abs(point.y - y)
+                let rotated = !page.rotation.isMultiple(of: 180)
+                let anchor = CGRect(x: x, y: rotated ? y : rect.minY, width: 0, height: rotated ? 0 : rect.height)
+                return (anchor, (page === releasePage ? 0 : 1, rotated ? dx : dy, rotated ? dy : dx))
+            }
+            return candidates.min { $0.rank < $1.rank }?.anchor
+        }
+
+        func hideSelectionMenu() { selectionMenuAnchor = nil }
+
+        func resetSelectionMenu() {
+            selectionPress = nil
+            hideSelectionMenu()
+        }
+
         @objc private func selectionDidChange() {
+            if let press = selectionPress {
+                recordSelectionPointer(window?.currentEvent)
+                if !press.changed {
+                    selectionPress?.changed = true
+                    checkForSelectionRelease(press.eventNumber)
+                }
+            } else {
+                hideSelectionMenu()
+            }
             guard !selectionUpdateScheduled else { return }
             selectionUpdateScheduled = true
             DispatchQueue.main.async { [weak self] in
@@ -486,6 +619,7 @@ struct PDFCanvas: NSViewRepresentable {
 
         func magnify(by amount: CGFloat, at location: CGPoint) {
             guard amount.isFinite, let page = page(for: location, nearest: true) else { return }
+            hideSelectionMenu()
             let anchor = convert(location, to: page)
             let clip = documentView?.enclosingScrollView?.contentView
             let cursor = clip.map { $0.convert(location, from: self) }
@@ -526,6 +660,7 @@ struct PDFCanvas: NSViewRepresentable {
             let targetScale = (sourceTextEnabled ? fitWidth / pagesWidth : 1) * CGFloat(zoomPercent) / 100
             let scale = min(maxScaleFactor, max(minScaleFactor, targetScale))
             if abs(scaleFactor - scale) > 0.001 {
+                hideSelectionMenu()
                 scaleFactor = scale
             }
         }
@@ -568,6 +703,7 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         @objc private func scrollPositionDidChange() {
+            hideSelectionMenu()
             searchHighlight.needsDisplay = true
             if drawingOverlay.superview != nil { drawingOverlay.viewDidScrollOrLayout() }
             updateCommentPosition()

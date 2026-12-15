@@ -6,6 +6,14 @@ enum PDFTextMarkup: String, CaseIterable, Codable {
     case underline = "Underline"
     case strikethrough = "Strikethrough"
 
+    var symbol: String {
+        switch self {
+        case .highlight: "highlighter"
+        case .underline: "underline"
+        case .strikethrough: "strikethrough"
+        }
+    }
+
     var subtype: PDFAnnotationSubtype {
         switch self {
         case .highlight: .highlight

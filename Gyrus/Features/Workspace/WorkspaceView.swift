@@ -108,6 +108,7 @@ struct WorkspaceView: View {
         }
         .onChange(of: isActive) { _, active in
             if !active {
+                runtime.textSelectionMenuAnchor = nil
                 if runtime.drawing.textEdit != nil { saveDrawingText(runtime.drawing.textDraft) }
             }
         }
@@ -217,6 +218,15 @@ struct WorkspaceView: View {
                         .accessibilityHidden(true)
                 }
             }
+            .overlay {
+                if let selection = actionableTextSelection, let anchor = runtime.textSelectionMenuAnchor {
+                    let frame = geometry.frame(in: .named("workspaceWindow"))
+                    PDFTextSelectionMenuLayout(anchor: anchor.offsetBy(dx: -frame.minX, dy: -frame.minY)) {
+                        PDFTextSelectionMenu(actions: selectionActions(for: selection), styles: $tab.readingState.markupStyles,
+                                             overlayRegions: overlayRegions, dismiss: { runtime.textSelectionMenuAnchor = nil })
+                    }
+                }
+            }
             .coordinateSpace(.named("Reader panes"))
             .animation(sidebarAnimation, value: showsSidebar)
             .animation(sidebarAnimation, value: sidebars.showsSearch)
@@ -284,7 +294,9 @@ struct WorkspaceView: View {
                          onCommentIndex: { runtime.commentIndex = $0 },
                          commentAnchor: runtime.comment?.anchor, commentCardFrame: runtime.commentCardFrame,
                          emphasizedComment: runtime.emphasizedComment,
-                         onSelectionChange: updateTextSelection, onCommentOpen: openComment,
+                         onSelectionChange: updateTextSelection,
+                         onSelectionMenuAnchorChange: { runtime.textSelectionMenuAnchor = $0 },
+                         onCommentOpen: openComment,
                          onClickOutsidePDF: { id in
                              guard runtime.comment?.id == id, case .note = runtime.comment?.content else { return }
                              closeComment()
@@ -329,27 +341,36 @@ struct WorkspaceView: View {
 
     @ViewBuilder
     private var selectionToolbar: some View {
-        if isActive, !runtime.drawing.enabled, runtime.comment == nil, let textSelection = runtime.textSelection {
-            PDFTextSelectionToolbar(copy: tab.document.allowsCopying ? { copy(textSelection) } : nil,
-                                    searchSelection: tab.document.allowsCopying ? { find(textSelection) } : nil,
-                                    canAnnotate: tab.canAnnotate,
-                                    styles: $tab.readingState.markupStyles,
-                                    applyMarkup: { markup, style, dismiss in
-                                        tab.addMarkup(markup, style: style, dark: colorScheme == .dark,
-                                                      to: textSelection)
-                                        if dismiss { dismissTextSelection() }
-                                    },
-                                    comment: {
-                                        guard let selection = textSelection.copy() as? PDFSelection else { return }
-                                        openComment(.draft(.text(selection)))
-                                    },
-                                    erase: tab.canEraseMarkup(in: textSelection) ? {
-                                        tab.eraseMarkup(in: textSelection)
-                                        dismissTextSelection()
-                                    } : nil, overlayRegions: overlayRegions)
+        if let selection = actionableTextSelection {
+            PDFTextSelectionToolbar(actions: selectionActions(for: selection),
+                                   styles: $tab.readingState.markupStyles,
+                                   overlayRegions: overlayRegions)
                 .padding(.bottom, 18)
                 .transition(.opacity)
         }
+    }
+
+    private var actionableTextSelection: PDFSelection? {
+        guard isActive, !runtime.drawing.enabled, runtime.comment == nil else { return nil }
+        return runtime.textSelection
+    }
+
+    private func selectionActions(for selection: PDFSelection) -> PDFTextSelectionActions {
+        PDFTextSelectionActions(copy: tab.document.allowsCopying ? { copy(selection) } : nil,
+                                searchSelection: tab.document.allowsCopying ? { find(selection) } : nil,
+                                canAnnotate: tab.canAnnotate,
+                                applyMarkup: { markup, style, dismiss in
+                                    tab.addMarkup(markup, style: style, dark: colorScheme == .dark, to: selection)
+                                    if dismiss { dismissTextSelection() }
+                                },
+                                comment: {
+                                    guard let copy = selection.copy() as? PDFSelection else { return }
+                                    openComment(.draft(.text(copy)))
+                                },
+                                erase: tab.canEraseMarkup(in: selection) ? {
+                                    tab.eraseMarkup(in: selection)
+                                    dismissTextSelection()
+                                } : nil)
     }
 
     private func toggleCommentsMode() {
@@ -488,6 +509,7 @@ struct WorkspaceView: View {
     private func openComment(_ next: PDFComment) {
         guard isActive else { return }
         if case .draft = runtime.comment?.content { return }
+        runtime.textSelectionMenuAnchor = nil
         runtime.commentPosition = nil
         runtime.commentCardFrame = nil
         runtime.emphasizedComment = nil
@@ -525,12 +547,12 @@ struct WorkspaceView: View {
     }
 
     private func updateTextSelection(_ selection: PDFSelection?) {
-        guard tab.capabilities.sourceText else { runtime.textSelection = nil; return }
-        if let selection, let text = selection.string,
+        if tab.capabilities.sourceText, let selection, let text = selection.string,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             runtime.textSelection = selection
         } else {
             runtime.textSelection = nil
+            runtime.textSelectionMenuAnchor = nil
         }
     }
 
@@ -551,6 +573,7 @@ struct WorkspaceView: View {
 
     private func dismissTextSelection() {
         runtime.textSelection = nil
+        runtime.textSelectionMenuAnchor = nil
         runtime.selectionDismissal = UUID()
     }
 
