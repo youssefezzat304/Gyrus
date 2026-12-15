@@ -68,7 +68,7 @@ struct PDFTextSelectionMenu: View {
                         styles[markup] = style
                         actions.applyMarkup(markup, style, true)
                     } label: {
-                        PDFMarkupSwatch(color: color, isSelected: current.color == color)
+                        PDFMarkupSwatch(color: color)
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(ReaderButtonStyle(isSelected: false))

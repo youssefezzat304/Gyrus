@@ -86,7 +86,7 @@ struct PDFTextSelectionToolbar: View {
                 Button {
                     changeStyle(PDFMarkupStyle(color: color, stroke: current.stroke))
                 } label: {
-                    PDFMarkupSwatch(color: color, isSelected: current.color == color)
+                    PDFMarkupSwatch(color: color, showsCheckmark: current.color == color)
                         .frame(minWidth: 23, maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(ReaderButtonStyle(isSelected: false))
@@ -175,7 +175,7 @@ struct PDFTextSelectionToolbar: View {
 
 struct PDFMarkupSwatch: View {
     let color: PDFMarkupColor
-    let isSelected: Bool
+    var showsCheckmark = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -187,7 +187,7 @@ struct PDFMarkupSwatch: View {
                     .strokeBorder(.primary.opacity(0.16))
             }
             .overlay {
-                if isSelected {
+                if showsCheckmark {
                     Image(systemName: "checkmark")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(dark ? .white : .black.opacity(0.8))
