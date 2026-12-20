@@ -116,6 +116,57 @@ check(reopenedPage.annotations.map(\.type) == nativeBefore.map(\.type), "Native 
 check(reopenedPage.annotations.last?.value(forAnnotationKey: custom) as? String == "metadata", "Third-party metadata survives restoration")
 check(reopenedPage.thumbnail(of: CGSize(width: 128, height: 128), for: .cropBox).tiffRepresentation == originalAppearance, "Native appearance survives restoration")
 
+// Comment deletion preserves the underlying annotation and restores the same field on undo.
+let comments = try document("Comments")
+let commentsPage = comments.document.page(at: 0)!
+let note = PDFDrawing(kind: .note, style: .standard(for: .note), points: [CGPoint(x: 10, y: 10), CGPoint(x: 90, y: 90)], text: "Drawing text")
+check(comments.editDrawings(on: commentsPage, putting: [note]), "Create note drawing")
+let attached = comments.addPageComment("Attached comment", to: .drawing(commentsPage, note.id))!
+let beforeDelete = comments.currentRevisionID
+check(comments.deleteComment(attached), "Delete attached comment")
+check(commentsPage.annotations.count == 1 && PDFDrawing.read(commentsPage.annotations[0]) == note &&
+      PDFMarkup.commentText(in: commentsPage.annotations[0]) == nil, "Deleting a comment preserves its drawing and text")
+check(comments.history.entries.last?.title == "Delete Comment", "Deletion creates a History entry")
+comments.undo()
+check(comments.currentRevisionID == beforeDelete && PDFMarkup.commentText(in: commentsPage.annotations[0]) == "Attached comment", "Undo restores the deleted metadata field")
+comments.redo()
+check(PDFMarkup.commentText(in: commentsPage.annotations[0]) == nil, "Redo removes only the comment")
+let point = comments.addPageComment("Point comment", to: .point(commentsPage, CGRect(x: 100, y: 100, width: 20, height: 20)))!
+check(comments.deleteComment(point) && commentsPage.annotations.count == 1, "Standalone comment is removed")
+comments.undo()
+check(commentsPage.annotations.count == 2 && commentsPage.annotations.contains { $0.contents == "Point comment" }, "Undo restores the standalone comment")
+comments.redo()
+check(commentsPage.annotations.count == 1, "Redo removes the standalone comment")
+
+let groupedPDF = PDFDocument()
+let groupID = UUID().uuidString
+for index in 0..<2 {
+    let page = PDFPage()
+    page.addAnnotation(PDFMarkup.makeComment("Across pages", lines: [CGRect(x: 10, y: 10, width: 60, height: 12)], id: groupID)!)
+    groupedPDF.insert(page, at: index)
+}
+let groupURL = root.appendingPathComponent("GroupedComments.pdf")
+let grouped = OpenedDocument(recentFile: RecentDocument(url: groupURL), document: groupedPDF, data: groupedPDF.dataRepresentation()!, url: groupURL)
+check(grouped.deleteComment(groupedPDF.page(at: 0)!.annotations[0]), "Delete a multi-page comment")
+check(grouped.history.entries.count == 1 && grouped.history.entries[0].pages == [1, 2] &&
+      (0..<2).allSatisfy { groupedPDF.page(at: $0)!.annotations.isEmpty }, "Multi-page deletion is one atomic transaction")
+grouped.undo()
+check((0..<2).allSatisfy { PDFMarkup.commentText(in: groupedPDF.page(at: $0)!.annotations[0]) == "Across pages" }, "Undo restores every comment fragment")
+
+// Markdown toolbar edits keep UTF-16 ranges, selections and line endings intact.
+func formatted(_ command: CommentMarkdownCommand, _ source: String, _ selection: NSRange) -> (String, NSRange) {
+    let edit = command.edit(source, selection: selection)!
+    return ((source as NSString).replacingCharacters(in: edit.range, with: edit.replacement), edit.selection)
+}
+let bold = formatted(.bold, "Hello 🐙", NSRange(location: 6, length: 2))
+check(bold.0 == "Hello **🐙**" && bold.1 == NSRange(location: 8, length: 2), "Inline formatting preserves Unicode selection")
+check(formatted(.bold, bold.0, bold.1).0 == "Hello 🐙", "Bold toggles off around a selection")
+check(formatted(.italic, "**bold**", NSRange(location: 2, length: 4)).0 == "***bold***", "Italic preserves existing bold formatting")
+let empty = formatted(.bold, "", NSRange(location: 0, length: 0))
+check(empty.0 == "****" && empty.1.location == 2, "Empty selection inserts paired delimiters")
+check(formatted(.numberedList, "one\r\ntwo\r\n", NSRange(location: 0, length: 10)).0 == "1. one\r\n2. two\r\n", "List formatting preserves line endings")
+check(formatted(.bullets, "", NSRange(location: 0, length: 0)).0 == "- ", "Empty line can start a list")
+
 // Page rotation and restoration across independent sessions must stay isolated.
 let separate = try document("Separate")
 let separateRevision = separate.currentRevisionID

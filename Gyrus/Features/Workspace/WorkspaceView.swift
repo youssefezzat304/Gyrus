@@ -325,6 +325,11 @@ struct WorkspaceView: View {
                                        },
                                        close: closeComment, canEdit: tab.canAnnotate,
                                        updateNote: updateOpenComment,
+                                       deleteNote: { annotation in
+                                           guard case .note(let current) = runtime.comment?.content, current === annotation,
+                                                 tab.deleteComment(annotation) else { return }
+                                           closeComment()
+                                       },
                                        onFrameChange: { runtime.commentCardFrame = $0 }, draft: $runtime.commentDraft)
                             .id(comment.id)
                     }

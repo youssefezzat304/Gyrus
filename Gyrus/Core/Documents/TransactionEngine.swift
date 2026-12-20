@@ -19,7 +19,7 @@ final class TransactionEngine {
                 failedTransactionID = entry.id
                 let prepared = try adapter.prepare(entry.payload, reverse: reverse, document: document, supplied: supplied)
                 executionBytes += prepared.pages.reduce(0) { $0 + ($1.before.count + $1.after.count) * MemoryLayout<PDFAnnotation>.stride }
-                    + prepared.rotations.count * 64 + prepared.comments.reduce(0) { $0 + $1.before.utf8.count + $1.after.utf8.count }
+                    + prepared.rotations.count * 64 + prepared.comments.reduce(0) { $0 + ($1.before?.utf8.count ?? 0) + ($1.after?.utf8.count ?? 0) }
                 guard executionBytes <= DocumentSessions.shared.executionHeadroom else { throw TransactionFailure.memory }
                 applied.append(prepared)
                 if applied.count == 1 || applied.count % 64 == 0 { DocumentSessions.shared.recordExecution(executionBytes) }

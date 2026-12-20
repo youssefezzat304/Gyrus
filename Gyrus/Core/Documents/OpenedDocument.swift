@@ -272,28 +272,52 @@ final class OpenedDocument: Identifiable {
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let before = PDFMarkup.commentText(in: annotation) ?? annotation.contents,
               before != text else { return false }
-        let name = annotation.value(forAnnotationKey: .name) as? String
-        let targets: [PDFAnnotation]
-        if let name, name.hasPrefix("gyrus-comment/") {
-            targets = (0..<document.pageCount).flatMap { index in
-                (document.page(at: index)?.annotations ?? []).filter {
-                    $0.value(forAnnotationKey: .name) as? String == name && PDFMarkup.commentText(in: $0) != nil
-                }
-            }
-        } else {
-            targets = [annotation]
-        }
         let adapter = transactionEngine.adapter
         var changes: [PDFTransaction.Comment] = []
         var pages: [Int] = []
-        for target in targets {
+        for target in commentGroup(containing: annotation) {
+            let field: PDFMarkup.CommentField = PDFMarkup.commentText(in: target) != nil ? .metadata : .contents
             guard let page = target.page, page.document === document,
-                  let before = PDFMarkup.commentText(in: target) ?? target.contents else { return false }
+                  let before = field.value(in: target) else { return false }
             if before == text { continue }
-            changes.append(.init(page: adapter.pageID(page), annotation: adapter.annotationID(target), before: before, after: text))
+            changes.append(.init(page: adapter.pageID(page), annotation: adapter.annotationID(target), field: field, before: before, after: text))
             pages.append(document.index(for: page) + 1)
         }
         return perform(PDFTransaction(comments: changes), title: "Edit Comment", pages: pages)
+    }
+
+    func deleteComment(_ annotation: PDFAnnotation) -> Bool {
+        guard canAnnotate, let page = annotation.page, page.document === document,
+              page.annotations.contains(where: { $0 === annotation }) else { return false }
+
+        let isTextComment = (annotation.value(forAnnotationKey: .name) as? String)?.hasPrefix("gyrus-comment/") == true
+        if isTextComment || annotation.type == "Text" {
+            let targets = commentGroup(containing: annotation)
+            var removed: [PageAnnotation] = []
+            for target in targets {
+                guard let targetPage = target.page, targetPage.document === document else { return false }
+                removed.append(PageAnnotation(page: targetPage, annotation: target))
+            }
+            return performAnnotations(added: [], removed: removed, title: "Delete Comment")
+        }
+
+        // Comments attached to drawings or markup use their own PDF dictionary field.
+        // Removing that field keeps the underlying annotation and its identity intact.
+        guard let before = PDFMarkup.commentText(in: annotation) else { return false }
+        let adapter = transactionEngine.adapter
+        let change = PDFTransaction.Comment(page: adapter.pageID(page), annotation: adapter.annotationID(annotation),
+                                            field: .metadata, before: before, after: nil)
+        return perform(PDFTransaction(comments: [change]), title: "Delete Comment", pages: [document.index(for: page) + 1])
+    }
+
+    private func commentGroup(containing annotation: PDFAnnotation) -> [PDFAnnotation] {
+        guard let name = annotation.value(forAnnotationKey: .name) as? String,
+              name.hasPrefix("gyrus-comment/") else { return [annotation] }
+        return (0..<document.pageCount).flatMap { index in
+            (document.page(at: index)?.annotations ?? []).filter {
+                $0.value(forAnnotationKey: .name) as? String == name && PDFMarkup.commentText(in: $0) != nil
+            }
+        }
     }
 
     @discardableResult

@@ -12,6 +12,7 @@ struct CommentMarkdownText: NSViewRepresentable {
     }
 
     let mode: Mode
+    var editor: CommentMarkdownEditor? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -38,6 +39,7 @@ struct CommentMarkdownText: NSViewRepresentable {
         switch mode {
         case .draft(let draft):
             context.coordinator.draft = draft
+            editor?.textView = textView
             textView.isEditable = true
             if textView.string != draft.wrappedValue {
                 textView.string = draft.wrappedValue
@@ -52,6 +54,7 @@ struct CommentMarkdownText: NSViewRepresentable {
             }
         case .note(let markdown):
             context.coordinator.draft = nil
+            if editor?.textView === textView { editor?.textView = nil }
             textView.isEditable = false
             if context.coordinator.renderedMarkdown != markdown {
                 context.coordinator.renderedMarkdown = markdown

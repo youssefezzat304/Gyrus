@@ -12,8 +12,9 @@ struct PDFTransaction {
     struct Comment {
         let page: UUID
         let annotation: UUID
-        let before: String
-        let after: String
+        let field: PDFMarkup.CommentField
+        let before: String?
+        let after: String?
     }
     struct AnnotationChange {
         struct Slot {
@@ -35,7 +36,7 @@ struct PDFTransaction {
 
     var isEmpty: Bool { rotations.isEmpty && comments.isEmpty && pages.isEmpty }
     var retainedBytes: Int {
-        256 + rotations.count * 64 + comments.reduce(0) { $0 + 128 + $1.before.utf8.count + $1.after.utf8.count }
+        256 + rotations.count * 64 + comments.reduce(0) { $0 + 128 + ($1.before?.utf8.count ?? 0) + ($1.after?.utf8.count ?? 0) }
         + pages.reduce(0) { total, page in
             total + 128 + page.annotations.reduce(0) { $0 + 128 + ($1.before?.snapshot?.bytes ?? 0) + ($1.after?.snapshot?.bytes ?? 0) }
         }
@@ -295,8 +296,9 @@ final class PDFKitAdapter {
         }
         struct Comment {
             let annotation: PDFAnnotation
-            let before: String
-            let after: String
+            let field: PDFMarkup.CommentField
+            let before: String?
+            let after: String?
         }
         var pages: [Page] = []
         var rotations: [Rotation] = []
@@ -316,7 +318,9 @@ final class PDFKitAdapter {
                 try fault?("rotation")
             }
             for change in comments {
-                PDFMarkup.setCommentText(reverse ? change.before : change.after, on: change.annotation)
+                guard change.field.set(reverse ? change.before : change.after, on: change.annotation) else {
+                    throw TransactionFailure.verification
+                }
                 try fault?("comment")
             }
             guard verify(reverse: reverse) else { throw TransactionFailure.verification }
@@ -330,7 +334,7 @@ final class PDFKitAdapter {
                 return actual.count == expected.count && zip(actual, expected).allSatisfy { $0.0 === $0.1 }
                     && states.allSatisfy { annotation, snapshot in snapshot.matches(annotation) }
             } && rotations.allSatisfy { $0.page.rotation == (reverse ? $0.before : $0.after) }
-            && comments.allSatisfy { (PDFMarkup.commentText(in: $0.annotation) ?? $0.annotation.contents) == (reverse ? $0.before : $0.after) }
+            && comments.allSatisfy { $0.field.value(in: $0.annotation) == (reverse ? $0.before : $0.after) }
         }
     }
 
@@ -360,8 +364,8 @@ final class PDFKitAdapter {
             let page = try page(comment.page, document: document)
             let before = reverse ? comment.after : comment.before
             guard let annotation = page.annotations.first(where: { knownID($0) == comment.annotation }),
-                  (PDFMarkup.commentText(in: annotation) ?? annotation.contents) == before else { throw TransactionFailure.invalidTransition }
-            result.comments.append(.init(annotation: annotation, before: before, after: reverse ? comment.before : comment.after))
+                  comment.field.value(in: annotation) == before else { throw TransactionFailure.invalidTransition }
+            result.comments.append(.init(annotation: annotation, field: comment.field, before: before, after: reverse ? comment.before : comment.after))
         }
         for change in transaction.pages {
             let page = try page(change.page, document: document)

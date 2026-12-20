@@ -61,6 +61,7 @@ struct PDFCommentCard: View {
     let close: () -> Void
     let canEdit: Bool
     let updateNote: (String) -> Void
+    let deleteNote: (PDFAnnotation) -> Void
     let onFrameChange: (CGRect) -> Void
 
     @Binding var draft: String
@@ -69,7 +70,9 @@ struct PDFCommentCard: View {
     @AppStorage("pdfCommentOriginX") private var commentOriginX: Double?
     @AppStorage("pdfCommentOriginY") private var commentOriginY: Double?
     @GestureState private var move = CGSize.zero
-    @GestureState private var resizedFrame: CGRect?
+    @State private var resizedFrame: CGRect?
+    @State private var showDeleteConfirmation = false
+    @State private var markdownEditor = CommentMarkdownEditor()
 
     private let margin: CGFloat = 12
 
@@ -93,10 +96,10 @@ struct PDFCommentCard: View {
             Group {
                 switch comment.content {
                 case .draft:
-                    CommentMarkdownText(mode: .draft($draft))
+                    CommentMarkdownText(mode: .draft($draft), editor: markdownEditor)
                 case .note(let annotation):
                     if canEdit {
-                        CommentMarkdownText(mode: .draft($draft))
+                        CommentMarkdownText(mode: .draft($draft), editor: markdownEditor)
                     } else {
                         CommentMarkdownText(mode: .note(PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""))
                     }
@@ -115,6 +118,9 @@ struct PDFCommentCard: View {
                         .keyboardShortcut(.defaultAction)
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 case .note(let annotation):
+                    if canEdit {
+                        Button("Delete", role: .destructive) { showDeleteConfirmation = true }
+                    }
                     if canEdit && draft != (PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? "") {
                         Button("Cancel", role: .cancel, action: close)
                         Button("Apply") { updateNote(draft) }
@@ -132,16 +138,16 @@ struct PDFCommentCard: View {
             .frame(width: size.width, height: size.height)
             .background { WorkspaceSurface(kind: .floating, radius: 12) }
             .overlay(alignment: .topLeading) {
-                resizeHandle(at: .topLeading, cursor: .topLeading, frame: restingFrame)
+                resizeHandle(at: .topLeading, cursor: .topLeft, frame: restingFrame)
             }
             .overlay(alignment: .topTrailing) {
-                resizeHandle(at: .topTrailing, cursor: .topTrailing, frame: restingFrame)
+                resizeHandle(at: .topTrailing, cursor: .topRight, frame: restingFrame)
             }
             .overlay(alignment: .bottomLeading) {
-                resizeHandle(at: .bottomLeading, cursor: .bottomLeading, frame: restingFrame)
+                resizeHandle(at: .bottomLeading, cursor: .bottomLeft, frame: restingFrame)
             }
             .overlay(alignment: .bottomTrailing) {
-                resizeHandle(at: .bottomTrailing, cursor: .bottomTrailing, frame: restingFrame)
+                resizeHandle(at: .bottomTrailing, cursor: .bottomRight, frame: restingFrame)
             }
 
         return panel
@@ -161,10 +167,19 @@ struct PDFCommentCard: View {
             .onChange(of: CGRect(origin: position, size: size), initial: true) { _, frame in
                 onFrameChange(frame)
             }
+            .alert("Delete comment?", isPresented: $showDeleteConfirmation) {
+                Button("Delete", role: .destructive) {
+                    if case .note(let annotation) = comment.content { deleteNote(annotation) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The comment and any unsubmitted changes to it will be removed. You can restore the deleted comment using History.")
+            }
     }
 
     private var header: some View {
         HStack(spacing: 4) {
+            if canEdit { markdownToolbar }
             Spacer()
             Button {
                 NSPasteboard.general.clearContents()
@@ -196,6 +211,41 @@ struct PDFCommentCard: View {
         .padding(.top, 10)
     }
 
+    private var markdownToolbar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 1) {
+                ForEach(CommentMarkdownCommand.allCases) { command in
+                    Button { markdownEditor.apply(command) } label: {
+                        Image(systemName: command.symbol)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CommentIconButtonStyle())
+                    .help(command.title)
+                    .accessibilityLabel(command.title)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            Menu {
+                ForEach(CommentMarkdownCommand.allCases) { command in
+                    Button { markdownEditor.apply(command) } label: {
+                        Label(command.title, systemImage: command.symbol)
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Markdown formatting")
+            .accessibilityLabel("Markdown formatting")
+        }
+    }
+
     private func dragSurface(_ gesture: some Gesture) -> some View {
         Color.clear
             .contentShape(Rectangle())
@@ -204,20 +254,16 @@ struct PDFCommentCard: View {
             .accessibilityHidden(true)
     }
 
-    private func resizeHandle(at alignment: Alignment, cursor: FrameResizePosition, frame: CGRect) -> some View {
-        Color.clear
+    private func resizeHandle(at alignment: Alignment, cursor: NSCursor.FrameResizePosition, frame: CGRect) -> some View {
+        CommentResizeHandle(position: cursor, onDrag: { translation in
+            resizedFrame = resize(frame, at: alignment, by: translation)
+        }, onEnd: { translation in
+            let resized = resize(frame, at: alignment, by: translation)
+            saveSize(width: resized.width, height: resized.height)
+            nudge(from: resized.origin, size: resized.size)
+            resizedFrame = nil
+        })
             .frame(width: 18, height: 18)
-            .contentShape(Rectangle())
-            .pointerStyle(.frameResize(position: cursor))
-            .gesture(DragGesture(coordinateSpace: .global)
-                .updating($resizedFrame) { value, state, _ in
-                    state = resize(frame, at: alignment, by: value.translation)
-                }
-                .onEnded { value in
-                    let resized = resize(frame, at: alignment, by: value.translation)
-                    saveSize(width: resized.width, height: resized.height)
-                    nudge(from: resized.origin, size: resized.size)
-                })
             .accessibilityHidden(true)
     }
 
@@ -275,6 +321,72 @@ struct PDFCommentCard: View {
         let position = constrained(CGPoint(x: origin.x + dx, y: origin.y + dy), size: size)
         commentOriginX = position.x
         commentOriginY = position.y
+    }
+}
+
+/// Native cursor rectangles take precedence over the NSTextView's cursor at a card corner.
+private struct CommentResizeHandle: NSViewRepresentable {
+    let position: NSCursor.FrameResizePosition
+    let onDrag: (CGSize) -> Void
+    let onEnd: (CGSize) -> Void
+
+    func makeNSView(context: Context) -> Grip { Grip() }
+
+    func updateNSView(_ view: Grip, context: Context) {
+        view.cursor = .frameResize(position: position, directions: .all)
+        view.onDrag = onDrag
+        view.onEnd = onEnd
+    }
+
+    final class Grip: NSView {
+        var cursor = NSCursor.arrow
+        var onDrag: ((CGSize) -> Void)?
+        var onEnd: ((CGSize) -> Void)?
+        private var start: NSPoint?
+        private var dragAction: ((CGSize) -> Void)?
+        private var endAction: ((CGSize) -> Void)?
+        private var cursorTracking: NSTrackingArea?
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            addCursorRect(bounds, cursor: cursor)
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let cursorTracking { removeTrackingArea(cursorTracking) }
+            let area = NSTrackingArea(rect: .zero, options: [.cursorUpdate, .activeInKeyWindow, .inVisibleRect], owner: self)
+            cursorTracking = area
+            addTrackingArea(area)
+        }
+
+        override func cursorUpdate(with event: NSEvent) { cursor.set() }
+
+        override func mouseDown(with event: NSEvent) {
+            start = event.locationInWindow
+            dragAction = onDrag
+            endAction = onEnd
+            cursor.set()
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let start else { return }
+            cursor.set()
+            dragAction?(translation(from: start, to: event.locationInWindow))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard let start else { return }
+            endAction?(translation(from: start, to: event.locationInWindow))
+            self.start = nil
+            dragAction = nil
+            endAction = nil
+            window?.invalidateCursorRects(for: self)
+        }
+
+        private func translation(from start: NSPoint, to end: NSPoint) -> CGSize {
+            CGSize(width: end.x - start.x, height: start.y - end.y)
+        }
     }
 }
 

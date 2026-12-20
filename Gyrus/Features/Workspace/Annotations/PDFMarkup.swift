@@ -158,11 +158,27 @@ struct PDFMarkup {
         annotation.setValue(text, forAnnotationKey: commentKey)
     }
 
-    static func setCommentText(_ text: String, on annotation: PDFAnnotation) {
-        if commentText(in: annotation) != nil {
-            annotation.setValue(text, forAnnotationKey: commentKey)
-        } else {
-            annotation.contents = text
+    enum CommentField {
+        case metadata, contents
+
+        func value(in annotation: PDFAnnotation) -> String? {
+            switch self {
+            case .metadata: PDFMarkup.commentText(in: annotation)
+            case .contents: annotation.contents
+            }
+        }
+
+        func set(_ text: String?, on annotation: PDFAnnotation) -> Bool {
+            switch self {
+            case .metadata:
+                if let text { return PDFMarkup.storeCommentText(text, on: annotation) }
+                if value(in: annotation) == nil { return true }
+                annotation.removeValue(forAnnotationKey: PDFMarkup.commentKey)
+                return value(in: annotation) == nil
+            case .contents:
+                annotation.contents = text
+                return annotation.contents == text
+            }
         }
     }
 
