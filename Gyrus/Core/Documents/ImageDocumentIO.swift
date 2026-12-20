@@ -46,29 +46,35 @@ nonisolated enum ImageDocumentIO {
         let image: Payload?
         let packageURL: URL?
         let sourceChanged: Bool
+        let version: DestinationVersion
     }
 
     @concurrent
     static func load(_ url: URL, companion: URL?) async throws -> Loaded {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let version = DestinationVersion(url, package: isPackage(url))
         if isPackage(url) {
             let image = try readPackage(url)
-            return Loaded(data: image.pdf, image: image, packageURL: url, sourceChanged: false)
+            guard version == DestinationVersion(url, package: true) else { throw failure("The image package changed while opening.") }
+            return Loaded(data: image.pdf, image: image, packageURL: url, sourceChanged: false, version: version)
         }
+        let data = try Data(contentsOf: url)
+        guard version == DestinationVersion(url, package: false) else { throw failure("The file changed while opening.") }
         guard isImage(url) else {
-            return Loaded(data: try Data(contentsOf: url), image: nil, packageURL: nil, sourceChanged: false)
+            return Loaded(data: data, image: nil, packageURL: nil, sourceChanged: false, version: version)
         }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
         if let companion {
             let access = companion.startAccessingSecurityScopedResource()
             defer { if access { companion.stopAccessingSecurityScopedResource() } }
+            let packageVersion = DestinationVersion(companion, package: true)
             let image = try readPackage(companion)
+            guard packageVersion == DestinationVersion(companion, package: true) else { throw failure("The image package changed while opening.") }
             return Loaded(data: image.pdf, image: image, packageURL: companion,
-                          sourceChanged: digest(data) != image.metadata.sourceDigest)
+                          sourceChanged: digest(data) != image.metadata.sourceDigest, version: packageVersion)
         }
         let image = try decode(data, filename: url.lastPathComponent)
-        return Loaded(data: image.pdf, image: image, packageURL: nil, sourceChanged: false)
+        return Loaded(data: image.pdf, image: image, packageURL: nil, sourceChanged: false, version: version)
     }
 
     static func decode(_ data: Data, filename: String) throws -> Payload {

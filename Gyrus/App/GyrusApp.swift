@@ -9,6 +9,7 @@ import SwiftUI
 
 @main
 struct GyrusApp: App {
+    @NSApplicationDelegateAdaptor(DocumentLifecycle.self) private var lifecycle
     @State private var didRestoreSession = false
     @AppStorage("appAppearance") private var appearance: AppAppearance = .system
 

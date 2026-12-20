@@ -12,7 +12,6 @@ struct WorkspaceView: View {
     let recordFolderVisit: (URL) -> Void
     let openFile: (URL) -> Void
     let openBrowserFile: (URL, Bool) -> Void
-    let saveComment: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(SettingsKey.textSelectionMenu) private var showsTextSelectionMenu = true
@@ -102,16 +101,12 @@ struct WorkspaceView: View {
                 closeComment()
                 return
             }
-            if !runtime.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let text = PDFMarkup.commentText(in: annotation) ?? annotation.contents,
-               runtime.commentDraft != text {
-                runtime.commentDraft = text
-            }
         }
         .onChange(of: isActive) { _, active in
             if !active {
                 runtime.textSelectionMenuAnchor = nil
-                if runtime.drawing.textEdit != nil { saveDrawingText(runtime.drawing.textDraft) }
+                runtime.drawing.colorPreview = []
+                runtime.drawing.colorPreviewTextStyle = nil
             }
         }
         .onChange(of: sidebars.layout) { _, _ in
@@ -259,12 +254,14 @@ struct WorkspaceView: View {
                                 runtime.drawing.textEdit?.drawing.resolvedTextStyle ?? runtime.drawing.style(for: .note) : runtime.drawing.selection.first?.inspectorStyle ?? runtime.drawing.style(for: kind),
                                 canArrange: runtime.drawing.selectedPage != nil,
                                 changeStyle: { changeDrawingStyle($0, kind: kind) },
+                                previewStyle: { changeDrawingStyle($0, kind: kind, preview: true) },
+                                cancelPreview: { runtime.drawing.colorPreview = []; runtime.drawing.colorPreviewTextStyle = nil },
                                 arrange: changeDrawingLayer,
                                 duplicate: duplicateDrawingSelection, delete: deleteDrawingSelection,
                                 noteLink: runtime.drawing.selection.first?.link, changeNoteLink: changeNoteLink,
                                 isEditingNoteText: runtime.drawing.isEditingNoteText))
-                .id(kind)
-                .disabled(isCommentDraftOpen || (runtime.drawing.textEdit != nil && !runtime.drawing.isEditingNoteText))
+                .id("\(kind)-\(runtime.drawing.selection.map(\.id))-\(runtime.drawing.previewCancellation)")
+                .disabled(!tab.canModify || isCommentDraftOpen || (runtime.drawing.textEdit != nil && !runtime.drawing.isEditingNoteText))
         } else {
             Text("Choose a drawing tool or select an annotation to edit its style.")
                 .font(.callout)
@@ -301,7 +298,7 @@ struct WorkspaceView: View {
                          onSelectionMenuAnchorChange: { runtime.textSelectionMenuAnchor = $0 },
                          onCommentOpen: openComment,
                          onClickOutsidePDF: { id in
-                             guard runtime.comment?.id == id, case .note = runtime.comment?.content else { return }
+                             guard runtime.comment?.id == id, case .note = runtime.comment?.content, !tab.hasUnsubmittedComment else { return }
                              closeComment()
                          },
                          onCommentAnchorChange: { runtime.commentPosition = $0 }, currentPage: currentPage,
@@ -310,8 +307,9 @@ struct WorkspaceView: View {
         return canvas
             .overlay {
                 if isActive, runtime.drawing.enabled, let edit = runtime.drawing.textEdit, let frame = runtime.drawing.textFrame {
-                    PDFDrawingTextEditor(edit: edit, frame: frame, scale: runtime.drawing.textScale,
-                                         cancel: closeDrawingTextEditor, save: saveDrawingText, text: $runtime.drawing.textDraft)
+                    PDFDrawingTextEditor(edit: previewedTextEdit(edit), frame: frame, scale: runtime.drawing.textScale,
+                                         cancel: { if runtime.drawing.textEdit?.id == edit.id { closeDrawingTextEditor() } },
+                                         save: { if runtime.drawing.textEdit?.id == edit.id { saveDrawingText($0) } }, text: $runtime.drawing.textDraft)
                         .id(edit.id)
                 }
             }
@@ -321,9 +319,9 @@ struct WorkspaceView: View {
                         PDFCommentCard(comment: comment, anchor: commentPosition, viewport: geometry.size,
                                        submit: { contents, target in
                                            guard let annotation = tab.addPageComment(contents, to: target) else { return }
+                                           runtime.commentDraft = contents
                                            runtime.comment = PDFComment(anchor: comment.anchor, content: .note(annotation))
                                            dismissTextSelection()
-                                           saveComment()
                                        },
                                        close: closeComment, canEdit: tab.canAnnotate,
                                        updateNote: updateOpenComment,
@@ -386,7 +384,7 @@ struct WorkspaceView: View {
 
     private var isCommentDraftOpen: Bool {
         if case .draft = runtime.comment?.content { return true }
-        return false
+        return tab.hasUnsubmittedComment
     }
 
     private var annotationAction: (() -> Void)? {
@@ -404,13 +402,14 @@ struct WorkspaceView: View {
         }
     }
 
-    private func changeDrawingStyle(_ style: PDFDrawing.Style, kind: PDFDrawing.Kind) {
+    private func changeDrawingStyle(_ style: PDFDrawing.Style, kind: PDFDrawing.Kind, preview: Bool = false) {
         if runtime.drawing.isEditingNoteText {
-            runtime.drawing.updateNoteTextStyle(style)
+            if preview { runtime.drawing.colorPreviewTextStyle = style }
+            else { runtime.drawing.colorPreviewTextStyle = nil; runtime.drawing.updateNoteTextStyle(style) }
             return
         }
         guard let page = runtime.drawing.selectedPage, let first = runtime.drawing.selection.first else {
-            runtime.drawing.styles[kind] = style
+            if !preview { runtime.drawing.styles[kind] = style }
             return
         }
         let previous = first.inspectorStyle
@@ -444,7 +443,12 @@ struct WorkspaceView: View {
             }
             return next
         }
-        if tab.editDrawings(on: page, putting: changed) { runtime.drawing.select(changed, on: page) }
+        if preview {
+            runtime.drawing.colorPreview = changed
+        } else {
+            runtime.drawing.colorPreview = []
+            if tab.editDrawings(on: page, putting: changed, title: "Change Annotation Style") { runtime.drawing.select(changed, on: page) }
+        }
     }
 
     private func changeNoteLink(_ link: String?) {
@@ -454,7 +458,7 @@ struct WorkspaceView: View {
             if next.kind == .note { next.link = link }
             return next
         }
-        if tab.editDrawings(on: page, putting: changed) { runtime.drawing.select(changed, on: page) }
+        if tab.editDrawings(on: page, putting: changed, title: "Edit Note Link") { runtime.drawing.select(changed, on: page) }
     }
 
     private func changeDrawingLayer(_ direction: PDFDrawingLayer) {
@@ -465,7 +469,7 @@ struct WorkspaceView: View {
     private func duplicateDrawingSelection() {
         guard let page = runtime.drawing.selectedPage else { return }
         let duplicates = runtime.drawing.makeDuplicates(in: page.bounds(for: .cropBox))
-        if tab.editDrawings(on: page, putting: duplicates) { runtime.drawing.select(duplicates, on: page) }
+        if tab.editDrawings(on: page, putting: duplicates, title: "Duplicate Annotations") { runtime.drawing.select(duplicates, on: page) }
         runtime.drawing.focusCanvas = UUID()
     }
 
@@ -485,32 +489,22 @@ struct WorkspaceView: View {
         }
     }
 
-    private func saveDrawingText(_ text: String) {
-        guard let edit = runtime.drawing.textEdit else { return }
-        var updated = edit.drawing
-        updated.text = text
-        if updated.kind != .note, edit.isNew || updated.text != edit.drawing.text {
-            let bounds = updated.bounds
-            let size = updated.inlineTextSize(text, growsHorizontally: edit.isNew)
-            updated.points = [CGPoint(x: bounds.minX, y: bounds.maxY - size.height),
-                              CGPoint(x: bounds.minX + size.width, y: bounds.maxY)]
-        }
-        if tab.editDrawings(on: edit.page, putting: [updated]) || updated == edit.drawing {
-            runtime.drawing.finishPlacement(of: updated.kind)
-            if runtime.drawing.tool == .select { runtime.drawing.select([updated], on: edit.page) }
-            closeDrawingTextEditor()
-        }
+    private func previewedTextEdit(_ edit: PDFDrawingSession.TextEdit) -> PDFDrawingSession.TextEdit {
+        var preview = edit
+        if let style = runtime.drawing.colorPreviewTextStyle { preview.drawing.textStyle = style }
+        return preview
     }
 
-    private func closeDrawingTextEditor() {
-        runtime.drawing.textEdit = nil
-        runtime.drawing.textDraft = ""
-        runtime.drawing.textFrame = nil
-        runtime.drawing.focusCanvas = UUID()
+    private func saveDrawingText(_ text: String) {
+        guard runtime.drawing.textEdit != nil else { return }
+        runtime.drawing.textDraft = text
+        tab.finishDrawingText()
     }
+
+    private func closeDrawingTextEditor() { runtime.drawing.cancelTextEdit() }
 
     private func openComment(_ next: PDFComment) {
-        guard isActive else { return }
+        guard isActive, !tab.hasUnsubmittedComment else { return }
         if case .draft = runtime.comment?.content { return }
         runtime.textSelectionMenuAnchor = nil
         runtime.commentPosition = nil
@@ -524,6 +518,7 @@ struct WorkspaceView: View {
     }
 
     private func openCommentMarker(_ marker: CommentMarker) {
+        guard !tab.hasUnsubmittedComment else { return }
         if case .draft = runtime.comment?.content { return }
         if case .note(let annotation) = runtime.comment?.content, annotation === marker.annotation {
             closeComment()
@@ -537,7 +532,7 @@ struct WorkspaceView: View {
     private func updateOpenComment(_ text: String) {
         guard case .note(let annotation) = runtime.comment?.content,
               tab.updateComment(annotation, text: text) else { return }
-        saveComment()
+        runtime.commentDraft = text
     }
 
     private func closeComment() {
@@ -601,6 +596,8 @@ struct WorkspaceView: View {
             }
         case .files:
             filesSidebar
+        case .history:
+            HistorySidebar(tab: tab)
         case .comments:
             CommentsSidebar(comments: runtime.commentIndex, selected: runtime.emphasizedComment, open: openCommentMarker)
         }
@@ -686,8 +683,9 @@ struct ReaderWindowToolbar: ToolbarContent {
     }
 
     var body: some ToolbarContent {
-        let undo: (() -> Void)? = tab.canUndo ? { undoEdit() } : nil
-        let redo: (() -> Void)? = tab.canRedo ? { redoEdit() } : nil
+        let editor = NSApp.keyWindow?.firstResponder as? NSTextView
+        let undo: (() -> Void)? = (editor?.undoManager?.canUndo ?? tab.canUndo) ? { undoEdit() } : nil
+        let redo: (() -> Void)? = (editor?.undoManager?.canRedo ?? tab.canRedo) ? { redoEdit() } : nil
 
         ToolbarItem(placement: .navigation) {
             ReaderButton("Home", symbol: "house", action: goHome)
@@ -696,13 +694,13 @@ struct ReaderWindowToolbar: ToolbarContent {
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .navigation) {
-            ReaderButton("Save", symbol: "square.and.arrow.down", action: tab.hasChanges ? save : nil)
+            ReaderButton("Save", symbol: "square.and.arrow.down", action: tab.canSave ? save : nil)
                 .help("Save")
         }
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .navigation) {
-            ReaderButton("Save As", symbol: "doc.badge.plus", action: saveAs)
+            ReaderButton("Save As", symbol: "doc.badge.plus", action: tab.canSaveAs ? saveAs : nil)
                 .help("Save As")
                 .contextMenu {
                     if let exportImage {
@@ -715,14 +713,12 @@ struct ReaderWindowToolbar: ToolbarContent {
 
         ToolbarItem(placement: .navigation) {
             ReaderButton(CommandShortcut.undo.title, symbol: "arrow.uturn.backward", action: undo)
-                .keyboardShortcut(CommandShortcut.undo.binding)
                 .help("\(CommandShortcut.undo.title) (\(CommandShortcut.undo.reference.keys))")
         }
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .navigation) {
             ReaderButton(CommandShortcut.redo.title, symbol: "arrow.uturn.forward", action: redo)
-                .keyboardShortcut(CommandShortcut.redo.binding)
                 .help("\(CommandShortcut.redo.title) (\(CommandShortcut.redo.reference.keys))")
         }
         .sharedBackgroundVisibility(.hidden)
@@ -1062,6 +1058,7 @@ enum SidebarPanel: String, CaseIterable, Codable {
     case outline = "Outline"
     case files = "Files"
     case comments = "Comments"
+    case history = "History"
 
     var symbol: String {
         switch self {
@@ -1069,6 +1066,7 @@ enum SidebarPanel: String, CaseIterable, Codable {
         case .outline: "list.bullet.indent"
         case .files: "folder"
         case .comments: "bubble.left"
+        case .history: "clock.arrow.circlepath"
         }
     }
 }
@@ -1275,6 +1273,7 @@ private struct ThumbnailSidebar: View {
                             .resizable()
                             .scaledToFit()
                             .frame(width: 96, height: 124)
+                            .id("\(tab.annotationRevision)-\(tab.layoutRevision)")
                     } else {
                         Image(systemName: "doc")
                             .frame(width: 96, height: 124)

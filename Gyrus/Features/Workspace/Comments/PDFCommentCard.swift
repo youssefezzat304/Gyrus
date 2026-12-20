@@ -96,10 +96,7 @@ struct PDFCommentCard: View {
                     CommentMarkdownText(mode: .draft($draft))
                 case .note(let annotation):
                     if canEdit {
-                        CommentMarkdownText(mode: .draft(Binding(get: { draft }, set: { text in
-                            draft = text
-                            updateNote(text)
-                        })))
+                        CommentMarkdownText(mode: .draft($draft))
                     } else {
                         CommentMarkdownText(mode: .note(PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""))
                     }
@@ -117,8 +114,13 @@ struct PDFCommentCard: View {
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                case .note:
-                    Button("Close", action: close)
+                case .note(let annotation):
+                    if canEdit && draft != (PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? "") {
+                        Button("Cancel", role: .cancel, action: close)
+                        Button("Apply") { updateNote(draft) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    } else { Button("Close", action: close) }
                 }
             }
             .padding(.leading, 12)

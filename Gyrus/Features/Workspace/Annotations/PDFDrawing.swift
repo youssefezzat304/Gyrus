@@ -751,9 +751,20 @@ final class PDFDrawingSession {
         let page: PDFPage
         var drawing: PDFDrawing
         let isNew: Bool
+        let original: PDFDrawing?
+
+        init(page: PDFPage, drawing: PDFDrawing, isNew: Bool) {
+            self.page = page
+            self.drawing = drawing
+            self.isNew = isNew
+            original = isNew ? nil : drawing
+        }
     }
 
     var pendingSignature: Data?
+    var colorPreview: [PDFDrawing] = []
+    var colorPreviewTextStyle: PDFDrawing.Style?
+    var previewCancellation = UUID()
     var enabled = false
     var tool: PDFDrawingTool = .select
     var keepTool = false
@@ -788,6 +799,7 @@ final class PDFDrawingSession {
 
     func select(_ drawings: [PDFDrawing], on page: PDFPage?) {
         guard selection != drawings || selectedPage !== page else { return }
+        colorPreview = []
         selection = drawings
         selectedPage = drawings.isEmpty ? nil : page
     }
@@ -800,8 +812,27 @@ final class PDFDrawingSession {
         focusCanvas = UUID()
     }
 
+    func cancelTextEdit() {
+        textEdit = nil
+        colorPreviewTextStyle = nil
+        textDraft = ""
+        textFrame = nil
+        focusCanvas = UUID()
+    }
+
+    func cancelDrafts() {
+        cancelTextEdit()
+        pendingSignature = nil
+        colorPreview = []
+        select([], on: nil)
+        previewCancellation = UUID()
+    }
+
     func close() {
         pendingSignature = nil
+        colorPreview = []
+        colorPreviewTextStyle = nil
+        previewCancellation = UUID()
         enabled = false
         tool = .select
         select([], on: nil)

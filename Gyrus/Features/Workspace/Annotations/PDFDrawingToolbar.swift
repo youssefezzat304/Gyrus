@@ -193,6 +193,7 @@ private struct InlineDrawingInput: NSViewRepresentable {
                 parent.cancel()
             } else {
                 parent.save(text)
+                isFinishing = false
             }
         }
     }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct DocumentActions {
@@ -5,6 +6,8 @@ struct DocumentActions {
     let save: (() -> Void)?
     let saveAs: (() -> Void)?
     let exportImage: ((Bool) -> Void)?
+    var undo: (() -> Void)? = nil
+    var redo: (() -> Void)? = nil
 }
 
 private struct DocumentActionsKey: FocusedValueKey {
@@ -26,6 +29,20 @@ struct DocumentCommands: Commands {
             Button(CommandShortcut.open.title) { actions?.open() }
                 .keyboardShortcut(CommandShortcut.open.binding)
                 .disabled(actions == nil)
+        }
+        CommandGroup(replacing: .undoRedo) {
+            Button(CommandShortcut.undo.title) {
+                if let editor = NSApp.keyWindow?.firstResponder as? NSTextView { editor.undoManager?.undo() }
+                else { actions?.undo?() }
+            }
+            .keyboardShortcut(CommandShortcut.undo.binding)
+            .disabled(actions?.undo == nil && (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager?.canUndo != true)
+            Button(CommandShortcut.redo.title) {
+                if let editor = NSApp.keyWindow?.firstResponder as? NSTextView { editor.undoManager?.redo() }
+                else { actions?.redo?() }
+            }
+            .keyboardShortcut(CommandShortcut.redo.binding)
+            .disabled(actions?.redo == nil && (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager?.canRedo != true)
         }
         CommandGroup(replacing: .saveItem) {
             Button(CommandShortcut.save.title) { actions?.save?() }

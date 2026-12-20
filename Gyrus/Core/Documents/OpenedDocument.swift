@@ -8,9 +8,12 @@ final class OpenedDocument: Identifiable {
     let workspace = WorkspaceRuntime()
     private(set) var document: PDFDocument
     let sourceImageURL: URL?
-    let imagePayload: ImageDocumentIO.Payload?
+    private(set) var imagePayload: ImageDocumentIO.Payload?
     private(set) var imagePackageURL: URL?
-    private var packageVersion: FileVersion?
+    private var packageVersion: DestinationVersion?
+    private(set) var pendingSave: UncertainSave?
+    var canSave: Bool { canModify && hasChanges }
+    var canSaveAs: Bool { !operationInProgress && !integrityBlocked }
     var capabilities: DocumentCapabilities { DocumentCapabilities(isImage: imagePayload != nil) }
     var needsImageSaveLocation: Bool { imagePayload != nil && imagePackageURL == nil }
     private(set) var searchIndex: PDFSearchIndex
@@ -24,42 +27,56 @@ final class OpenedDocument: Identifiable {
     private(set) var annotationRevision = 0
     private var savedData: Data
     private var savedVersion: FileVersion?
-    @ObservationIgnored private var observedDiskVersion: FileVersion?
-    private var deferredDiskVersion: FileVersion?
+    @ObservationIgnored private var observedDiskVersion: DestinationVersion?
+    private var deferredDiskVersion: DestinationVersion?
     var hasDeferredDiskRefresh: Bool {
         deferredDiskVersion != nil && (hasChanges || hasUnsubmittedComment)
     }
     @ObservationIgnored private var unlockPassword: String?
-    private var savedEditID: UUID?
-    private var undoStack: [Edit] = []
-    private var redoStack: [Edit] = []
+    private(set) var history = HistoryEngine<PDFTransaction>()
+    private(set) var savedRevisionID = UUID()
+    @ObservationIgnored let transactionEngine = TransactionEngine()
+    private(set) var integrityBlocked = false
+    private(set) var operationInProgress = false
+    private(set) var historyError: String?
+    var currentRevisionID: UUID { history.currentRevisionID }
+    var canModify: Bool { !operationInProgress && !integrityBlocked && pendingSave == nil }
+    var confirmTruncation: (() -> Bool)?
+    var hasMeaningfulDrawingDraft: Bool {
+        guard let edit = workspace.drawing.textEdit else { return false }
+        if edit.isNew { return edit.drawing.kind == .note || !workspace.drawing.textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard let original = edit.original else { return true }
+        var next = edit.drawing
+        next.text = workspace.drawing.textDraft
+        return next != original
+    }
     // These annotations are rendered by the reader overlay while their native display is suppressed.
     @ObservationIgnored private var vectorDisplayedAnnotations: Set<PDFAnnotation> = []
 
     var filename: String { imagePayload?.metadata.filename ?? recentFile.filename }
-    var canEdit: Bool { document.allowsDocumentChanges && !document.isEncrypted }
-    var canAnnotate: Bool { document.allowsCommenting && !document.isEncrypted }
-    var hasChanges: Bool {
-        undoStack.last?.id != savedEditID || workspace.drawing.textEdit.map {
-            $0.isNew || workspace.drawing.textDraft != $0.drawing.text
-        } == true
-    }
-    var canUndo: Bool { !undoStack.isEmpty }
-    var canRedo: Bool { !redoStack.isEmpty }
+    var canEdit: Bool { canModify && document.allowsDocumentChanges && !document.isEncrypted }
+    var canAnnotate: Bool { canModify && document.allowsCommenting && !document.isEncrypted }
+    var hasCommittedChanges: Bool { currentRevisionID != savedRevisionID }
+    var hasChanges: Bool { hasCommittedChanges || hasMeaningfulDrawingDraft || hasUnsubmittedComment }
+    var canUndo: Bool { canModify && history.canUndo }
+    var canRedo: Bool { canModify && history.canRedo }
+
 
     init(recentFile: RecentDocument, document: PDFDocument, data: Data, url: URL,
          readingState: PDFReadingState = PDFReadingState(),
-         image: ImageDocumentIO.Payload? = nil, packageURL: URL? = nil) {
+         image: ImageDocumentIO.Payload? = nil, packageURL: URL? = nil, version: DestinationVersion? = nil) {
         sourceImageURL = image != nil && !ImageDocumentIO.isPackage(url) ? url.standardizedFileURL : nil
         imagePayload = image
         imagePackageURL = packageURL
-        packageVersion = packageURL.flatMap { FileVersion(url: $0.appendingPathComponent("annotations.pdf")) }
+        packageVersion = packageURL.map { version ?? DestinationVersion($0, package: true) }
         self.recentFile = recentFile
         self.document = document
         self.readingState = readingState
         searchIndex = PDFSearchIndex(data: data)
         savedData = data
-        savedVersion = FileVersion(url: url)
+        savedVersion = version?.file ?? FileVersion(url: url)
+        savedRevisionID = history.currentRevisionID
+        DocumentSessions.shared.track(self)
     }
 
     func unlock(with password: String) -> Bool {
@@ -69,81 +86,90 @@ final class OpenedDocument: Identifiable {
         return true
     }
 
+    private var diskFile: RecentDocument {
+        imagePackageURL.map { RecentDocument(url: $0) } ?? recentFile
+    }
+
+    private var diskVersion: DestinationVersion {
+        if let packageVersion { return packageVersion }
+        return DestinationVersion(file: savedVersion, members: nil)
+    }
+
     func refreshIfChanged() async {
-        let file = recentFile
-        let version = try? await Self.readFileVersion(for: file)
-        guard !Task.isCancelled, recentFile == file else { return }
-        guard let version, version != savedVersion else {
+        guard canModify, !needsImageSaveLocation else { return }
+        let file = diskFile
+        let package = imagePayload != nil
+        let version = try? await Self.readFileVersion(for: file, package: package)
+        guard !Task.isCancelled, diskFile.url == file.url, canModify else { return }
+        guard let version, version != diskVersion else {
             observedDiskVersion = nil
             if version != nil { deferredDiskVersion = nil }
             return
         }
-
-        // Wait for the same version on two successive checks before reading the PDF.
         let previousObservation = observedDiskVersion
         observedDiskVersion = version
-        guard previousObservation == version,
-              deferredDiskVersion != version || (!hasChanges && !hasUnsubmittedComment) else { return }
-        do {
-            try await refreshFromDisk(expectedVersion: version)
-        } catch RefreshError.unsavedChanges {
-            deferredDiskVersion = version
-        } catch {
-            // Keep the current document open and retry on the next check.
-        }
+        guard previousObservation == version, deferredDiskVersion != version || !hasChanges else { return }
+        do { try await refreshFromDisk(expectedVersion: version) }
+        catch RefreshError.unsavedChanges { deferredDiskVersion = version }
+        catch { if hasChanges { deferredDiskVersion = version } }
     }
 
     func refreshFromDisk() async throws {
         try await refreshFromDisk(expectedVersion: nil)
     }
 
-    private func refreshFromDisk(expectedVersion: FileVersion?) async throws {
-        guard imagePayload == nil else { return }
-        let file = recentFile
-        let previousVersion = savedVersion
-        let (data, version) = try await Self.readPDFSnapshot(for: file)
+    private func refreshFromDisk(expectedVersion: DestinationVersion?, discard: Bool = false) async throws {
+        guard !operationInProgress, pendingSave == nil, !integrityBlocked || discard else { throw TransactionFailure.busy }
+        guard !needsImageSaveLocation || discard else { return }
+        let file = diskFile
+        let package = imagePackageURL != nil
+        operationInProgress = true
+        defer { operationInProgress = false }
+        let (data, image, version): (Data, ImageDocumentIO.Payload?, DestinationVersion)
+        if needsImageSaveLocation, let sourceImageURL {
+            let loaded = try await ImageDocumentIO.load(sourceImageURL, companion: nil)
+            data = loaded.data
+            image = loaded.image
+            version = loaded.version
+        } else {
+            (data, image, version) = try await Self.readDiskSnapshot(for: file, package: package)
+        }
         try Task.checkCancellation()
-        guard recentFile == file, savedVersion == previousVersion,
-              expectedVersion == nil || expectedVersion == version else { return }
-        if data == savedData {
-            savedVersion = version
+        guard diskFile.url == file.url, expectedVersion == nil || expectedVersion == version else { return }
+        let sameImage = image?.source == imagePayload?.source && image?.metadata.sourceDigest == imagePayload?.metadata.sourceDigest && image?.metadata.filename == imagePayload?.metadata.filename
+        if data == savedData && sameImage && !discard {
+            savedVersion = version.file
+            packageVersion = package ? version : nil
             deferredDiskVersion = nil
             return
         }
-
-        guard !hasChanges, !hasUnsubmittedComment else { throw RefreshError.unsavedChanges }
+        guard discard || !hasChanges else { deferredDiskVersion = version; throw RefreshError.unsavedChanges }
         guard let updated = PDFDocument(data: data) else { throw RefreshError.unreadablePDF }
         let password = updated.isEncrypted ? unlockPassword : nil
         let unlockedWithPassword = updated.isLocked && password.map { updated.unlock(withPassword: $0) } == true
         guard updated.isLocked || updated.pageCount > 0 else { throw RefreshError.unreadablePDF }
 
-        workspace.pageJump = nil
-        workspace.textSelection = nil
-        workspace.comment = nil
-        workspace.commentDraft = ""
-        workspace.commentPosition = nil
-        workspace.commentCardFrame = nil
-        workspace.emphasizedComment = nil
+        cancelTemporaryInteractions()
         workspace.commentIndex = []
         workspace.drawing = PDFDrawingSession()
         workspace.search = DocumentSearch()
         _ = setVectorDisplayedAnnotations([])
-        undoStack.removeAll()
-        redoStack.removeAll()
-        savedEditID = nil
+        resetHistory()
         savedData = data
-        savedVersion = version
+        savedVersion = version.file
+        packageVersion = package ? version : nil
+        imagePayload = image
         deferredDiskVersion = nil
+        observedDiskVersion = nil
         unlockPassword = unlockedWithPassword ? password : nil
         searchIndex = PDFSearchIndex(data: data, password: unlockPassword)
         if updated.pageCount > 0 {
             readingState.page = min(readingState.page, updated.pageCount)
-            if let viewport = readingState.viewport, viewport.page > updated.pageCount {
-                readingState.viewport = nil
-            }
+            if let viewport = readingState.viewport, viewport.page > updated.pageCount { readingState.viewport = nil }
         }
         document = updated
         annotationRevision += 1
+        layoutRevision += 1
     }
 
     var hasUnsubmittedComment: Bool {
@@ -158,28 +184,32 @@ final class OpenedDocument: Identifiable {
     }
 
     @concurrent
-    private static func readFileVersion(for file: RecentDocument) async throws -> FileVersion? {
+    private static func readFileVersion(for file: RecentDocument, package: Bool) async throws -> DestinationVersion {
         let url = try file.resolveURL()
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        return FileVersion(url: url)
+        return DestinationVersion(url, package: package)
     }
 
     @concurrent
-    private static func readPDFSnapshot(for file: RecentDocument) async throws -> (Data, FileVersion) {
+    private static func readDiskSnapshot(for file: RecentDocument, package: Bool) async throws -> (Data, ImageDocumentIO.Payload?, DestinationVersion) {
         let url = try file.resolveURL()
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        guard let version = FileVersion(url: url) else { throw CocoaError(.fileReadUnknown) }
-        let data = try Data(contentsOf: url)
-        guard version == FileVersion(url: url) else { throw RefreshError.fileChangedDuringRead }
-        return (data, version)
+        let version = DestinationVersion(url, package: package)
+        guard version.file != nil else { throw CocoaError(.fileReadUnknown) }
+        let image = package ? try ImageDocumentIO.readPackage(url) : nil
+        let data = try image?.pdf ?? Data(contentsOf: url)
+        guard version == DestinationVersion(url, package: package) else { throw RefreshError.fileChangedDuringRead }
+        return (data, image, version)
     }
 
     func rotate(page index: Int, by degrees: Int) {
         guard canEdit, let page = document.page(at: index) else { return }
         let next = (page.rotation + degrees + 360) % 360
-        perform(.rotation(page: page, before: page.rotation, after: next))
+        guard next != page.rotation else { return }
+        _ = perform(PDFTransaction(rotations: [.init(page: transactionEngine.adapter.pageID(page), before: page.rotation, after: next)]),
+                    title: "Rotate Page", pages: [index + 1])
     }
 
     func addMarkup(_ markup: PDFTextMarkup, style: PDFMarkupStyle, dark: Bool, to selection: PDFSelection) {
@@ -194,13 +224,13 @@ final class OpenedDocument: Identifiable {
             }
             if previous.count == 1, previous[0].1.style == style { continue }
             guard let annotation = PDFMarkup.makeAnnotation(markup, style: style, lines: lines, dark: dark) else {
-                continue
+                return
             }
             removed += previous.map { PageAnnotation(page: page, annotation: $0.0) }
             added.append(PageAnnotation(page: page, annotation: annotation))
         }
         guard !added.isEmpty else { return }
-        perform(.annotations(added: added, removed: removed))
+        _ = performAnnotations(added: added, removed: removed, title: "Apply \(markup.rawValue)")
     }
 
     func canEraseMarkup(in selection: PDFSelection) -> Bool {
@@ -211,7 +241,7 @@ final class OpenedDocument: Identifiable {
         guard capabilities.sourceText, canAnnotate else { return }
         let removed = erasableMarkup(in: selection)
         guard !removed.isEmpty else { return }
-        perform(.annotations(added: [], removed: removed))
+        _ = performAnnotations(added: [], removed: removed, title: "Erase Markup")
     }
 
     private func erasableMarkup(in selection: PDFSelection) -> [PageAnnotation] {
@@ -228,11 +258,12 @@ final class OpenedDocument: Identifiable {
     func addComment(_ contents: String, to selection: PDFSelection) -> PDFAnnotation? {
         guard capabilities.sourceText, canAnnotate, !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let commentID = UUID().uuidString
-        let added = selectedLines(in: selection).compactMap { page, lines in
-            PDFMarkup.makeComment(contents, lines: lines, id: commentID).map { PageAnnotation(page: page, annotation: $0) }
+        var added: [PageAnnotation] = []
+        for (page, lines) in selectedLines(in: selection) {
+            guard let annotation = PDFMarkup.makeComment(contents, lines: lines, id: commentID) else { return nil }
+            added.append(PageAnnotation(page: page, annotation: annotation))
         }
-        guard !added.isEmpty else { return nil }
-        perform(.annotations(added: added, removed: []))
+        guard !added.isEmpty, performAnnotations(added: added, removed: [], title: "Add Comment") else { return nil }
         return added.first?.annotation
     }
 
@@ -252,15 +283,26 @@ final class OpenedDocument: Identifiable {
         } else {
             targets = [annotation]
         }
-        let previous = targets.map { PDFMarkup.commentText(in: $0) ?? $0.contents ?? "" }
-        perform(.commentText(targets, before: previous, after: text))
-        return true
+        let adapter = transactionEngine.adapter
+        var changes: [PDFTransaction.Comment] = []
+        var pages: [Int] = []
+        for target in targets {
+            guard let page = target.page, page.document === document,
+                  let before = PDFMarkup.commentText(in: target) ?? target.contents else { return false }
+            if before == text { continue }
+            changes.append(.init(page: adapter.pageID(page), annotation: adapter.annotationID(target), before: before, after: text))
+            pages.append(document.index(for: page) + 1)
+        }
+        return perform(PDFTransaction(comments: changes), title: "Edit Comment", pages: pages)
     }
 
     @discardableResult
     func editDrawings(on page: PDFPage, putting drawings: [PDFDrawing] = [],
-                      removing ids: Set<UUID> = []) -> Bool {
-        guard canAnnotate, page.document === document else { return false }
+                      removing ids: Set<UUID> = [], title: String? = nil) -> Bool {
+        guard canAnnotate, page.document === document, Set(drawings.map(\.id)).count == drawings.count,
+              Set(drawings.map(\.id)).isDisjoint(with: ids) else { return false }
+        let estimate = drawings.reduce(0) { $0 + 1024 + $1.points.count * 32 + $1.text.utf8.count + ($1.signaturePNG?.count ?? 0) }
+        guard DocumentSessions.shared.canPrepare(estimate) else { reportTransactionError(TransactionFailure.memory); return false }
         let annotations = page.annotations
         let changedIDs = Set(drawings.map(\.id)).union(ids)
         let originals = annotations.enumerated().compactMap { index, annotation -> (Int, PDFAnnotation, UUID)? in
@@ -283,8 +325,8 @@ final class OpenedDocument: Identifiable {
             changes.append(DrawingChange(index: index, before: annotation, after: nil))
         }
         guard !changes.isEmpty else { return false }
-        perform(.drawingAnnotations(page, changes: changes))
-        return true
+        let actionTitle = title ?? (!ids.isEmpty ? "Delete Annotations" : originals.isEmpty ? "Add Annotation" : "Edit Annotations")
+        return performDrawingChanges(changes, on: page, title: actionTitle)
     }
 
     func changeDrawingLayer(on page: PDFPage, selected ids: Set<UUID>, direction: PDFDrawingLayer) {
@@ -314,7 +356,7 @@ final class OpenedDocument: Identifiable {
         let changes = zip(slots, reordered).compactMap { slot, annotation in
             slot.element === annotation ? nil : DrawingChange(index: slot.offset, before: slot.element, after: annotation)
         }
-        if !changes.isEmpty { perform(.drawingAnnotations(page, changes: changes)) }
+        if !changes.isEmpty { _ = performDrawingChanges(changes, on: page, title: direction.title, orderingOnly: true) }
     }
 
     func addPageComment(_ text: String, to target: PDFCommentDraftTarget) -> PDFAnnotation? {
@@ -327,16 +369,14 @@ final class OpenedDocument: Identifiable {
             let annotation = PDFAnnotation(bounds: bounds, forType: .text, withProperties: nil)
             annotation.color = .systemYellow
             annotation.contents = text
-            perform(.annotations(added: [PageAnnotation(page: page, annotation: annotation)], removed: []))
-            return annotation
+            return performAnnotations(added: [PageAnnotation(page: page, annotation: annotation)], removed: [], title: "Add Comment") ? annotation : nil
         case .drawing(let page, let id):
             guard page.document === document,
                   let index = page.annotations.firstIndex(where: { PDFDrawing.id(of: $0) == id }) else { return nil }
             let original = page.annotations[index]
             guard PDFMarkup.commentText(in: original) == nil,
                   let annotation = PDFDrawing.read(original)?.makeAnnotation(comment: text) else { return nil }
-            perform(.drawingAnnotations(page, changes: [DrawingChange(index: index, before: original, after: annotation)]))
-            return annotation
+            return performDrawingChanges([DrawingChange(index: index, before: original, after: annotation)], on: page, title: "Add Comment") ? annotation : nil
         }
     }
 
@@ -357,104 +397,260 @@ final class OpenedDocument: Identifiable {
     }
 
     func undo() {
-        guard let edit = undoStack.popLast() else { return }
-        redoStack.append(edit)
-        apply(edit.action, undoing: true)
+        guard canUndo, resolveDraftsForNavigation() else { return }
+        restore(to: history.cursor - 1)
     }
 
     func redo() {
-        guard let edit = redoStack.popLast() else { return }
-        undoStack.append(edit)
-        apply(edit.action)
+        guard canRedo, resolveDraftsForNavigation() else { return }
+        restore(to: history.cursor + 1)
     }
 
-    func finishDrawingText() {
+    func restoreRevision(_ revision: UUID) {
+        guard canModify, let position = history.position(of: revision), history.canRestore(to: position),
+              resolveDraftsForNavigation() else { return }
+        guard let target = history.position(of: revision) else {
+            historyError = "The requested revision was removed when the draft was committed."
+            return
+        }
+        restore(to: target)
+    }
+
+    private func resolveDraftsForNavigation() -> Bool {
+        guard hasMeaningfulDrawingDraft || hasUnsubmittedComment else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Finish editing before navigating History?"
+        alert.informativeText = "Commit or discard the unfinished draft before restoring another revision."
+        alert.addButton(withTitle: "Commit")
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel Navigation")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return commitDrafts()
+        case .alertSecondButtonReturn: return true
+        default: return false
+        }
+    }
+
+    private func restore(to position: Int) {
+        guard canModify, history.canRestore(to: position) else { return }
+        let path = history.transition(to: position)
+        guard DocumentSessions.shared.canPrepare(path.reduce(0) { $0 + $1.entry.retainedBytes }) else {
+            historyError = "This revision jump requires more temporary memory. Restore a nearer revision first."
+            return
+        }
+        operationInProgress = true
+        defer { operationInProgress = false; transactionEngine.adapter.prune() }
+        cancelTemporaryInteractions()
+        _ = setVectorDisplayedAnnotations([])
+        let transition = path
+        do {
+            try transactionEngine.execute(transition.map { ($0.entry, $0.reverse) }, on: document)
+            history.finishRestoration(to: position)
+            publishChanges(transition.map(\.entry.payload))
+        } catch {
+            if !transactionEngine.blocked, let id = transactionEngine.failedTransactionID,
+               [TransactionFailure.invalidTransition, .invalidResource].contains(error as? TransactionFailure ?? .verification) { history.invalidate(id) }
+            reportTransactionError(error)
+        }
+    }
+
+    func clearHistory(confirm: Bool = true) {
+        guard canModify, !history.entries.isEmpty else { return }
+        if confirm && !confirmAction("Clear History?", message: "All revisions of “\(filename)” will be permanently removed.", button: "Clear History") { return }
+        history.clear()
+        transactionEngine.adapter.prune()
+    }
+
+    private func resetHistory() {
+        history = HistoryEngine()
+        savedRevisionID = currentRevisionID
+        transactionEngine.reset()
+        integrityBlocked = false
+        historyError = nil
+    }
+
+    func retryRollback() {
+        guard integrityBlocked, !operationInProgress else { return }
+        do {
+            try transactionEngine.retryRollback()
+            integrityBlocked = false
+            historyError = nil
+            annotationRevision += 1
+            layoutRevision += 1
+        } catch { reportTransactionError(error) }
+    }
+
+    func discardAndReload() async throws {
+        guard confirmAction("Reload “\(filename)”?", message: "Unsaved changes and History will be discarded.", button: "Reload") else { return }
+        try await refreshFromDisk(expectedVersion: nil, discard: true)
+    }
+
+    private func cancelTemporaryInteractions() {
+        workspace.drawing.cancelDrafts()
+        workspace.textSelection = nil
+        workspace.textSelectionMenuAnchor = nil
+        workspace.selectionDismissal = UUID()
+        workspace.comment = nil
+        workspace.commentDraft = ""
+        workspace.commentPosition = nil
+        workspace.commentCardFrame = nil
+        workspace.emphasizedComment = nil
+        workspace.pageJump = nil
+    }
+
+    @discardableResult
+    func finishDrawingText() -> Bool {
         let session = workspace.drawing
-        guard let edit = session.textEdit else { return }
+        guard let edit = session.textEdit else { return true }
         var drawing = edit.drawing
         drawing.text = session.textDraft
+        if edit.isNew && drawing.kind != .note && drawing.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            session.cancelTextEdit()
+            return true
+        }
         if drawing.kind != .note, edit.isNew || drawing.text != edit.drawing.text {
             let bounds = drawing.bounds
             let size = drawing.inlineTextSize(drawing.text, growsHorizontally: edit.isNew)
             drawing.points = [CGPoint(x: bounds.minX, y: bounds.maxY - size.height),
                               CGPoint(x: bounds.minX + size.width, y: bounds.maxY)]
         }
-        guard editDrawings(on: edit.page, putting: [drawing]) || drawing == edit.drawing else { return }
+        guard (!edit.isNew && drawing == edit.original) || editDrawings(on: edit.page, putting: [drawing], title: edit.isNew ? "Add \(drawing.kind.rawValue.capitalized)" : "Edit Text") else { return false }
         session.finishPlacement(of: drawing.kind)
         if session.tool == .select { session.select([drawing], on: edit.page) }
-        session.textEdit = nil
-        session.textDraft = ""
-        session.textFrame = nil
-        session.focusCanvas = UUID()
+        session.cancelTextEdit()
+        return true
+    }
+
+    @discardableResult
+    private func commitDrafts() -> Bool {
+        guard finishDrawingText() else { return false }
+        guard hasUnsubmittedComment, let comment = workspace.comment else { return true }
+        switch comment.content {
+        case .draft(let target):
+            guard let annotation = addPageComment(workspace.commentDraft, to: target) else { return false }
+            workspace.comment = PDFComment(anchor: comment.anchor, content: .note(annotation))
+        case .note(let annotation):
+            guard updateComment(annotation, text: workspace.commentDraft) else { return false }
+        }
+        return true
     }
 
     func save() throws {
-        finishDrawingText()
-        guard hasChanges else { return }
+        guard canModify else { throw TransactionFailure.busy }
+        guard commitDrafts() else { throw SaveError.draftFailed }
+        guard hasCommittedChanges else { return }
+        try write(to: saveDestination(), checkOriginal: true)
+    }
+
+    func saveAsync() async throws {
+        guard canModify else { throw TransactionFailure.busy }
+        guard commitDrafts() else { throw SaveError.draftFailed }
+        guard hasCommittedChanges else { return }
+        try await writeAsync(to: saveDestination(), checkOriginal: true)
+    }
+
+    private func saveDestination() throws -> URL {
         if imagePayload != nil {
             guard let imagePackageURL else { throw ImageDocumentIO.failure("Choose Save As to save an editable Gyrus image document.") }
-            try write(to: imagePackageURL, checkOriginal: true)
-        } else {
-            try write(to: recentFile.resolveURL(), checkOriginal: true)
+            return imagePackageURL
         }
+        return try recentFile.resolveURL()
     }
 
     func write(to url: URL, checkOriginal: Bool = false) throws {
-        finishDrawingText()
-        let hasAccess = url.startAccessingSecurityScopedResource()
-        defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
-
-        if imagePayload != nil {
-            try writeImage(to: url, checkOriginal: checkOriginal)
-            return
-        }
-        if checkOriginal || url.standardizedFileURL == recentFile.url {
-            guard let savedVersion, savedVersion == FileVersion(url: url) else {
-                throw SaveError.fileChanged
-            }
-        }
-
-        let data: Data
-        if hasChanges {
-            guard let updated = dataWithStandardHighlightColors() else { throw SaveError.serializationFailed }
-            data = updated
-        } else {
-            data = savedData
-        }
-
-        try data.write(to: url, options: .atomic)
-        savedVersion = FileVersion(url: url)
-        observedDiskVersion = nil
-        deferredDiskVersion = nil
-        savedEditID = undoStack.last?.id
-        savedData = data
-        if url.standardizedFileURL != recentFile.url {
-            recentFile = RecentDocument(url: url)
-            readingState.store(for: recentFile.url)
-        }
+        let request = try prepareSave(to: url, checkOriginal: checkOriginal)
+        guard DocumentSessions.shared.reserve(request.destination, for: id) else { throw TransactionFailure.busy }
+        operationInProgress = true
+        defer { operationInProgress = false; DocumentSessions.shared.release(request.destination, for: id) }
+        try finishSave(SaveService.write(request), request: request)
     }
 
-    private func writeImage(to url: URL, checkOriginal: Bool) throws {
-        guard let imagePayload, ImageDocumentIO.isPackage(url) else {
-            throw ImageDocumentIO.failure("Save editable image annotations as a .gyrusimage document.")
+    func writeAsync(to url: URL, checkOriginal: Bool = false) async throws {
+        let request = try prepareSave(to: url, checkOriginal: checkOriginal)
+        guard DocumentSessions.shared.reserve(request.destination, for: id) else { throw TransactionFailure.busy }
+        operationInProgress = true
+        defer { operationInProgress = false; DocumentSessions.shared.release(request.destination, for: id) }
+        try finishSave(await SaveService.writeAsync(request), request: request)
+    }
+
+    private func prepareSave(to url: URL, checkOriginal: Bool) throws -> SaveRequest {
+        guard canSaveAs, DocumentSessions.shared.existing(for: url, excluding: id) == nil else { throw TransactionFailure.busy }
+        guard !DocumentSessions.shared.isProtected(url) else { throw SaveError.uncertain }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        if let pendingSave {
+            guard !checkOriginal, !DocumentSessions.sameFile(url, pendingSave.request.destination) else { throw SaveError.uncertain }
+        } else if !commitDrafts() { throw SaveError.draftFailed }
+        let original: Bool
+        let expected = DestinationVersion(url, package: imagePayload != nil)
+        if imagePayload != nil {
+            guard ImageDocumentIO.isPackage(url) else { throw ImageDocumentIO.failure("Save editable image annotations as a .gyrusimage document.") }
+            original = checkOriginal || ImageDocumentIO.sameFile(url, imagePackageURL)
+            if original && packageVersion != expected { throw SaveError.fileChanged }
+        } else {
+            original = checkOriginal || DocumentSessions.sameFile(url, recentFile.url)
+            if original && (savedVersion == nil || savedVersion != expected.file) { throw SaveError.fileChanged }
         }
-        if (checkOriginal || ImageDocumentIO.sameFile(url, imagePackageURL)),
-           packageVersion != FileVersion(url: url.appendingPathComponent("annotations.pdf")) {
-            throw SaveError.fileChanged
+        let data: Data
+        if hasCommittedChanges {
+            guard let updated = dataWithStandardHighlightColors(), PDFDocument(data: updated)?.pageCount == document.pageCount else { throw SaveError.serializationFailed }
+            data = updated
+        } else { data = savedData }
+        return SaveRequest(revision: currentRevisionID, destination: url, data: data, image: imagePayload,
+                           expectedVersion: expected, previousPDF: original ? savedData : nil, saveAs: !checkOriginal)
+    }
+
+    func reconcileSave() async throws {
+        guard let pendingSave, !operationInProgress else { return }
+        operationInProgress = true
+        defer { operationInProgress = false }
+        try finishSave(await SaveService.reconcileAsync(pendingSave), request: pendingSave.request)
+    }
+
+    private func finishSave(_ outcome: SaveOutcome, request attempted: SaveRequest) throws {
+        let resolvingPending = pendingSave.map { DocumentSessions.sameFile($0.request.destination, attempted.destination) } ?? false
+        switch outcome {
+        case .success(let receipt):
+            let request = receipt.request
+            guard request.revision == currentRevisionID else { throw SaveError.uncertain }
+            pendingSave = nil
+            DocumentSessions.shared.resolveDestination(request.destination)
+            savedData = request.data
+            savedVersion = receipt.version.file
+            observedDiskVersion = nil
+            deferredDiskVersion = nil
+            if request.saveAs { history = HistoryEngine() }
+            savedRevisionID = currentRevisionID
+            if imagePayload != nil {
+                imagePackageURL = request.destination
+                if let image = request.image { imagePayload = .init(source: image.source, pdf: request.data, metadata: image.metadata) }
+                packageVersion = receipt.version
+                if let sourceImageURL { ImageCompanions.record(source: sourceImageURL, package: request.destination) }
+            }
+            if request.saveAs {
+                recentFile = RecentDocument(url: request.destination)
+                readingState.store(for: recentFile.url)
+            }
+        case .failure(let message):
+            if resolvingPending { pendingSave = nil }
+            DocumentSessions.shared.resolveDestination(attempted.destination)
+            throw ImageDocumentIO.failure(message)
+        case .conflict(let message):
+            if resolvingPending { pendingSave = nil }
+            DocumentSessions.shared.resolveDestination(attempted.destination)
+            if DocumentSessions.sameFile(attempted.destination, diskFile.url) {
+                deferredDiskVersion = DestinationVersion(attempted.destination, package: imagePayload != nil)
+            }
+            throw ImageDocumentIO.failure(message)
+        case .uncertain(let pending):
+            pendingSave = pending
+            DocumentSessions.shared.protectDestination(pending.request.destination)
+            throw SaveError.uncertain
         }
-        guard let pdf = dataWithStandardHighlightColors() else { throw SaveError.serializationFailed }
-        try ImageDocumentIO.writePackage(.init(source: imagePayload.source, pdf: pdf, metadata: imagePayload.metadata), to: url)
-        imagePackageURL = url
-        packageVersion = FileVersion(url: url.appendingPathComponent("annotations.pdf"))
-        savedEditID = undoStack.last?.id
-        savedData = pdf
-        if let sourceImageURL { ImageCompanions.record(source: sourceImageURL, package: url) }
-        recentFile = RecentDocument(url: url)
-        readingState.store(for: url)
     }
 
     func exportImage(to url: URL, asPDF: Bool) throws {
-        finishDrawingText()
+        guard canModify, commitDrafts() else { throw SaveError.draftFailed }
         guard imagePayload != nil else { return }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -535,56 +731,103 @@ final class OpenedDocument: Identifiable {
         return withNativeDrawingVisibility { document.dataRepresentation() }
     }
 
-    private func perform(_ action: Edit.Action) {
-        undoStack.append(Edit(action: action))
-        redoStack.removeAll()
-        apply(action)
-    }
-
-    private func apply(_ action: Edit.Action, undoing: Bool = false) {
-        switch action {
-        case .rotation(let page, let before, let after):
-            page.rotation = undoing ? before : after
-            layoutRevision += 1
-        case .commentText(let targets, let before, let after):
-            for (index, annotation) in targets.enumerated() {
-                PDFMarkup.setCommentText(undoing ? before[index] : after, on: annotation)
-            }
-            annotationRevision += 1
-        case .annotations(let added, let removed):
-            for item in undoing ? added : removed {
-                item.page.removeAnnotation(item.annotation)
-            }
-            for item in undoing ? removed : added {
-                item.page.addAnnotation(item.annotation)
-            }
-            annotationRevision += 1
-        case .drawingAnnotations(let page, let changes):
-            applyDrawingChanges(changes, on: page, undoing: undoing)
-            annotationRevision += 1
+    @discardableResult
+    private func perform(_ transaction: PDFTransaction, title: String, pages: [Int], supplied: [UUID: PDFAnnotation] = [:]) -> Bool {
+        guard canModify, !transaction.isEmpty else { return false }
+        operationInProgress = true
+        defer { operationInProgress = false; transactionEngine.adapter.prune() }
+        if history.hasFuture && !(confirmTruncation?() ?? confirmAction("Replace later revisions?", message: "This edit will permanently remove subsequent revisions from History.", button: "Continue")) { return false }
+        let entry = HistoryEntry(title: title, pages: Array(Set(pages)).sorted(), payload: transaction, retainedBytes: transaction.retainedBytes)
+        guard let clearing = DocumentSessions.shared.admit(entry.retainedBytes, for: self) else { return false }
+        _ = setVectorDisplayedAnnotations([])
+        do {
+            try transactionEngine.execute([(entry, false)], on: document, supplied: supplied)
+            for tab in clearing { tab.clearForAdmission() }
+            history.commit(entry)
+            DocumentSessions.shared.sampleProcessMemory()
+            publishChanges([transaction])
+            return true
+        } catch {
+            reportTransactionError(error)
+            return false
         }
     }
 
-    private func applyDrawingChanges(_ changes: [DrawingChange], on page: PDFPage, undoing: Bool) {
-        guard let firstIndex = changes.map(\.index).min() else { return }
+    func clearForAdmission() { history.clear() }
+
+    private func publishChanges(_ transactions: [PDFTransaction]) {
+        if transactions.contains(where: { !$0.rotations.isEmpty }) { layoutRevision += 1 }
+        if transactions.contains(where: { !$0.pages.isEmpty || !$0.comments.isEmpty }) { annotationRevision += 1 }
+        if hasChanges { isPreview = false }
+    }
+
+    private func reportTransactionError(_ error: Error) {
+        integrityBlocked = transactionEngine.blocked
+        historyError = error.localizedDescription
+        if integrityBlocked { cancelTemporaryInteractions() }
+    }
+
+    func dismissHistoryError() { historyError = nil }
+
+    func confirmAction(_ title: String, message: String, button: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func performAnnotations(added: [PageAnnotation], removed: [PageAnnotation], title: String) -> Bool {
+        let affectedPages = Set((added + removed).map(\.page))
+        let estimate = (added + removed).reduce(0) { $0 + AnnotationSnapshot.estimate($1.annotation) }
+        guard DocumentSessions.shared.canPrepare(estimate) else { reportTransactionError(TransactionFailure.memory); return false }
+        let adapter = transactionEngine.adapter
+        var transaction = PDFTransaction()
+        var supplied: [UUID: PDFAnnotation] = [:]
+        do {
+            for page in affectedPages {
+                guard page.document === document else { throw TransactionFailure.invalidTransition }
+                let inserting = added.filter { $0.page === page }.map(\.annotation)
+                let removing = removed.filter { $0.page === page }.map(\.annotation)
+                let removingIDs = Set(removing.map(ObjectIdentifier.init))
+                let next = page.annotations.filter { !removingIDs.contains(ObjectIdentifier($0)) } + inserting
+                if let change = try adapter.changes(on: page, next: next, replacing: [],
+                                                      affected: removing + inserting, displayed: logicalDisplay) {
+                    transaction.pages.append(change)
+                }
+                for annotation in inserting { supplied[adapter.annotationID(annotation)] = annotation }
+            }
+            return perform(transaction, title: title, pages: affectedPages.map { document.index(for: $0) + 1 }, supplied: supplied)
+        } catch { reportTransactionError(error); return false }
+    }
+
+    private func performDrawingChanges(_ changes: [DrawingChange], on page: PDFPage, title: String, orderingOnly: Bool = false) -> Bool {
         let current = page.annotations
-        let suffix = Array(current.dropFirst(firstIndex))
-        let removed = Set(changes.compactMap { undoing ? $0.after : $0.before }.map(ObjectIdentifier.init))
-        let inserted = changes.sorted { $0.index < $1.index }
-        // Appending is the PDFKit insertion API. Rebuild only the affected suffix in its original order.
-        var next = suffix.filter { !removed.contains(ObjectIdentifier($0)) }
+        let removed = changes.compactMap(\.before)
+        let removedIDs = Set(removed.map(ObjectIdentifier.init))
+        var next = current.filter { !removedIDs.contains(ObjectIdentifier($0)) }
         var deletedBefore = 0
-        for change in inserted {
-            if let annotation = undoing ? change.before : change.after {
-                let offset = change.index - firstIndex - (undoing ? 0 : deletedBefore)
-                next.insert(annotation, at: min(offset, next.count))
-            } else if !undoing {
-                deletedBefore += 1
-            }
+        var replacements: [(PDFAnnotation, PDFAnnotation)] = []
+        let adapter = transactionEngine.adapter
+        for change in changes.sorted(by: { $0.index < $1.index }) {
+            if let after = change.after {
+                let index = change.index - deletedBefore
+                guard (0...next.count).contains(index) else { return false }
+                next.insert(after, at: index)
+                if !orderingOnly, let before = change.before { replacements.append((before, after)) }
+            } else { deletedBefore += 1 }
         }
-        for annotation in suffix { page.removeAnnotation(annotation) }
-        for annotation in next { page.addAnnotation(annotation) }
+        let added = changes.compactMap(\.after)
+        do {
+            guard let change = try adapter.changes(on: page, next: next, replacing: replacements,
+                                                    affected: removed + added, displayed: logicalDisplay) else { return false }
+            let supplied = Dictionary(uniqueKeysWithValues: added.map { (adapter.annotationID($0), $0) })
+            return perform(PDFTransaction(pages: [change]), title: title, pages: [document.index(for: page) + 1], supplied: supplied)
+        } catch { reportTransactionError(error); return false }
     }
+
+    private func logicalDisplay(_ annotation: PDFAnnotation) -> Bool { annotation.shouldDisplay || isVectorDisplayed(annotation) }
 
     private struct DrawingChange {
         let index: Int
@@ -592,37 +835,9 @@ final class OpenedDocument: Identifiable {
         let after: PDFAnnotation?
     }
 
-    private struct Edit {
-        enum Action {
-            case rotation(page: PDFPage, before: Int, after: Int)
-            case commentText([PDFAnnotation], before: [String], after: String)
-            case annotations(added: [PageAnnotation], removed: [PageAnnotation])
-            case drawingAnnotations(PDFPage, changes: [DrawingChange])
-        }
-
-        let id = UUID()
-        let action: Action
-    }
-
     private struct PageAnnotation {
         let page: PDFPage
         let annotation: PDFAnnotation
-    }
-
-    private nonisolated struct FileVersion: Equatable, Sendable {
-        let fileNumber: NSNumber
-        let modified: Date
-        let size: NSNumber
-
-        init?(url: URL) {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let fileNumber = attributes[.systemFileNumber] as? NSNumber,
-                  let modified = attributes[.modificationDate] as? Date,
-                  let size = attributes[.size] as? NSNumber else { return nil }
-            self.fileNumber = fileNumber
-            self.modified = modified
-            self.size = size
-        }
     }
 
     private nonisolated enum RefreshError: LocalizedError {
@@ -642,11 +857,15 @@ final class OpenedDocument: Identifiable {
     private enum SaveError: LocalizedError {
         case fileChanged
         case serializationFailed
+        case uncertain
+        case draftFailed
 
         var errorDescription: String? {
             switch self {
             case .fileChanged: "The original file has changed or moved. Use Save As to save your edits to a different file."
             case .serializationFailed: "The edited PDF could not be created."
+            case .uncertain: "The save could not be verified. Retry verification or Save As to a separate destination."
+            case .draftFailed: "The unfinished edit could not be committed."
             }
         }
     }

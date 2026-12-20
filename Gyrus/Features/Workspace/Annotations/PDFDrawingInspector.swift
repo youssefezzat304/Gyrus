@@ -12,6 +12,8 @@ struct PDFDrawingInspector: View {
     let style: PDFDrawing.Style
     let canArrange: Bool
     let changeStyle: (PDFDrawing.Style) -> Void
+    var previewStyle: (PDFDrawing.Style) -> Void = { _ in }
+    var cancelPreview: () -> Void = {}
     let arrange: (PDFDrawingLayer) -> Void
     let duplicate: () -> Void
     let delete: () -> Void
@@ -21,6 +23,8 @@ struct PDFDrawingInspector: View {
     @State private var showsLinkEditor = false
     @State private var linkDraft = ""
     @State private var opacityDraft: Double?
+    @State private var colorEditor: Bool?
+    @State private var colorDraft: PDFDrawing.RGB?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -293,18 +297,61 @@ struct PDFDrawingInspector: View {
                     .help(name)
                 }
                 Spacer(minLength: 0)
-                ColorPicker(isFill ? "Custom Background Color" : kind == .note ? "Custom Text Color" : "Custom Stroke Color",
-                            selection: Binding(get: {
-                                kind == .note && isFill && (!isEditingNoteText || custom != nil || current != nil) ?
-                                Color(nsColor: PDFDrawing.noteBackgroundColor(for: style)) :
-                                Color(nsColor: custom?.color ?? current?.baseColor ?? (isFill ? .white : .black))
-                            }, set: { value in
-                                guard let rgb = PDFDrawing.RGB(NSColor(value)) else { return }
-                                if isFill { update(\.customFill, rgb) } else { update(\.customStroke, rgb) }
-                            }), supportsOpacity: false)
-                    .labelsHidden()
+                let initial = kind == .note && isFill && (!isEditingNoteText || custom != nil || current != nil) ?
+                    PDFDrawing.noteBackgroundColor(for: style) : custom?.color ?? current?.baseColor ?? (isFill ? .white : .black)
+                Button {
+                    colorDraft = nil
+                    colorEditor = isFill
+                } label: {
+                    Image(systemName: "paintpalette")
+                        .foregroundStyle(Color(nsColor: custom?.color ?? initial))
+                }
+                .buttonStyle(ReaderButtonStyle(isSelected: false))
+                .help(isFill ? "Custom Background Color" : "Custom Color")
+                .popover(isPresented: Binding(get: { colorEditor == isFill }, set: { if !$0 { cancelColor() } })) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ColorPicker(isFill ? "Background Color" : "Color", selection: Binding(get: {
+                            Color(nsColor: colorDraft?.color ?? initial)
+                        }, set: { value in
+                            guard let rgb = PDFDrawing.RGB(NSColor(value)) else { return }
+                            if rgb == PDFDrawing.RGB(initial) {
+                                colorDraft = nil
+                                cancelPreview()
+                            } else {
+                                colorDraft = rgb
+                                previewStyle(colorStyle(rgb, isFill: isFill))
+                            }
+                        }), supportsOpacity: false)
+                        HStack {
+                            Button("Cancel", role: .cancel, action: cancelColor)
+                            Spacer()
+                            Button("Apply") {
+                                guard let rgb = colorDraft else { return }
+                                changeStyle(colorStyle(rgb, isFill: isFill))
+                                colorDraft = nil
+                                cancelPreview()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(colorDraft == nil)
+                        }
+                    }
+                    .padding(12)
+                    .frame(width: 220)
+                }
             }
         }
+    }
+
+    private func colorStyle(_ color: PDFDrawing.RGB, isFill: Bool) -> PDFDrawing.Style {
+        var next = style
+        if isFill { next.customFill = color } else { next.customStroke = color }
+        return next
+    }
+
+    private func cancelColor() {
+        colorDraft = nil
+        colorEditor = nil
+        cancelPreview()
     }
 
     private func presetColor(_ color: PDFMarkupColor?, isFill: Bool) -> Color {

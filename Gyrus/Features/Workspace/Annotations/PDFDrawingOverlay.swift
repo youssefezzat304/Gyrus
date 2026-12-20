@@ -40,6 +40,7 @@ final class PDFDrawingOverlay: NSView {
     private var cache: [PDFPage: [Hit]] = [:]
     private var revision: Int?
     private var focusToken: UUID?
+    private var previewCancellation: UUID?
 
     init(pdfView: PDFView) {
         self.pdfView = pdfView
@@ -58,6 +59,12 @@ final class PDFDrawingOverlay: NSView {
         if self.tab !== tab { stopVectorDisplay() }
         self.tab = tab
         self.session = session
+        if previewCancellation != session.previewCancellation {
+            previewCancellation = session.previewCancellation
+            gesture = nil
+            pendingLine = nil
+            endPan()
+        }
         self.commentBlocked = commentBlocked
         self.onOpenComment = onOpenComment
         revision = tab.annotationRevision
@@ -150,7 +157,7 @@ final class PDFDrawingOverlay: NSView {
             let drawing = PDFDrawing(kind: .signature, style: .init(),
                                      points: [CGPoint(x: x, y: y), CGPoint(x: x + adjustedWidth, y: y + height)],
                                      signaturePNG: png)
-            if tab?.editDrawings(on: page, putting: [drawing]) == true {
+            if tab?.editDrawings(on: page, putting: [drawing], title: "Place Signature") == true {
                 session.pendingSignature = nil
                 session.select([drawing], on: page)
             }
@@ -170,12 +177,9 @@ final class PDFDrawingOverlay: NSView {
             let drawing = PDFDrawing(kind: .note, style: session.style(for: .note),
                                      points: [CGPoint(x: x, y: y), CGPoint(x: x + size.width, y: y + size.height)],
                                      createdAt: Date())
-            if tab?.editDrawings(on: page, putting: [drawing]) == true {
-                session.finishPlacement(of: .note)
-                session.select([drawing], on: page)
-                session.textDraft = ""
-                session.textEdit = .init(page: page, drawing: drawing, isNew: false)
-            }
+            session.textDraft = ""
+            session.textEdit = .init(page: page, drawing: drawing, isNew: true)
+            session.select([], on: nil)
         case .text:
             let area = page.bounds(for: pdfView.displayBox)
             let size = CGSize(width: max(1, area.maxX - point.x), height: min(24, area.height))
@@ -373,7 +377,7 @@ final class PDFDrawingOverlay: NSView {
                 }
             }
         case .move, .resize:
-            if tab.editDrawings(on: page, putting: gesture.preview) {
+            if tab.editDrawings(on: page, putting: gesture.preview, title: { if case .move = gesture.operation { return "Move Annotations" }; return "Resize Annotation" }()) {
                 session.select(gesture.preview, on: page)
             }
         case .marquee(let previous):
@@ -385,7 +389,7 @@ final class PDFDrawingOverlay: NSView {
                 session.select(previous + found, on: page)
             }
         case .erase:
-            tab.editDrawings(on: page, removing: gesture.erased)
+            tab.editDrawings(on: page, removing: gesture.erased, title: "Erase Annotations")
         }
         needsDisplay = true
     }
@@ -398,7 +402,7 @@ final class PDFDrawingOverlay: NSView {
         guard let session,
               drawing.kind.isInk || max(drawing.bounds.width, drawing.bounds.height) >= 2,
               !drawing.kind.isShape || (drawing.bounds.width >= 2 && drawing.bounds.height >= 2),
-              tab?.editDrawings(on: page, putting: [drawing]) == true else { return }
+              tab?.editDrawings(on: page, putting: [drawing], title: "Draw \(drawing.kind.rawValue.capitalized)") == true else { return }
         session.finishPlacement(of: drawing.kind)
         if session.tool == .select { session.select([drawing], on: page) }
     }
@@ -533,7 +537,7 @@ final class PDFDrawingOverlay: NSView {
     private func duplicateSelection() {
         guard let session, let page = session.selectedPage, let pdfView else { return }
         let duplicates = session.makeDuplicates(in: page.bounds(for: pdfView.displayBox))
-        if tab?.editDrawings(on: page, putting: duplicates) == true { session.select(duplicates, on: page) }
+        if tab?.editDrawings(on: page, putting: duplicates, title: "Duplicate Annotations") == true { session.select(duplicates, on: page) }
     }
 
     private var scrollView: NSScrollView? { pdfView?.documentView?.enclosingScrollView }
@@ -614,6 +618,7 @@ final class PDFDrawingOverlay: NSView {
         guard let session, let pdfView, let tab, let context = NSGraphicsContext.current?.cgContext else { return }
         // A gesture preview replaces the saved appearance until it is committed or cancelled.
         let previewIDs = acceptsDrawingInput ? Set(gesture?.preview.map(\.id) ?? []) : []
+        let colorPreview = acceptsDrawingInput ? session.colorPreview : []
         for page in pdfView.visiblePages {
             let pageFrame = pdfView.convert(page.bounds(for: pdfView.displayBox), from: page)
             guard pageFrame.intersects(dirtyRect) else { continue }
@@ -625,11 +630,18 @@ final class PDFDrawingOverlay: NSView {
                 if gesture?.page === page, previewIDs.contains(hit.drawing.id) { continue }
                 let editing = hit.drawing.id == editingID
                 if editing && hit.drawing.kind != .note { continue }
-                hit.drawing.drawAppearance(in: context, hidingText: editing)
+                let preview = colorPreview.first { $0.id == hit.drawing.id }
+                (preview ?? hit.drawing).drawAppearance(in: context, hidingText: editing)
             }
             context.restoreGState()
         }
         guard acceptsDrawingInput else { return }
+        if let edit = session.textEdit, edit.isNew, edit.drawing.kind == .note {
+            context.saveGState()
+            context.concatenate(pageTransform(for: edit.page))
+            edit.drawing.drawAppearance(in: context, hidingText: true)
+            context.restoreGState()
+        }
         if let gesture {
             let page = gesture.page
             context.saveGState()

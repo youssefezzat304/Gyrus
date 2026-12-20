@@ -63,7 +63,7 @@ struct ContentView: View {
     private var selectedTabID: UUID? { selectedTab?.id }
     private var monitoredPDFIDs: Set<UUID> {
         guard autoRefreshPDFs else { return [] }
-        return Set(tabs.filter { !$0.capabilities.isImage }.map(\.id))
+        return Set(tabs.filter { !$0.needsImageSaveLocation }.map(\.id))
     }
     private var isHome: Bool { showsHome || tabs.isEmpty }
     private var readerSession: ReaderSession {
@@ -89,15 +89,43 @@ struct ContentView: View {
                     .modifier(WorkspacePanel())
                 WorkspaceDivider()
             }
-            if autoRefreshPDFs && !isHome {
-                ForEach(visibleTabs.filter(\.hasDeferredDiskRefresh)) { tab in
-                    Label("“\(tab.filename)” changed on disk. Your unsaved edits are still open.", systemImage: "exclamationmark.circle")
-                        .font(.system(size: 12))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+            if !isHome {
+                ForEach(visibleTabs) { tab in
+                    if tab.integrityBlocked || tab.historyError != nil {
+                        HStack {
+                            Label(tab.historyError ?? "Document integrity could not be verified.", systemImage: "exclamationmark.triangle")
+                            Spacer()
+                            if tab.integrityBlocked {
+                                Button("Retry Rollback") { tab.retryRollback() }
+                                Button("Reload…") { reload(tab) }
+                            } else { Button("Dismiss") { tab.dismissHistoryError() } }
+                        }
+                        .padding(8)
                         .modifier(WorkspacePanel())
-                    WorkspaceDivider()
+                        WorkspaceDivider()
+                    }
+                    if tab.pendingSave != nil {
+                        HStack {
+                            Label("The last save of “\(tab.filename)” could not be verified.", systemImage: "exclamationmark.circle")
+                            Spacer()
+                            Button("Verify Save") { Task { do { try await tab.reconcileSave() } catch { saveError = error.localizedDescription } } }
+                            Button("Save As…") { saveAs(tab) }
+                        }
+                        .padding(8)
+                        .modifier(WorkspacePanel())
+                        WorkspaceDivider()
+                    }
+                    if tab.hasDeferredDiskRefresh {
+                        HStack {
+                            Label("“\(tab.filename)” changed on disk. Your unsaved edits are still open.", systemImage: "exclamationmark.circle")
+                            Spacer()
+                            Button("Reload…") { reload(tab) }
+                            Button("Save As…") { saveAs(tab) }
+                        }
+                        .padding(8)
+                        .modifier(WorkspacePanel())
+                        WorkspaceDivider()
+                    }
                 }
             }
             ZStack {
@@ -188,9 +216,11 @@ struct ContentView: View {
             get: { tabToClose != nil },
             set: { if !$0 { tabToClose = nil } }
         ), presenting: tabToClose) { tab in
-            Button("Save") {
-                if save(tab) { closeTab(tab) }
+            Button(tab.pendingSave != nil || tab.needsImageSaveLocation ? "Save As…" : "Save") {
+                if tab.pendingSave != nil || tab.needsImageSaveLocation { saveAs(tab, closeAfter: true) }
+                else { save(tab, closeAfter: true) }
             }
+            .disabled(tab.pendingSave != nil || tab.needsImageSaveLocation ? !tab.canSaveAs : !tab.canSave)
             Button("Discard Changes", role: .destructive) { closeTab(tab) }
             Button("Cancel", role: .cancel) {}
         } message: { tab in
@@ -198,11 +228,14 @@ struct ContentView: View {
         }
         .focusedSceneValue(\.documentActions, DocumentActions(
             open: { showsFilePicker = true },
-            save: !isHome && selectedTab?.hasChanges == true ? { if let selectedTab { _ = save(selectedTab) } } : nil,
-            saveAs: !isHome ? { if let selectedTab { saveAs(selectedTab) } } : nil,
-            exportImage: !isHome && selectedTab?.capabilities.isImage == true ? { asPDF in
+            save: !isHome && selectedTab?.canSave == true ? { if let selectedTab { save(selectedTab) } } : nil,
+            saveAs: !isHome && selectedTab?.canSaveAs == true ? { if let selectedTab { saveAs(selectedTab) } } : nil,
+            exportImage: !isHome && selectedTab?.canModify == true && selectedTab?.capabilities.isImage == true ? { asPDF in
                 if let selectedTab { exportImage(selectedTab, asPDF: asPDF) }
-            } : nil))
+            } : nil,
+            undo: !isHome && selectedTab?.canUndo == true ? { selectedTab?.undo() } : nil,
+            redo: !isHome && selectedTab?.canRedo == true ? { selectedTab?.redo() } : nil))
+        .background(DocumentWindowGuard(documents: tabs + [lockedPDF].compactMap { $0 }.filter { locked in !tabs.contains { $0.id == locked.id } }, select: selectTab))
         .modifier(WorkspaceScope(enabled: true))
         .task {
             isLoading = true
@@ -238,7 +271,7 @@ struct ContentView: View {
                       recentFolders: recentFolders, recordFolderVisit: recordFolderVisit,
                       openFile: { openDocument(.success($0)) },
                       openBrowserFile: { url, asPreview in openDocument(.success(url), asPreview: asPreview && previewFiles) },
-                      saveComment: { if !tab.needsImageSaveLocation { _ = save(tab) } }, runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
+                      runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
                       paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true },
                       closeSplit: isSplitVisible ? { selectTab(tab); splitIDs = [] } : nil,
                       exportImage: tab.capabilities.isImage ? { asPDF in exportImage(tab, asPDF: asPDF) } : nil)
@@ -361,7 +394,8 @@ struct ContentView: View {
     }
 
     private func requestClose(_ tab: OpenedDocument) {
-        if tab.hasChanges {
+        guard !tab.operationInProgress else { return }
+        if tab.hasChanges || tab.integrityBlocked || tab.pendingSave != nil {
             tabToClose = tab
         } else {
             closeTab(tab)
@@ -386,6 +420,7 @@ struct ContentView: View {
             defer { isLoading = false; openNextQueuedFile() }
             do {
                 let url = try result.get()
+                guard !DocumentSessions.shared.isReserved(url) else { throw TransactionFailure.busy }
                 if let existing = (tabs + [lockedPDF].compactMap { $0 }).first(where: {
                     ImageDocumentIO.sameFile($0.recentFile.url, url) ||
                     ImageDocumentIO.sameFile($0.sourceImageURL, url) ||
@@ -398,7 +433,17 @@ struct ContentView: View {
                     selectTab(existing)
                     return
                 }
+                if let existing = DocumentSessions.shared.existing(for: url) {
+                    if !asPreview { existing.isPreview = false }
+                    DocumentSessions.shared.activate(existing)
+                    return
+                }
                 let pdf = try await loadDocument(at: url, previousURL: previousURL)
+                if let existing = DocumentSessions.shared.existing(for: pdf.imagePackageURL ?? url, excluding: pdf.id) {
+                    if !asPreview { existing.isPreview = false }
+                    DocumentSessions.shared.activate(existing)
+                    return
+                }
                 if let package = pdf.imagePackageURL,
                    let existing = tabs.first(where: { ImageDocumentIO.sameFile($0.imagePackageURL, package) }) {
                     if !asPreview { existing.isPreview = false }
@@ -406,9 +451,11 @@ struct ContentView: View {
                     selectTab(existing)
                     return
                 }
+                DocumentSessions.shared.resolveDestination(pdf.imagePackageURL ?? url)
                 pdf.isPreview = asPreview && !pendingSplit
                 if pdf.document.isLocked {
                     lockedPDF = pdf
+                    DocumentSessions.shared.register(pdf) { [weak pdf] in if let pdf { lockedPDF = pdf } }
                 } else {
                     showDocument(pdf)
                 }
@@ -427,7 +474,7 @@ struct ContentView: View {
 
     private func monitorOpenPDFs() async {
         while !Task.isCancelled {
-            for tab in tabs where !tab.capabilities.isImage {
+            for tab in tabs where !tab.needsImageSaveLocation {
                 guard !Task.isCancelled else { return }
                 await tab.refreshIfChanged()
             }
@@ -438,7 +485,7 @@ struct ContentView: View {
 
     private func refreshOpenPDFs() {
         guard !isRefreshingPDFs else { return }
-        let openPDFs = tabs.filter { !$0.capabilities.isImage }
+        let openPDFs = tabs.filter { !$0.needsImageSaveLocation }
         guard !openPDFs.isEmpty else { return }
         isRefreshingPDFs = true
         Task { @MainActor in
@@ -472,7 +519,7 @@ struct ContentView: View {
         }
         let state = PDFReadingState.load(for: url) ?? previousState ?? defaults
         let tab = OpenedDocument(recentFile: RecentDocument(url: url), document: document, data: loaded.data, url: url,
-                                 readingState: state, image: loaded.image, packageURL: loaded.packageURL)
+                                 readingState: state, image: loaded.image, packageURL: loaded.packageURL, version: loaded.version)
         if loaded.sourceChanged {
             openWarning = "The original image has changed. Gyrus has opened the saved annotated version to preserve your annotation positions. Open the saved .gyrusimage document to keep working with that version."
         }
@@ -491,6 +538,7 @@ struct ContentView: View {
             guard let url = try? file.resolveURL(),
                   let pdf = try? await loadDocument(at: url, previousURL: file.url),
                   pdf.document.isLocked || pdf.document.pageCount > 0 else { continue }
+            if DocumentSessions.shared.existing(for: pdf.imagePackageURL ?? pdf.recentFile.url, excluding: pdf.id) != nil { continue }
             if let index = restored.firstIndex(where: { $0.recentFile.url == pdf.recentFile.url }) {
                 if file.url == saved.selectedURL { selectedIndex = index }
                 continue
@@ -498,6 +546,7 @@ struct ContentView: View {
             if file.url == saved.selectedURL { selectedIndex = restored.count }
             if !pdf.document.isLocked { prepareDocument(pdf) }
             restored.append(pdf)
+            DocumentSessions.shared.register(pdf) { [weak pdf] in if let pdf { selectTab(pdf) } }
         }
         tabs = restored
         splitIDs = (saved.splitURLs ?? []).compactMap { url in restored.first { $0.recentFile.url == url }?.id }
@@ -536,6 +585,7 @@ struct ContentView: View {
             }
         }
         tabs.insert(pdf, at: nextIndex)
+        DocumentSessions.shared.register(pdf) { [weak pdf] in if let pdf { selectTab(pdf) } }
         documentHistory.visit(pdf.id)
         selectedTabIndex = nextIndex
         showsHome = false
@@ -555,25 +605,26 @@ struct ContentView: View {
         pdf.readingState.store(for: pdf.recentFile.url)
     }
 
-    @discardableResult
-    private func save(_ tab: OpenedDocument) -> Bool {
+    private func save(_ tab: OpenedDocument, closeAfter: Bool = false) {
+        guard tab.canSave else { return }
         if tab.needsImageSaveLocation {
-            saveAs(tab, closeAfter: tabToClose?.id == tab.id)
-            return false
+            saveAs(tab, closeAfter: closeAfter)
+            return
         }
-        do {
-            try tab.save()
-            return true
-        } catch {
-            saveError = error.localizedDescription
-            if (error as NSError).code == NSFileWriteNoPermissionError {
-                saveError = "Use Save As to save your edits to a different file."
-            }
-            return false
+        Task {
+            do {
+                try await tab.saveAsync()
+                if closeAfter { closeTab(tab) }
+            } catch { saveError = error.localizedDescription }
         }
     }
 
+    private func reload(_ tab: OpenedDocument) {
+        Task { do { try await tab.discardAndReload() } catch { refreshError = error.localizedDescription } }
+    }
+
     private func saveAs(_ tab: OpenedDocument, closeAfter: Bool = false) {
+        guard tab.canSaveAs else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = tab.capabilities.isImage ? [ImageDocumentIO.packageType] : [.pdf]
         panel.nameFieldStringValue = tab.capabilities.isImage ? (tab.filename as NSString).deletingPathExtension + ".gyrusimage" : tab.filename
@@ -585,12 +636,12 @@ struct ContentView: View {
                 saveError = "A document at that location is already open. Choose a different filename."
                 return
             }
-            do {
-                try tab.write(to: url)
-                recordRecent(tab.recentFile)
-                if closeAfter { closeTab(tab) }
-            } catch {
-                saveError = error.localizedDescription
+            Task {
+                do {
+                    try await tab.writeAsync(to: url)
+                    recordRecent(tab.recentFile)
+                    if closeAfter { closeTab(tab) }
+                } catch { saveError = error.localizedDescription }
             }
         }
         if let window = NSApp.keyWindow {
@@ -645,6 +696,7 @@ struct ContentView: View {
             if wasVisible, let remaining, let next = tabs.firstIndex(where: { $0.id == remaining }) { selectedTabIndex = next }
         }
         tabs.remove(at: index)
+        DocumentSessions.shared.remove(tab)
         documentHistory.retainOpenDocuments(Set(tabs.map(\.id)))
         if tabs.isEmpty {
             selectedTabIndex = 0
