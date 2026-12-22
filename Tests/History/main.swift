@@ -154,7 +154,7 @@ grouped.undo()
 check((0..<2).allSatisfy { PDFMarkup.commentText(in: groupedPDF.page(at: $0)!.annotations[0]) == "Across pages" }, "Undo restores every comment fragment")
 
 // Markdown toolbar edits keep UTF-16 ranges, selections and line endings intact.
-func formatted(_ command: CommentMarkdownCommand, _ source: String, _ selection: NSRange) -> (String, NSRange) {
+func formatted(_ command: MarkdownCommand, _ source: String, _ selection: NSRange) -> (String, NSRange) {
     let edit = command.edit(source, selection: selection)!
     return ((source as NSString).replacingCharacters(in: edit.range, with: edit.replacement), edit.selection)
 }

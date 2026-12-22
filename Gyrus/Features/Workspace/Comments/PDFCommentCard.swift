@@ -72,8 +72,9 @@ struct PDFCommentCard: View {
     @GestureState private var move = CGSize.zero
     @State private var resizedFrame: CGRect?
     @State private var showDeleteConfirmation = false
-    @State private var markdownEditor = CommentMarkdownEditor()
+    @State private var markdownEditor = MarkdownEditorController()
 
+    private let markdownConfiguration = MarkdownConfiguration(accessibilityLabel: "Comment text", autofocus: true)
     private let margin: CGFloat = 12
 
     var body: some View {
@@ -94,15 +95,11 @@ struct PDFCommentCard: View {
             .background { dragSurface(moveGesture) }
 
             Group {
-                switch comment.content {
-                case .draft:
-                    CommentMarkdownText(mode: .draft($draft), editor: markdownEditor)
-                case .note(let annotation):
-                    if canEdit {
-                        CommentMarkdownText(mode: .draft($draft), editor: markdownEditor)
-                    } else {
-                        CommentMarkdownText(mode: .note(PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? ""))
-                    }
+                if case .note(let annotation) = comment.content, !canEdit {
+                    MarkdownView(content: PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? "",
+                                 configuration: markdownConfiguration)
+                } else {
+                    MarkdownEditor(text: $draft, controller: markdownEditor, configuration: markdownConfiguration)
                 }
             }
             .padding(.leading, 12)
@@ -179,7 +176,7 @@ struct PDFCommentCard: View {
 
     private var header: some View {
         HStack(spacing: 4) {
-            if canEdit { markdownToolbar }
+            if canEdit { MarkdownToolbar(controller: markdownEditor) }
             Spacer()
             Button {
                 NSPasteboard.general.clearContents()
@@ -189,7 +186,7 @@ struct PDFCommentCard: View {
                     .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(CommentIconButtonStyle())
+            .buttonStyle(FloatingIconButtonStyle())
             .disabled(commentText.isEmpty)
             .help("Copy comment")
             .accessibilityLabel("Copy comment")
@@ -200,7 +197,7 @@ struct PDFCommentCard: View {
                     .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(CommentIconButtonStyle(isClose: true))
+            .buttonStyle(FloatingIconButtonStyle(isClose: true))
             .keyboardShortcut(.cancelAction)
             .help("Close comment")
             .accessibilityLabel("Close comment")
@@ -209,41 +206,6 @@ struct PDFCommentCard: View {
         .padding(.leading, 12)
         .padding(.trailing, 22)
         .padding(.top, 10)
-    }
-
-    private var markdownToolbar: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 1) {
-                ForEach(CommentMarkdownCommand.allCases) { command in
-                    Button { markdownEditor.apply(command) } label: {
-                        Image(systemName: command.symbol)
-                            .frame(width: 26, height: 26)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(CommentIconButtonStyle())
-                    .help(command.title)
-                    .accessibilityLabel(command.title)
-                }
-            }
-            .fixedSize(horizontal: true, vertical: false)
-
-            Menu {
-                ForEach(CommentMarkdownCommand.allCases) { command in
-                    Button { markdownEditor.apply(command) } label: {
-                        Label(command.title, systemImage: command.symbol)
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("Markdown formatting")
-            .accessibilityLabel("Markdown formatting")
-        }
     }
 
     private func dragSurface(_ gesture: some Gesture) -> some View {
@@ -387,31 +349,5 @@ private struct CommentResizeHandle: NSViewRepresentable {
         private func translation(from start: NSPoint, to end: NSPoint) -> CGSize {
             CGSize(width: end.x - start.x, height: start.y - end.y)
         }
-    }
-}
-
-private struct CommentIconButtonStyle: ButtonStyle {
-    var isClose = false
-
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var isHovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        let isHighlighted = isEnabled && (isHovered || configuration.isPressed)
-        configuration.label
-            .foregroundStyle(isClose ? Color(red: 0.39, green: 0.07, blue: 0.07) : .primary)
-            .background {
-                if isClose {
-                    Circle()
-                        .fill(isHighlighted ? Color(red: 1, green: 0.48, blue: 0.45) :
-                                                Color(red: 1, green: 0.36, blue: 0.33))
-                        .frame(width: 16, height: 16)
-                } else {
-                    Circle()
-                        .fill(.primary.opacity(isHighlighted ? 0.16 : 0))
-                }
-            }
-            .opacity(isEnabled ? 1 : 0.5)
-            .onHover { isHovered = $0 }
     }
 }

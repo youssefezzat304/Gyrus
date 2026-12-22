@@ -1,107 +1,22 @@
 import AppKit
-import SwiftUI
 
 private extension NSAttributedString.Key {
-    static let commentCodeBlock = Self("GyrusCommentCodeBlock")
+    static let markdownCodeBlock = Self("MarkdownCodeBlock")
 }
 
-struct CommentMarkdownText: NSViewRepresentable {
-    enum Mode {
-        case draft(Binding<String>)
-        case note(String)
-    }
-
-    let mode: Mode
-    var editor: CommentMarkdownEditor? = nil
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSTextView.scrollableTextView()
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.scrollerStyle = .overlay
-        if let textView = scroll.documentView as? NSTextView {
-            textView.textContainer?.replaceLayoutManager(CommentMarkdownLayout())
-            textView.drawsBackground = false
-            textView.textContainerInset = NSSize(width: 2, height: 4)
-            textView.textContainer?.lineFragmentPadding = 0
-            textView.isRichText = false
-            textView.allowsUndo = true
-            textView.delegate = context.coordinator
-            textView.setAccessibilityLabel("Comment text")
-        }
-        return scroll
-    }
-
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let textView = scroll.documentView as? NSTextView else { return }
-        switch mode {
-        case .draft(let draft):
-            context.coordinator.draft = draft
-            editor?.textView = textView
-            textView.isEditable = true
-            if textView.string != draft.wrappedValue {
-                textView.string = draft.wrappedValue
-                CommentMarkdown.styleDraft(in: textView)
-            }
-            if !context.coordinator.hasRequestedFocus {
-                context.coordinator.hasRequestedFocus = true
-                DispatchQueue.main.async { [weak textView] in
-                    guard let textView else { return }
-                    textView.window?.makeFirstResponder(textView)
-                }
-            }
-        case .note(let markdown):
-            context.coordinator.draft = nil
-            if editor?.textView === textView { editor?.textView = nil }
-            textView.isEditable = false
-            if context.coordinator.renderedMarkdown != markdown {
-                context.coordinator.renderedMarkdown = markdown
-                textView.textStorage?.setAttributedString(CommentMarkdown.render(markdown))
-            }
-        }
-    }
-
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        var draft: Binding<String>?
-        var renderedMarkdown: String?
-        var hasRequestedFocus = false
-        private var isStyling = false
-
-        func textDidChange(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView, let draft else { return }
-            draft.wrappedValue = textView.string
-            style(textView)
-        }
-
-        func textViewDidChangeSelection(_ notification: Notification) {
-            guard draft != nil, let textView = notification.object as? NSTextView else { return }
-            style(textView)
-        }
-
-        private func style(_ textView: NSTextView) {
-            guard !isStyling, !textView.hasMarkedText() else { return }
-            isStyling = true
-            defer { isStyling = false }
-            CommentMarkdown.styleDraft(in: textView)
-        }
-    }
-}
-
-enum CommentMarkdown {
-    private static let bodyFont = NSFont.systemFont(ofSize: 13)
+struct MarkdownRenderer {
+    let theme: MarkdownTheme
+    private var bodyFont: NSFont { .systemFont(ofSize: theme.bodySize) }
     private static let markdownDelimiters = try? NSRegularExpression(pattern: "[#*_~`>]+")
     private static let blockMarker = try? NSRegularExpression(pattern: #"^[ \t]*(>|[-+*]|\d+[.)])(?=[ \t])"#)
-    private static let codeIndent: CGFloat = 10
 
-    private static func parse(_ markdown: String, includesSource: Bool = false) -> AttributedString {
+    private func parse(_ markdown: String, includesSource: Bool = false) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .full,
                                                               appliesSourcePositionAttributes: includesSource)
         return (try? AttributedString(markdown: markdown, options: options)) ?? AttributedString(markdown)
     }
 
-    static func styleDraft(in textView: NSTextView) {
+    func styleDraft(in textView: NSTextView) {
         guard let storage = textView.textStorage else { return }
         let source = textView.string
         let text = source as NSString
@@ -110,7 +25,7 @@ enum CommentMarkdown {
         let selection = textView.selectedRange()
         let editingLines = text.lineRange(for: selection)
         var parsedText = IndexSet()
-        var decorations: [CommentMarkdownLayout.Decoration] = []
+        var decorations: [MarkdownLayoutManager.Decoration] = []
         var decoratedLines = Set<Int>()
         storage.beginEditing()
         storage.setAttributes([.font: bodyFont, .foregroundColor: NSColor.labelColor],
@@ -143,7 +58,7 @@ enum CommentMarkdown {
                 let line = text.lineRange(for: NSRange(location: range.location, length: 0))
                 guard NSIntersectionRange(line, editingLines).length == 0,
                       decoratedLines.insert(line.location).inserted,
-                      let match = blockMarker?.firstMatch(in: text.substring(with: line),
+                      let match = Self.blockMarker?.firstMatch(in: text.substring(with: line),
                                                           range: NSRange(location: 0, length: line.length))
                 else { continue }
                 let local = match.range(at: 1)
@@ -159,7 +74,7 @@ enum CommentMarkdown {
             }
         }
         // Keep delimiters visible in the lines being edited so their Markdown can be changed.
-        for marker in markdownDelimiters?.matches(in: source, range: wholeText) ?? [] {
+        for marker in Self.markdownDelimiters?.matches(in: source, range: wholeText) ?? [] {
             let range = marker.range
             guard NSIntersectionRange(range, editingLines).length == 0,
                   !parsedText.intersects(integersIn: range.location..<NSMaxRange(range)) else { continue }
@@ -167,12 +82,12 @@ enum CommentMarkdown {
                                   range: range)
         }
         storage.endEditing()
-        (textView.layoutManager as? CommentMarkdownLayout)?.decorations = decorations
+        (textView.layoutManager as? MarkdownLayoutManager)?.decorations = decorations
         textView.needsDisplay = true
         textView.typingAttributes = [.font: bodyFont, .foregroundColor: NSColor.labelColor]
     }
 
-    static func render(_ markdown: String) -> NSAttributedString {
+    func render(_ markdown: String) -> NSAttributedString {
         let parsed = parse(markdown)
         let result = NSMutableAttributedString(string: "")
         var previousBlock: Int?
@@ -197,7 +112,7 @@ enum CommentMarkdown {
         return result
     }
 
-    private static func draftCodeRanges(in text: NSString, range: NSRange,
+    private func draftCodeRanges(in text: NSString, range: NSRange,
                                         parsedCode: AttributedSubstring) -> (body: NSRange, fences: [NSRange]) {
         let first = text.lineRange(for: NSRange(location: range.location, length: 0))
         let opening = text.substring(with: NSIntersectionRange(first, range))
@@ -217,10 +132,10 @@ enum CommentMarkdown {
         return (NSRange(location: start, length: NSMaxRange(range) - start), [first])
     }
 
-    private static func styleCode(in storage: NSMutableAttributedString, range: NSRange, block: Int, language: String?) {
+    private func styleCode(in storage: NSMutableAttributedString, range: NSRange, block: Int, language: String?) {
         guard range.length > 0 else { return }
-        storage.addAttribute(.commentCodeBlock, value: block, range: range)
-        CommentCodeHighlighting.apply(languageHint: language, to: storage, range: range)
+        storage.addAttribute(.markdownCodeBlock, value: block, range: range)
+        MarkdownCodeHighlighter.apply(languageHint: language, to: storage, range: range)
 
         let text = storage.string as NSString
         let lastCharacter = NSMaxRange(range) - 1
@@ -237,7 +152,7 @@ enum CommentMarkdown {
         }
     }
 
-    private static func prefix(for components: [PresentationIntent.IntentType]) -> String {
+    private func prefix(for components: [PresentationIntent.IntentType]) -> String {
         let quote = components.contains { if case .blockQuote = $0.kind { true } else { false } }
         for (index, component) in components.enumerated() {
             guard case .listItem(let ordinal) = component.kind,
@@ -251,13 +166,13 @@ enum CommentMarkdown {
         return quote ? "│  " : ""
     }
 
-    private static func attributes(for run: AttributedString.Runs.Run) -> [NSAttributedString.Key: Any] {
+    private func attributes(for run: AttributedString.Runs.Run) -> [NSAttributedString.Key: Any] {
         let inline = run.inlinePresentationIntent ?? []
         let block = run.presentationIntent?.components.first?.kind
         let size: CGFloat
         var traits: NSFontTraitMask = []
         if case .header(let level) = block {
-            size = max(14, 24 - CGFloat(level) * 2)
+            size = max(theme.bodySize + 1, theme.bodySize + 11 - CGFloat(level) * 2)
             traits.insert(.boldFontMask)
         } else {
             size = bodyFont.pointSize
@@ -270,12 +185,12 @@ enum CommentMarkdown {
             : NSFont.systemFont(ofSize: size)
         let font = NSFontManager.shared.convert(baseFont, toHaveTrait: traits)
         let paragraph = NSMutableParagraphStyle()
-        paragraph.paragraphSpacing = 5
+        paragraph.paragraphSpacing = theme.paragraphSpacing
         if codeBlock {
-            paragraph.firstLineHeadIndent = codeIndent
-            paragraph.headIndent = codeIndent
-            paragraph.tailIndent = -codeIndent
-            paragraph.minimumLineHeight = 20
+            paragraph.firstLineHeadIndent = theme.codeIndent
+            paragraph.headIndent = theme.codeIndent
+            paragraph.tailIndent = -theme.codeIndent
+            paragraph.minimumLineHeight = theme.bodySize + 7
             paragraph.paragraphSpacing = 0
         }
         var result: [NSAttributedString.Key: Any] = [
@@ -292,7 +207,8 @@ enum CommentMarkdown {
     }
 }
 
-private final class CommentMarkdownLayout: NSLayoutManager {
+final class MarkdownLayoutManager: NSLayoutManager {
+    var theme = MarkdownTheme.standard
     struct Decoration {
         let range: NSRange
         let quote: Bool
@@ -305,11 +221,11 @@ private final class CommentMarkdownLayout: NSLayoutManager {
             let visible = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
             let document = NSRange(location: 0, length: storage.length)
             NSColor.textBackgroundColor.withAlphaComponent(0.55).setFill()
-            storage.enumerateAttribute(.commentCodeBlock, in: visible) { block, range, _ in
+            storage.enumerateAttribute(.markdownCodeBlock, in: visible) { block, range, _ in
                 guard block != nil else { return }
                 // Use both ends of the block even when the scroll view clips some of its lines.
                 var fullRange = NSRange()
-                storage.attribute(.commentCodeBlock, at: range.location, longestEffectiveRange: &fullRange, in: document)
+                storage.attribute(.markdownCodeBlock, at: range.location, longestEffectiveRange: &fullRange, in: document)
                 let glyphs = glyphRange(forCharacterRange: fullRange, actualCharacterRange: nil)
                 guard glyphs.length > 0 else { return }
                 let first = lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
@@ -336,7 +252,7 @@ private final class CommentMarkdownLayout: NSLayoutManager {
                 NSBezierPath(roundedRect: bar, xRadius: 1, yRadius: 1).fill()
             } else {
                 ("•" as NSString).draw(at: rect.origin, withAttributes: [
-                    .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor
+                    .font: NSFont.systemFont(ofSize: theme.bodySize), .foregroundColor: NSColor.labelColor
                 ])
             }
         }

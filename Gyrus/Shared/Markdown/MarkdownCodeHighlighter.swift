@@ -1,7 +1,7 @@
 import AppKit
 import JavaScriptCore
 
-enum CommentCodeHighlighting {
+enum MarkdownCodeHighlighter {
     private static let engine: JSValue? = {
         guard let url = Bundle.main.url(forResource: "prism.min", withExtension: "js"),
               let script = try? String(contentsOf: url, encoding: .utf8),

@@ -1,8 +1,8 @@
 import AppKit
 
 /// Formatting commands edit the Markdown source in the native text editor, so their changes
-/// participate in text undo and remain part of the uncommitted comment draft.
-enum CommentMarkdownCommand: String, CaseIterable, Identifiable {
+/// participate in text undo and remain part of the editable source.
+enum MarkdownCommand: String, CaseIterable, Identifiable {
     case bold, italic, strikethrough, heading, bullets, numberedList, quote, inlineCode, codeBlock, link
 
     var id: Self { self }
@@ -175,10 +175,10 @@ enum CommentMarkdownCommand: String, CaseIterable, Identifiable {
     }
 }
 
-final class CommentMarkdownEditor {
+final class MarkdownEditorController {
     weak var textView: NSTextView?
 
-    func apply(_ command: CommentMarkdownCommand) {
+    func apply(_ command: MarkdownCommand) {
         guard let textView, textView.isEditable else { return }
         if textView.hasMarkedText() { textView.unmarkText() }
         guard let edit = command.edit(textView.string, selection: textView.selectedRange()) else { return }
