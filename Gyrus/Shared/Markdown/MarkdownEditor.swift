@@ -80,13 +80,14 @@ private struct MarkdownTextView: NSViewRepresentable {
             textView.isEditable = true
             if textView.string != draft.wrappedValue || themeChanged || firstEdit || changed {
                 if textView.string != draft.wrappedValue { textView.string = draft.wrappedValue }
+                if firstEdit, let saved = controller.savedSelection, NSMaxRange(saved) <= textView.string.utf16.count {
+                    textView.setSelectedRange(saved)
+                    textView.scrollRangeToVisible(saved)
+                }
                 coordinator.renderer.styleDraft(in: textView, sourceMode: sourceMode)
             }
-            if configuration.autofocus && firstEdit {
-                DispatchQueue.main.async { [weak textView] in
-                    guard let textView else { return }
-                    textView.window?.makeFirstResponder(textView)
-                }
+            if firstEdit && (configuration.autofocus || controller.savedSelection != nil) {
+                (textView as? MarkdownInputView)?.focusWhenAttached(selection: controller.savedSelection)
             }
         case .readOnly(let content):
             coordinator.detach()
@@ -120,7 +121,10 @@ private struct MarkdownTextView: NSViewRepresentable {
         private var isStyling = false
 
         func detach() {
-            if controller?.textView?.delegate === self { controller?.textView = nil }
+            if let view = controller?.textView, view.delegate === self {
+                if controller?.mode != .reading { controller?.savedSelection = view.selectedRange() }
+                controller?.textView = nil
+            }
             controller = nil
         }
 

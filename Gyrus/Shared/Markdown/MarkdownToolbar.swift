@@ -18,6 +18,9 @@ struct MarkdownToolbar: View {
             row([])
         }
         .font(.system(size: 13, weight: .medium))
+        .popover(item: $controller.insertion) { kind in
+            MarkdownInsertionForm(kind: kind, controller: controller, reference: reference)
+        }
         .popover(item: $controller.link) { item in
             MarkdownLinkForm(link: item, controller: controller)
         }
@@ -45,6 +48,7 @@ struct MarkdownToolbar: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(MarkdownButtonStyle())
+                        .disabled(state.inCode)
                         .help(command.title + (shortcuts[command].map { "  " + $0 } ?? ""))
                         .accessibilityLabel(command.title)
                         .accessibilityValue(mixed ? "Mixed" : active ? "On" : "Off")
@@ -52,11 +56,12 @@ struct MarkdownToolbar: View {
                 }
             }
             if groups.count >= 4 {
-                Menu { insertions } label: { icon("plus") }.help("Insert")
+                Menu { insertions } label: { icon("plus") }.help("Insert").disabled(state.inCode)
             }
             Menu {
                 ForEach(hidden) { command in menuItem(command) }
-                if groups.count < 4 { Menu("Insert") { insertions } }
+                if groups.count < 4 { Menu("Insert") { insertions }.disabled(state.inCode) }
+                Button("Clear Formatting") { controller.clearFormatting() }.disabled(state.inCode)
                 Divider()
                 ForEach(MarkdownMode.allCases, id: \.self) { mode in
                     Button { controller.mode = mode } label: {
@@ -79,7 +84,7 @@ struct MarkdownToolbar: View {
         Button { controller.apply(command) } label: {
             Label(command.title, systemImage: state.mixed.contains(command) ? "minus" :
                     state.active.contains(command) ? "checkmark" : command.symbol)
-        }
+        }.disabled(state.inCode)
     }
 
     private var paragraphMenu: some View {
@@ -87,30 +92,31 @@ struct MarkdownToolbar: View {
             ForEach(0...6, id: \.self) { level in
                 Button { controller.heading(level) } label: {
                     Label((level == 0 ? "Text" : "Heading \(level)") + "     ⌥⌘\(level)",
-                          systemImage: state.heading == level ? "checkmark" : "textformat")
+                          systemImage: state.paragraph == (level == 0 ? "Text" : "H\(level)") ? "checkmark" : "textformat")
                 }
             }
             Divider()
+            menuItem(.bullets)
+            menuItem(.numberedList)
+            menuItem(.tasks)
             menuItem(.quote)
             menuItem(.codeBlock)
         } label: {
             HStack(spacing: 3) {
-                Text(state.heading < 0 ? "—" : state.heading == 0 ? "Text" : "H\(state.heading)")
+                Text(state.paragraph).minimumScaleFactor(0.75)
                 Image(systemName: "chevron.down").font(.caption2)
             }.frame(width: 46, height: 28)
-        }.help("Paragraph style")
+        }.help("Paragraph style").disabled(state.inCode)
     }
 
     @ViewBuilder private var insertions: some View {
-        Button("Table") { controller.insert("| Column 1 | Column 2 |\n| --- | --- |\n| A | B |") }
+        Button("Table…") { controller.insertion = .table }
         Button("Horizontal Divider") { controller.insert("---") }
         menuItem(.codeBlock)
-        Button("Math Equation") { controller.insert("$$\nx = y\n$$") }
+        Button("Math Equation…") { controller.insertion = .math }
         menuItem(.tasks)
-        Button("Image") { controller.insert("![Description](https://)", block: false) }
-        if let reference {
-            Button(reference.title) { controller.insert(reference.source, block: false) }
-        }
+        Button("Image…") { controller.insertion = .image }
+        if reference != nil { Button("Page Reference…") { controller.insertion = .page } }
     }
 }
 

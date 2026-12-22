@@ -4,7 +4,22 @@ private extension NSAttributedString.Key {
     static let markdownCodeBlock = Self("MarkdownCodeBlock")
 }
 
-struct MarkdownRenderer {
+final class MarkdownRenderer {
+    init(theme: MarkdownTheme) { self.theme = theme }
+
+    private struct Span {
+        let range: NSRange
+        let run: AttributedString.Runs.Run
+    }
+    private var spans: [Span] = []
+    private var markers: [NSRange] = []
+    private var fences: [NSRange] = []
+    private var decorations: [MarkdownLayoutManager.Decoration] = []
+    private var visible = Set<NSRange>()
+    private var cachedSource: String?
+    private var cachedMode = false
+    private var lastSelection: NSRange?
+
     let theme: MarkdownTheme
     var allowsReferences = false
     private var bodyFont: NSFont { .systemFont(ofSize: theme.bodySize) }
@@ -21,72 +36,33 @@ struct MarkdownRenderer {
         guard let storage = textView.textStorage else { return }
         let source = textView.string
         let text = source as NSString
-        let parsed = parse(source, includesSource: true)
-        let wholeText = NSRange(location: 0, length: storage.length)
         let selection = textView.selectedRange()
+        let rebuild = cachedSource?.utf8.elementsEqual(source.utf8) != true || cachedMode != sourceMode
+        if rebuild {
+            cachedSource = source
+            cachedMode = sourceMode
+            visible.removeAll()
+            spans.removeAll(keepingCapacity: true)
+            markers.removeAll(keepingCapacity: true)
+            fences.removeAll(keepingCapacity: true)
+            decorations.removeAll(keepingCapacity: true)
+            prepare(source, storage: storage, sourceMode: sourceMode)
+        } else if selection == lastSelection { return }
+        lastSelection = selection
         let editingLines = text.lineRange(for: selection)
         var state = MarkdownSelection()
         var first = true
         var revealed = IndexSet()
-        var parsedText = IndexSet()
-        var decorations: [MarkdownLayoutManager.Decoration] = []
-        var decoratedLines = Set<Int>()
-        storage.beginEditing()
-        storage.setAttributes([.font: bodyFont, .foregroundColor: NSColor.labelColor],
-                              range: wholeText)
-        for run in parsed.runs {
-            guard let position = run.markdownSourcePosition,
-                  let sourceRange = Range<String.Index>(position, in: source) else { continue }
-            let range = NSRange(sourceRange, in: source)
-            let touches = selection.length == 0
-                ? (range.location...NSMaxRange(range)).contains(selection.location)
-                : NSIntersectionRange(selection, range).length > 0
-            if touches {
-                let line = text.substring(with: text.lineRange(for: range))
-                state.include(run, first: first, task: line.range(of: #"^\s*[-+*] +\[[ xX]\]"#, options: .regularExpression) != nil)
-                first = false
-                if !(run.inlinePresentationIntent ?? []).isEmpty {
-                    revealed.insert(integersIn: range.location..<(NSMaxRange(range) + 1))
-                }
-            }
-            if sourceMode { continue }
-            parsedText.insert(integersIn: range.location..<NSMaxRange(range))
-            var styling = attributes(for: run)
-            styling.removeValue(forKey: .link)
-            storage.addAttributes(styling, range: range)
-            let components = run.presentationIntent?.components ?? []
-            if let block = components.first, case .codeBlock(let language) = block.kind {
-                let code = draftCodeRanges(in: text, range: range, parsedCode: parsed[run.range])
-                styleCode(in: storage, range: code.body, block: block.identity, language: language)
-                for fence in code.fences {
-                    if NSIntersectionRange(fence, editingLines).length > 0,
-                       !(selection.length == 0 && selection.location == NSMaxRange(fence)) {
-                        storage.setAttributes([.font: bodyFont, .foregroundColor: NSColor.secondaryLabelColor],
-                                              range: fence)
-                        continue
-                    }
-                    let compact = NSMutableParagraphStyle()
-                    compact.maximumLineHeight = 2
-                    storage.setAttributes([.font: NSFont.systemFont(ofSize: 1), .foregroundColor: NSColor.clear,
-                                           .paragraphStyle: compact], range: fence)
-                }
-            } else {
-                let line = text.lineRange(for: NSRange(location: range.location, length: 0))
-                guard NSIntersectionRange(line, editingLines).length == 0,
-                      decoratedLines.insert(line.location).inserted,
-                      let match = Self.blockMarker?.firstMatch(in: text.substring(with: line),
-                                                          range: NSRange(location: 0, length: line.length))
-                else { continue }
-                let local = match.range(at: 1)
-                let token = NSRange(location: line.location + local.location, length: local.length)
-                let marker = text.substring(with: token)
-                let isQuote = components.contains { if case .blockQuote = $0.kind { true } else { false } }
-                let isBullet = components.contains { if case .unorderedList = $0.kind { true } else { false } }
-                if (marker == ">" && isQuote) || (["-", "+", "*"].contains(marker) && isBullet) {
-                    storage.addAttribute(.foregroundColor, value: NSColor.clear, range: token)
-                    parsedText.insert(integersIn: token.location..<NSMaxRange(token))
-                    decorations.append(.init(range: token, quote: marker == ">"))
-                }
+        for span in spans {
+            let range = span.range
+            guard NSMaxRange(range) >= selection.location, range.location <= NSMaxRange(selection) else { continue }
+            let run = span.run
+            if selection.length > 0 && NSIntersectionRange(selection, range).length == 0 { continue }
+            let line = text.substring(with: text.lineRange(for: range))
+            state.include(run, first: first, task: line.range(of: #"^\s*[-+*] +\[[ xX]\]"#, options: .regularExpression) != nil)
+            first = false
+            if !(run.inlinePresentationIntent ?? []).isEmpty {
+                revealed.insert(integersIn: range.location..<(NSMaxRange(range) + 1))
             }
         }
         if let input = textView as? MarkdownInputView, let editor = input.editor {
@@ -110,28 +86,96 @@ struct MarkdownRenderer {
                 editor.selection = snapshot
             }
         }
+        let font = sourceMode ? NSFont.monospacedSystemFont(ofSize: theme.bodySize, weight: .regular) : bodyFont
+        textView.typingAttributes = [.font: font, .foregroundColor: NSColor.labelColor]
+        let layout = textView.layoutManager as? MarkdownLayoutManager
         if sourceMode {
-            let font = NSFont.monospacedSystemFont(ofSize: theme.bodySize, weight: .regular)
-            storage.addAttribute(.font, value: font, range: wholeText)
-            storage.endEditing()
-            (textView.layoutManager as? MarkdownLayoutManager)?.decorations = []
-            textView.typingAttributes = [.font: font, .foregroundColor: NSColor.labelColor]
-            textView.needsDisplay = true
+            if rebuild { layout?.decorations = [] }
             return
         }
-        // Reveal punctuation at the caret and around the selected inline run.
-        for marker in Self.markdownDelimiters?.matches(in: source, range: wholeText) ?? [] {
-            let range = marker.range
-            guard NSMaxRange(selection) < range.location || selection.location > NSMaxRange(range),
-                  !revealed.contains(range.location), !revealed.contains(NSMaxRange(range)),
-                  !parsedText.intersects(integersIn: range.location..<NSMaxRange(range)) else { continue }
-            storage.addAttributes([.font: NSFont.systemFont(ofSize: 1), .foregroundColor: NSColor.clear],
-                                  range: range)
+        func touches(_ range: NSRange) -> Bool {
+            NSMaxRange(selection) >= range.location && selection.location <= NSMaxRange(range)
+        }
+        var next = Set(markers.filter { touches($0) || revealed.contains($0.location) || revealed.contains(NSMaxRange($0)) })
+        for fence in fences where NSIntersectionRange(fence, editingLines).length > 0 { next.insert(fence) }
+        for item in decorations where touches(item.range) { next.insert(item.range) }
+        guard rebuild || next != visible else { return }
+        storage.beginEditing()
+        let changes = rebuild ? Set(markers + fences + decorations.map(\.range)) : visible.symmetricDifference(next)
+        for token in changes {
+            let isFence = fences.contains(token)
+            if next.contains(token) {
+                storage.setAttributes([.font: bodyFont, .foregroundColor: NSColor.secondaryLabelColor], range: token)
+            } else if decorations.contains(where: { $0.range == token }) {
+                storage.setAttributes([.font: bodyFont, .foregroundColor: NSColor.clear], range: token)
+            } else {
+                var hidden: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 1), .foregroundColor: NSColor.clear]
+                if isFence {
+                    let compact = NSMutableParagraphStyle()
+                    compact.maximumLineHeight = 2
+                    hidden[.paragraphStyle] = compact
+                }
+                storage.setAttributes(hidden, range: token)
+            }
+        }
+        visible = next
+        layout?.decorations = decorations.filter { !next.contains($0.range) }
+        storage.endEditing()
+    }
+
+    private func prepare(_ source: String, storage: NSTextStorage, sourceMode: Bool) {
+        let parsed = parse(source, includesSource: true)
+        let text = source as NSString
+        let wholeText = NSRange(location: 0, length: storage.length)
+        var parsedText = IndexSet()
+        var decoratedLines = Set<Int>()
+        storage.beginEditing()
+        storage.setAttributes([.font: bodyFont, .foregroundColor: NSColor.labelColor],
+                              range: wholeText)
+        for run in parsed.runs {
+            guard let position = run.markdownSourcePosition,
+                  let sourceRange = Range<String.Index>(position, in: source) else { continue }
+            let range = NSRange(sourceRange, in: source)
+            spans.append(Span(range: range, run: run))
+            if sourceMode { continue }
+            parsedText.insert(integersIn: range.location..<NSMaxRange(range))
+            var styling = attributes(for: run)
+            styling.removeValue(forKey: .link)
+            storage.addAttributes(styling, range: range)
+            let components = run.presentationIntent?.components ?? []
+            if let block = components.first, case .codeBlock(let language) = block.kind {
+                let code = draftCodeRanges(in: text, range: range, parsedCode: parsed[run.range])
+                styleCode(in: storage, range: code.body, block: block.identity, language: language)
+                fences.append(contentsOf: code.fences)
+            } else {
+                let line = text.lineRange(for: NSRange(location: range.location, length: 0))
+                guard decoratedLines.insert(line.location).inserted,
+                      let match = Self.blockMarker?.firstMatch(in: text.substring(with: line),
+                                                          range: NSRange(location: 0, length: line.length))
+                else { continue }
+                let local = match.range(at: 1)
+                let token = NSRange(location: line.location + local.location, length: local.length)
+                let marker = text.substring(with: token)
+                let isQuote = components.contains { if case .blockQuote = $0.kind { true } else { false } }
+                let isBullet = components.contains { if case .unorderedList = $0.kind { true } else { false } }
+                if (marker == ">" && isQuote) || (["-", "+", "*"].contains(marker) && isBullet) {
+                    storage.addAttribute(.foregroundColor, value: NSColor.clear, range: token)
+                    parsedText.insert(integersIn: token.location..<NSMaxRange(token))
+                    decorations.append(.init(range: token, quote: marker == ">"))
+                }
+            }
+        }
+        if sourceMode {
+            storage.addAttribute(.font, value: NSFont.monospacedSystemFont(ofSize: theme.bodySize, weight: .regular), range: wholeText)
+        } else {
+            for match in Self.markdownDelimiters?.matches(in: source, range: wholeText) ?? [] {
+                let range = match.range
+                guard !parsedText.intersects(integersIn: range.location..<NSMaxRange(range)),
+                      !fences.contains(where: { NSIntersectionRange($0, range).length > 0 }) else { continue }
+                markers.append(range)
+            }
         }
         storage.endEditing()
-        (textView.layoutManager as? MarkdownLayoutManager)?.decorations = decorations
-        textView.needsDisplay = true
-        textView.typingAttributes = [.font: bodyFont, .foregroundColor: NSColor.labelColor]
     }
 
     func render(_ markdown: String) -> NSAttributedString {

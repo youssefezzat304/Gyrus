@@ -46,7 +46,12 @@ struct HistoryEngine<Payload> {
         return entries[cursor..<position].map { ($0, false) }
     }
 
-    mutating func commit(_ entry: HistoryEntry<Payload>) {
+    mutating func commit(_ entry: HistoryEntry<Payload>, replacingLast: Bool = false) {
+        if replacingLast {
+            precondition(!hasFuture && canUndo)
+            retainedBytes -= entries.removeLast().retainedBytes
+            cursor -= 1
+        }
         retainedBytes -= futureBytes
         retainedBytes += entry.retainedBytes
         invalidTransactions.subtract(entries.dropFirst(cursor).map(\.id))

@@ -4,6 +4,31 @@ final class MarkdownInputView: NSTextView {
     weak var editor: MarkdownEditorController?
     var openReference: ((URL) -> Bool)?
 
+    private var pendingFocus: (() -> Void)?
+
+    func focusWhenAttached(selection: NSRange?) {
+        pendingFocus = { [weak self] in
+            guard let self, isEditable, let window else { return }
+            window.makeFirstResponder(self)
+            if let selection, NSMaxRange(selection) <= string.utf16.count {
+                setSelectedRange(selection)
+                scrollRangeToVisible(selection)
+            }
+        }
+        if window != nil { requestFocus() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { requestFocus() }
+    }
+
+    private func requestFocus() {
+        guard let pendingFocus else { return }
+        self.pendingFocus = nil
+        DispatchQueue.main.async { pendingFocus() }
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard isEditable, window?.firstResponder === self, let editor,
               let key = event.charactersIgnoringModifiers?.lowercased() else { return super.performKeyEquivalent(with: event) }

@@ -326,7 +326,7 @@ struct WorkspaceView: View {
                                            saveAfterComment()
                                        },
                                        close: finishComment, canEdit: tab.canEditCommentDraft,
-                                       writingFile: tab.writingFile,
+                                       writingFile: tab.writingFile, saveStatus: commentSaveStatus,
                                        deleteNote: { annotation in
                                            guard case .note(let current) = runtime.comment?.content, current === annotation,
                                                  tab.deleteComment(annotation) else { return }
@@ -511,9 +511,9 @@ struct WorkspaceView: View {
     private func closeDrawingTextEditor() { runtime.drawing.cancelTextEdit() }
 
     private var pageReference: MarkdownReference? {
-        guard tab.capabilities.paginated else { return nil }
+        guard tab.capabilities.paginated, pageCount > 0 else { return nil }
         let page = tab.readingState.page
-        return MarkdownReference(title: "Page Reference (Page \(page))", source: "[Page \(page)](gyrus://page/\(page))") { url in
+        return MarkdownReference(current: page, count: pageCount, source: { "[Page \($0)](gyrus://page/\($0))" }) { url in
             guard url.scheme == "gyrus", url.host == "page", let number = Int(url.lastPathComponent),
                   number > 0, number <= pageCount else { return false }
             runtime.pageJump = PDFPageJump(target: .page(number))
@@ -545,6 +545,13 @@ struct WorkspaceView: View {
         runtime.pageJump = PDFPageJump(target: .comment(marker.page, marker.bounds))
         openComment(.note(marker.annotation, page: marker.page, bounds: marker.bounds))
         runtime.emphasizedComment = marker
+    }
+
+    private var commentSaveStatus: String {
+        if runtime.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Empty" }
+        if tab.writingFile { return "Saving…" }
+        if tab.hasUnsubmittedComment { return runtime.commentAutosave == nil ? "Unsaved" : "Saving…" }
+        return tab.hasCommittedChanges ? "Unsaved" : "Saved"
     }
 
     private var commentTextBinding: Binding<String> {
@@ -581,7 +588,7 @@ struct WorkspaceView: View {
     private func commitCommentEdit(closeAfter: Bool) {
         if case .note(let annotation) = runtime.comment?.content, tab.hasUnsubmittedComment,
            !runtime.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard tab.updateComment(annotation, text: runtime.commentDraft) else { return }
+            guard tab.updateComment(annotation, text: runtime.commentDraft, session: runtime.comment?.id) else { return }
             saveAfterComment()
         }
         if closeAfter { closeComment() }

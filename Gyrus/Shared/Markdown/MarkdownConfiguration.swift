@@ -18,7 +18,8 @@ struct MarkdownConfiguration {
 }
 
 struct MarkdownReference {
-    let title: String
-    let source: String
+    let current: Int
+    let count: Int
+    let source: (Int) -> String
     let open: (URL) -> Bool
 }

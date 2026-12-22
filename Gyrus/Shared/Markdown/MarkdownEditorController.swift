@@ -9,6 +9,13 @@ struct MarkdownSelection: Equatable {
     var active = Set<MarkdownCommand>()
     var mixed = Set<MarkdownCommand>()
     var heading = 0
+    var inCode: Bool { active.contains(.codeBlock) || mixed.contains(.codeBlock) }
+    var paragraph: String {
+        let blocks: [(MarkdownCommand, String)] = [(.codeBlock, "Code"), (.tasks, "Tasks"), (.numberedList, "1."), (.bullets, "List"), (.quote, "Quote")]
+        if heading < 0 || blocks.contains(where: { mixed.contains($0.0) }) { return "—" }
+        if heading > 0 { return "H\(heading)" }
+        return blocks.first(where: { active.contains($0.0) })?.1 ?? "Text"
+    }
 
     mutating func include(_ run: AttributedString.Runs.Run, first: Bool, task: Bool) {
         var formats = Set<MarkdownCommand>()
@@ -68,13 +75,25 @@ struct MarkdownLink: Identifiable {
 @Observable final class MarkdownEditorController {
     @ObservationIgnored weak var textView: NSTextView?
     var selection = MarkdownSelection()
-    var mode: MarkdownMode = .live
+    var mode: MarkdownMode = .live {
+        willSet {
+            if newValue == .reading, let textView { savedSelection = textView.selectedRange() }
+        }
+    }
     var link: MarkdownLink?
+    var insertion: MarkdownInsertion?
+    @ObservationIgnored var savedSelection: NSRange?
+
 
     func apply(_ command: MarkdownCommand) {
-        guard let view = textView, view.isEditable else { return }
+        guard let view = textView, view.isEditable, !selection.inCode else { return }
         if view.hasMarkedText() { view.unmarkText() }
         let range = view.selectedRange()
+        if command == .codeBlock {
+            insertion = .code
+            return
+        }
+        if selection.active.contains(command), unwrap(command, selection: range, in: view.string as NSString) { return }
         if command == .link {
             let source = view.string as NSString
             let clipboard = NSPasteboard.general.string(forType: .string) ?? ""
@@ -104,9 +123,73 @@ struct MarkdownLink: Identifiable {
         replace(range, with: prefix + value + (block ? "\n\n" : ""))
     }
 
-    func heading(_ level: Int) {
+    func insertCode(language: String) {
+        guard let view = textView, let edit = MarkdownCommand.codeBlock.edit(view.string, selection: view.selectedRange()) else { return }
+        let source = edit.replacement as NSString
+        let newline = edit.selection.location - edit.range.location - 1
+        replace(edit.range, with: source.replacingCharacters(in: NSRange(location: newline, length: 0), with: language),
+                selection: NSRange(location: edit.selection.location + language.utf16.count, length: edit.selection.length))
+    }
+
+    private func unwrap(_ command: MarkdownCommand, selection: NSRange, in text: NSString) -> Bool {
+        let candidates: [String]
+        switch command {
+        case .bold: candidates = ["**", "__"]
+        case .italic: candidates = ["*", "_"]
+        case .inlineCode: candidates = ["`"]
+        case .strikethrough: candidates = ["~~"]
+        default: return false
+        }
+        let line = text.lineRange(for: selection)
+        for marker in candidates {
+            let left = text.range(of: marker, options: .backwards, range: NSRange(location: line.location, length: selection.location - line.location))
+            let right = text.range(of: marker, range: NSRange(location: NSMaxRange(selection), length: NSMaxRange(line) - NSMaxRange(selection)))
+            guard left.location != NSNotFound, right.location != NSNotFound else { continue }
+            let inner = NSRange(location: NSMaxRange(left), length: right.location - NSMaxRange(left))
+            replace(NSUnionRange(left, right), with: text.substring(with: inner),
+                    selection: NSRange(location: selection.location - left.length, length: selection.length))
+            return true
+        }
+        return false
+    }
+
+    func clearFormatting() {
+        guard !selection.inCode, let view = textView else { return }
+        let range = view.selectedRange()
+        let text = view.string as NSString
+        if range.length > 0, text.lineRange(for: range) != range,
+           !text.substring(with: range).contains("\n") {
+            if let link = MarkdownLink.at(range, in: text) {
+                replace(link.range, with: link.label)
+                return
+            }
+            var expanded = range
+            for marker in ["**", "__", "~~", "*", "_", "`"] {
+                let length = marker.utf16.count
+                guard expanded.location >= length, NSMaxRange(expanded) + length <= text.length,
+                      text.substring(with: NSRange(location: expanded.location - length, length: length)) == marker,
+                      text.substring(with: NSRange(location: NSMaxRange(expanded), length: length)) == marker else { continue }
+                expanded = NSRange(location: expanded.location - length, length: expanded.length + length * 2)
+            }
+            let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+            if let parsed = try? AttributedString(markdown: text.substring(with: expanded), options: options) {
+                let plain = String(parsed.characters)
+                replace(expanded, with: plain, selection: NSRange(location: expanded.location, length: plain.utf16.count))
+            }
+            return
+        }
         transformLines { line in
-            let body = line.replacingOccurrences(of: #"^#{1,6}(?:[ \t]+|$)"#, with: "", options: .regularExpression)
+            let body = line.replacingOccurrences(of: #"^([ \t]*)(?:(?:#{1,6}|>|[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)+"#, with: "$1", options: .regularExpression)
+            let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+            guard let parsed = try? AttributedString(markdown: body, options: options) else { return body }
+            return String(parsed.characters)
+        }
+    }
+
+    func heading(_ level: Int) {
+        guard !selection.inCode else { return }
+        transformLines { line in
+            let body = line.replacingOccurrences(of: #"^(?:#{1,6}|>|[-+*]|\d+[.)])(?:[ \t]+(?:\[[ xX]\][ \t]+)?|$)"#, with: "", options: .regularExpression)
             return level == 0 ? body : String(repeating: "#", count: level) + " " + body
         }
     }

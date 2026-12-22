@@ -272,7 +272,9 @@ final class OpenedDocument: Identifiable {
         return added.first?.annotation
     }
 
-    func updateComment(_ annotation: PDFAnnotation, text: String) -> Bool {
+    @ObservationIgnored private var lastCommentEdit: (session: UUID, revision: UUID)?
+
+    func updateComment(_ annotation: PDFAnnotation, text: String, session: UUID? = nil) -> Bool {
         guard canAnnotate, annotation.page?.document === document,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let before = PDFMarkup.commentText(in: annotation) ?? annotation.contents,
@@ -288,7 +290,22 @@ final class OpenedDocument: Identifiable {
             changes.append(.init(page: adapter.pageID(page), annotation: adapter.annotationID(target), field: field, before: before, after: text))
             pages.append(document.index(for: page) + 1)
         }
-        return perform(PDFTransaction(comments: changes), title: "Edit Comment", pages: pages)
+        let transaction = PDFTransaction(comments: changes)
+        var combined: PDFTransaction?
+        if let session, lastCommentEdit?.session == session, lastCommentEdit?.revision == currentRevisionID,
+           !history.hasFuture, history.canUndo, let previous = history.entries.last,
+           Date().timeIntervalSince(previous.timestamp) < 15,
+           previous.payload.comments.count == changes.count {
+            let pairs = zip(previous.payload.comments, changes)
+            if pairs.allSatisfy({ $0.annotation == $1.annotation && $0.page == $1.page && $0.after == $1.before }) {
+                combined = PDFTransaction(comments: pairs.map { old, new in
+                    .init(page: old.page, annotation: old.annotation, field: old.field, before: old.before, after: new.after)
+                })
+            }
+        }
+        guard perform(transaction, title: "Edit Comment", pages: pages, combined: combined) else { return false }
+        lastCommentEdit = session.map { ($0, currentRevisionID) }
+        return true
     }
 
     func deleteComment(_ annotation: PDFAnnotation) -> Bool {
@@ -474,6 +491,7 @@ final class OpenedDocument: Identifiable {
         let transition = path
         do {
             try transactionEngine.execute(transition.map { ($0.entry, $0.reverse) }, on: document)
+            lastCommentEdit = nil
             history.finishRestoration(to: position)
             publishChanges(transition.map(\.entry.payload))
         } catch {
@@ -763,7 +781,7 @@ final class OpenedDocument: Identifiable {
     }
 
     @discardableResult
-    private func perform(_ transaction: PDFTransaction, title: String, pages: [Int], supplied: [UUID: PDFAnnotation] = [:]) -> Bool {
+    private func perform(_ transaction: PDFTransaction, title: String, pages: [Int], combined: PDFTransaction? = nil, supplied: [UUID: PDFAnnotation] = [:]) -> Bool {
         guard canModify, !transaction.isEmpty else { return false }
         operationInProgress = true
         defer { operationInProgress = false; transactionEngine.adapter.prune() }
@@ -774,7 +792,13 @@ final class OpenedDocument: Identifiable {
         do {
             try transactionEngine.execute([(entry, false)], on: document, supplied: supplied)
             for tab in clearing { tab.clearForAdmission() }
-            history.commit(entry)
+            // Execute only the latest delta. Undo needs the start of the entire typing session.
+            if let combined, !clearing.contains(where: { $0 === self }) {
+                history.commit(HistoryEntry(title: title, pages: entry.pages, payload: combined,
+                                            retainedBytes: combined.retainedBytes), replacingLast: true)
+            } else {
+                history.commit(entry)
+            }
             DocumentSessions.shared.sampleProcessMemory()
             publishChanges([transaction])
             return true

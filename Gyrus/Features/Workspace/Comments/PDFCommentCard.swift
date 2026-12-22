@@ -61,6 +61,7 @@ struct PDFCommentCard: View {
     let close: () -> Void
     let canEdit: Bool
     let writingFile: Bool
+    let saveStatus: String
     let deleteNote: (PDFAnnotation) -> Void
     let onFrameChange: (CGRect) -> Void
 
@@ -113,8 +114,13 @@ struct PDFCommentCard: View {
             .padding(.leading, 12)
             .padding(.trailing, 22)
 
-            HStack {
-                Spacer()
+            HStack(spacing: 5) {
+                if case .note = comment.content, beganEditing || writingFile {
+                    Text(saveStatus)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .help(saveStatus == "Empty" ? "Closing keeps the last saved text. Use Delete to remove this comment." : saveStatus)
+                }
+                Spacer(minLength: 0)
                 switch comment.content {
                 case .draft(let selection):
                     Button("Cancel", role: .cancel, action: close)
