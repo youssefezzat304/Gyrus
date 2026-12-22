@@ -14,6 +14,7 @@ struct PDFPageJump {
 }
 
 struct PDFCanvas: NSViewRepresentable {
+    @AppStorage(SettingsKey.commentBubbles) private var showsCommentBubbles = true
     let document: PDFDocument
     let drawingTab: OpenedDocument
     let drawingSession: PDFDrawingSession
@@ -80,6 +81,7 @@ struct PDFCanvas: NSViewRepresentable {
         view.onViewportChange = onViewportChange
         view.onSelectionChange = onSelectionChange
         view.onSelectionMenuAnchorChange = onSelectionMenuAnchorChange
+        view.showsCommentBubbles = showsCommentBubbles && isActive
         view.commentsMode = commentsMode
         view.toggleComments = toggleComments
         view.onCommentIndex = onCommentIndex
@@ -197,6 +199,12 @@ struct PDFCanvas: NSViewRepresentable {
         var toggleComments: (() -> Void)?
         var onCommentIndex: (([CommentMarker]) -> Void)?
         private var emphasizedComment: CommentMarker?
+        var showsCommentBubbles = false
+        private var markersByPage: [ObjectIdentifier: [CommentMarker]] = [:]
+        private final class CommentBubble: NSButton {
+            var marker: CommentMarker?
+        }
+        private var bubbles: [String: CommentBubble] = [:]
         private var indexedDocument: PDFDocument?
         private var indexedRevision: Int?
         private var commentIndexUpdateScheduled = false
@@ -345,6 +353,7 @@ struct PDFCanvas: NSViewRepresentable {
             searchHighlight.frame = bounds
             searchHighlight.needsDisplay = true
             if drawingOverlay.superview != nil { drawingOverlay.viewDidScrollOrLayout() }
+            positionCommentBubbles()
             updateCommentPosition()
         }
 
@@ -392,7 +401,9 @@ struct PDFCanvas: NSViewRepresentable {
         }
 
         @objc private func openHighlightedComment(_ click: NSClickGestureRecognizer) {
-            openTextComment(at: click.location(in: self))
+            let point = click.location(in: self)
+            guard !bubbles.values.contains(where: { $0.frame.contains(point) }) else { return }
+            openTextComment(at: point)
         }
 
         @discardableResult
@@ -445,18 +456,82 @@ struct PDFCanvas: NSViewRepresentable {
         @objc private func toggleCommentMenu() { toggleComments?() }
 
         func refreshCommentIndex() {
-            guard commentsMode, !commentIndexUpdateScheduled else { return }
+            positionCommentBubbles()
+            guard commentsMode || showsCommentBubbles, !commentIndexUpdateScheduled,
+                  indexedDocument !== document || indexedRevision != annotationRevision else { return }
             commentIndexUpdateScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.commentIndexUpdateScheduled = false
-                guard self.commentsMode, let document = self.document else { return }
+                guard self.commentsMode || self.showsCommentBubbles, let document = self.document else { return }
                 if self.indexedDocument !== document || self.indexedRevision != self.annotationRevision {
                     self.indexedDocument = document
                     self.indexedRevision = self.annotationRevision
-                    self.onCommentIndex?(CommentMarker.index(document))
+                    let markers = CommentMarker.index(document)
+                    self.markersByPage = Dictionary(grouping: markers) { ObjectIdentifier($0.page) }
+                    self.onCommentIndex?(markers)
+                    self.positionCommentBubbles()
                 }
             }
+        }
+
+        private func positionCommentBubbles() {
+            var remaining = Set(bubbles.keys)
+            defer {
+                for id in remaining { bubbles.removeValue(forKey: id)?.removeFromSuperview() }
+            }
+            guard showsCommentBubbles, indexedDocument === document, indexedRevision == annotationRevision,
+                  !markersByPage.isEmpty else { return }
+
+            var occupied: [CGRect] = []
+            for page in visiblePages {
+                for marker in markersByPage[ObjectIdentifier(page)] ?? [] {
+                    guard let last = marker.textBounds.last else { continue }
+                    let line = convert(last, from: page)
+                    guard bounds.intersects(line) else { continue }
+                    let button = bubbles[marker.id] ?? makeCommentBubble()
+                    if button.marker?.number != marker.number {
+                        button.attributedTitle = NSAttributedString(string: String(marker.number), attributes: [
+                            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                            .foregroundColor: NSColor.white
+                        ])
+                        button.setAccessibilityLabel("Open comment \(marker.number)")
+                    }
+                    button.marker = marker
+                    let width = max(22, ceil(button.attributedTitle.size().width) + 10)
+                    var frame = CGRect(x: line.maxX + 3, y: line.midY - 11, width: width, height: 22)
+                    if frame.maxX > bounds.maxX { frame.origin.x = max(bounds.minX, line.minX - width - 3) }
+                    frame.origin.y = max(bounds.minY, min(frame.minY, bounds.maxY - frame.height))
+                    while occupied.contains(where: { $0.intersects(frame) }) {
+                        frame.origin.y += isFlipped ? 24 : -24
+                    }
+                    occupied.append(frame)
+                    if button.frame != frame { button.frame = frame }
+                    if button.superview == nil { addSubview(button, positioned: .above, relativeTo: nil) }
+                    bubbles[marker.id] = button
+                    remaining.remove(marker.id)
+                }
+            }
+        }
+
+        private func makeCommentBubble() -> CommentBubble {
+            let button = CommentBubble(frame: .zero)
+            button.target = self
+            button.action = #selector(openBubble(_:))
+            button.isBordered = false
+            button.wantsLayer = true
+            button.layer?.backgroundColor = NSColor(srgbRed: 0.44, green: 0.71, blue: 1, alpha: 1).cgColor
+            button.layer?.cornerRadius = 11
+            button.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+            button.layer?.borderColor = NSColor.white.cgColor
+            button.layer?.borderWidth = 0.8
+            return button
+        }
+
+        @objc private func openBubble(_ sender: NSButton) {
+            guard let marker = (sender as? CommentBubble)?.marker else { return }
+            clearSelection()
+            onCommentOpen?(.note(marker.annotation, page: marker.page, bounds: marker.bounds))
         }
 
         func updateCommentPosition() {
@@ -590,6 +665,7 @@ struct PDFCanvas: NSViewRepresentable {
         @objc private func visiblePagesDidChange() {
             refreshHighlightColors(redrawAnnotations: false)
             if drawingOverlay.superview != nil { drawingOverlay.viewDidScrollOrLayout() }
+            positionCommentBubbles()
             updateCommentPosition()
         }
 
@@ -707,6 +783,7 @@ struct PDFCanvas: NSViewRepresentable {
             hideSelectionMenu()
             searchHighlight.needsDisplay = true
             if drawingOverlay.superview != nil { drawingOverlay.viewDidScrollOrLayout() }
+            positionCommentBubbles()
             updateCommentPosition()
             scheduleViewportUpdate()
         }

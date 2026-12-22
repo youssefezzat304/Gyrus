@@ -27,6 +27,7 @@ enum SettingsKey {
     static let continuousScrolling = "defaultPDFContinuousScrolling"
     static let sideBySide = "defaultPDFSideBySide"
     static let autoRefreshPDFs = "autoRefreshPDFs"
+    static let commentBubbles = "showPDFCommentBubbles"
     static let textSelectionMenu = "showPDFTextSelectionMenu"
     static let textSelectionToolbar = "showPDFTextSelectionToolbar"
 }
@@ -62,6 +63,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.continuousScrolling) private var continuousScrolling = true
     @AppStorage(SettingsKey.sideBySide) private var sideBySide = false
     @AppStorage(SettingsKey.autoRefreshPDFs) private var autoRefreshPDFs = true
+    @AppStorage(SettingsKey.commentBubbles) private var showsCommentBubbles = true
     @AppStorage(SettingsKey.textSelectionMenu) private var showsTextSelectionMenu = true
     @AppStorage(SettingsKey.textSelectionToolbar) private var showsTextSelectionToolbar = true
 
@@ -146,6 +148,8 @@ struct SettingsView: View {
                     toggle("Pages side by side", isOn: $sideBySide)
                     WorkspaceDivider()
                     toggle("Automatically refresh changed PDFs", isOn: $autoRefreshPDFs)
+                    WorkspaceDivider()
+                    toggle("Show numbered comment bubbles", isOn: $showsCommentBubbles)
                 }
 
                 VStack(alignment: .leading, spacing: 14) {
