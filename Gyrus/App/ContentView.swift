@@ -271,6 +271,7 @@ struct ContentView: View {
                       recentFolders: recentFolders, recordFolderVisit: recordFolderVisit,
                       openFile: { openDocument(.success($0)) },
                       openBrowserFile: { url, asPreview in openDocument(.success(url), asPreview: asPreview && previewFiles) },
+                      saveAfterComment: { save(tab) },
                       runtime: tab.workspace, sidebars: sidebars, overlayRegions: overlayRegions,
                       paneContent: content, canvasOnly: canvasOnly, openSplit: { splitPicker = true },
                       closeSplit: isSplitVisible ? { selectTab(tab); splitIDs = [] } : nil,

@@ -12,6 +12,7 @@ struct WorkspaceView: View {
     let recordFolderVisit: (URL) -> Void
     let openFile: (URL) -> Void
     let openBrowserFile: (URL, Bool) -> Void
+    let saveAfterComment: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(SettingsKey.textSelectionMenu) private var showsTextSelectionMenu = true
@@ -322,6 +323,7 @@ struct WorkspaceView: View {
                                            runtime.commentDraft = contents
                                            runtime.comment = PDFComment(anchor: comment.anchor, content: .note(annotation))
                                            dismissTextSelection()
+                                           saveAfterComment()
                                        },
                                        close: closeComment, canEdit: tab.canAnnotate,
                                        updateNote: updateOpenComment,
