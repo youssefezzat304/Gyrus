@@ -7,7 +7,11 @@ struct MarkdownEditor: View {
     var configuration = MarkdownConfiguration()
 
     var body: some View {
-        MarkdownTextView(mode: .editable($text, controller), configuration: configuration)
+        if controller?.mode == .reading {
+            MarkdownView(content: text, configuration: configuration)
+        } else {
+            MarkdownTextView(mode: .editable($text, controller, controller?.mode == .source), configuration: configuration)
+        }
     }
 }
 
@@ -22,7 +26,7 @@ struct MarkdownView: View {
 
 private struct MarkdownTextView: NSViewRepresentable {
     enum Mode {
-        case editable(Binding<String>, MarkdownEditorController?)
+        case editable(Binding<String>, MarkdownEditorController?, Bool)
         case readOnly(String)
     }
 
@@ -32,7 +36,7 @@ private struct MarkdownTextView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSTextView.scrollableTextView()
+        let scroll = MarkdownInputView.scrollableTextView()
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.scrollerStyle = .overlay
@@ -55,10 +59,16 @@ private struct MarkdownTextView: NSViewRepresentable {
             coordinator.renderer = MarkdownRenderer(theme: configuration.theme)
             (textView.layoutManager as? MarkdownLayoutManager)?.theme = configuration.theme
         }
+        coordinator.renderer.allowsReferences = configuration.reference != nil
+        (textView as? MarkdownInputView)?.openReference = configuration.reference?.open
         textView.setAccessibilityLabel(configuration.accessibilityLabel)
         textView.textContainerInset = configuration.textInset
         switch mode {
-        case .editable(let draft, let controller):
+        case .editable(let draft, let controller, let sourceMode):
+            let changed = coordinator.sourceMode != sourceMode
+            coordinator.sourceMode = sourceMode
+            (textView as? MarkdownInputView)?.editor = controller ?? coordinator.localEditor
+            let controller = controller ?? coordinator.localEditor
             let firstEdit = coordinator.draft == nil
             coordinator.draft = draft
             coordinator.renderedMarkdown = nil
@@ -66,11 +76,11 @@ private struct MarkdownTextView: NSViewRepresentable {
                 coordinator.detach()
                 coordinator.controller = controller
             }
-            controller?.textView = textView
+            controller.textView = textView
             textView.isEditable = true
-            if textView.string != draft.wrappedValue || themeChanged || firstEdit {
+            if textView.string != draft.wrappedValue || themeChanged || firstEdit || changed {
                 if textView.string != draft.wrappedValue { textView.string = draft.wrappedValue }
-                coordinator.renderer.styleDraft(in: textView)
+                coordinator.renderer.styleDraft(in: textView, sourceMode: sourceMode)
             }
             if configuration.autofocus && firstEdit {
                 DispatchQueue.main.async { [weak textView] in
@@ -94,6 +104,15 @@ private struct MarkdownTextView: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
+        let localEditor = MarkdownEditorController()
+        var sourceMode = false
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            guard let url = link as? URL, url.scheme == "gyrus" else { return false }
+            _ = (textView as? MarkdownInputView)?.openReference?(url)
+            return true
+        }
+
         var draft: Binding<String>?
         var renderedMarkdown: String?
         var renderer = MarkdownRenderer(theme: .standard)
@@ -120,7 +139,7 @@ private struct MarkdownTextView: NSViewRepresentable {
             guard !isStyling, !textView.hasMarkedText() else { return }
             isStyling = true
             defer { isStyling = false }
-            renderer.styleDraft(in: textView)
+            renderer.styleDraft(in: textView, sourceMode: sourceMode)
         }
     }
 }

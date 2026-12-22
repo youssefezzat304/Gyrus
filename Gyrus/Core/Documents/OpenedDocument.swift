@@ -55,7 +55,12 @@ final class OpenedDocument: Identifiable {
 
     var filename: String { imagePayload?.metadata.filename ?? recentFile.filename }
     var canEdit: Bool { canModify && document.allowsDocumentChanges && !document.isEncrypted }
-    var canAnnotate: Bool { canModify && document.allowsCommenting && !document.isEncrypted }
+    private(set) var writingFile = false
+    private var allowsComments: Bool { document.allowsCommenting && !document.isEncrypted }
+    var canAnnotate: Bool { canModify && allowsComments }
+    var canEditCommentDraft: Bool {
+        allowsComments && !integrityBlocked && pendingSave == nil && (!operationInProgress || writingFile)
+    }
     var hasCommittedChanges: Bool { currentRevisionID != savedRevisionID }
     var hasChanges: Bool { hasCommittedChanges || hasMeaningfulDrawingDraft || hasUnsubmittedComment }
     var canUndo: Bool { canModify && history.canUndo }
@@ -594,6 +599,8 @@ final class OpenedDocument: Identifiable {
         guard DocumentSessions.shared.reserve(request.destination, for: id) else { throw TransactionFailure.busy }
         operationInProgress = true
         defer { operationInProgress = false; DocumentSessions.shared.release(request.destination, for: id) }
+        writingFile = true
+        defer { writingFile = false }
         try finishSave(await SaveService.writeAsync(request), request: request)
     }
 

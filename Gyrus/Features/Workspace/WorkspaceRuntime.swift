@@ -13,6 +13,7 @@ final class WorkspaceRuntime {
     var comment: PDFComment?
     var commentPosition: CGRect?
     var commentDraft = ""
+    @ObservationIgnored var commentAutosave: Task<Void, Never>?
     var drawing = PDFDrawingSession()
     var folderNavigation = FolderNavigation()
     var search = DocumentSearch()

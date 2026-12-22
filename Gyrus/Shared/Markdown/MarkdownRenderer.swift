@@ -6,6 +6,7 @@ private extension NSAttributedString.Key {
 
 struct MarkdownRenderer {
     let theme: MarkdownTheme
+    var allowsReferences = false
     private var bodyFont: NSFont { .systemFont(ofSize: theme.bodySize) }
     private static let markdownDelimiters = try? NSRegularExpression(pattern: "[#*_~`>]+")
     private static let blockMarker = try? NSRegularExpression(pattern: #"^[ \t]*(>|[-+*]|\d+[.)])(?=[ \t])"#)
@@ -16,7 +17,7 @@ struct MarkdownRenderer {
         return (try? AttributedString(markdown: markdown, options: options)) ?? AttributedString(markdown)
     }
 
-    func styleDraft(in textView: NSTextView) {
+    func styleDraft(in textView: NSTextView, sourceMode: Bool = false) {
         guard let storage = textView.textStorage else { return }
         let source = textView.string
         let text = source as NSString
@@ -24,6 +25,9 @@ struct MarkdownRenderer {
         let wholeText = NSRange(location: 0, length: storage.length)
         let selection = textView.selectedRange()
         let editingLines = text.lineRange(for: selection)
+        var state = MarkdownSelection()
+        var first = true
+        var revealed = IndexSet()
         var parsedText = IndexSet()
         var decorations: [MarkdownLayoutManager.Decoration] = []
         var decoratedLines = Set<Int>()
@@ -34,6 +38,18 @@ struct MarkdownRenderer {
             guard let position = run.markdownSourcePosition,
                   let sourceRange = Range<String.Index>(position, in: source) else { continue }
             let range = NSRange(sourceRange, in: source)
+            let touches = selection.length == 0
+                ? (range.location...NSMaxRange(range)).contains(selection.location)
+                : NSIntersectionRange(selection, range).length > 0
+            if touches {
+                let line = text.substring(with: text.lineRange(for: range))
+                state.include(run, first: first, task: line.range(of: #"^\s*[-+*] +\[[ xX]\]"#, options: .regularExpression) != nil)
+                first = false
+                if !(run.inlinePresentationIntent ?? []).isEmpty {
+                    revealed.insert(integersIn: range.location..<(NSMaxRange(range) + 1))
+                }
+            }
+            if sourceMode { continue }
             parsedText.insert(integersIn: range.location..<NSMaxRange(range))
             var styling = attributes(for: run)
             styling.removeValue(forKey: .link)
@@ -73,10 +89,41 @@ struct MarkdownRenderer {
                 }
             }
         }
-        // Keep delimiters visible in the lines being edited so their Markdown can be changed.
+        if let input = textView as? MarkdownInputView, let editor = input.editor {
+            if MarkdownLink.at(selection, in: text) != nil { state.active.insert(.link) }
+            // Empty items and marker positions can have no parsed text run.
+            if first && selection.length == 0 {
+                let line = text.substring(with: editingLines).drop(while: { $0 == " " || $0 == "\t" })
+                let hashes = line.prefix(while: { $0 == "#" }).count
+                if (1...6).contains(hashes), line.dropFirst(hashes).first?.isWhitespace != false {
+                    state.heading = hashes
+                } else if line.hasPrefix("- [ ] ") || line.lowercased().hasPrefix("- [x] ") {
+                    state.active.insert(.tasks)
+                } else if let match = Self.blockMarker?.firstMatch(in: String(line), range: NSRange(location: 0, length: line.utf16.count)) {
+                    let token = (String(line) as NSString).substring(with: match.range(at: 1))
+                    state.active.insert(token == ">" ? .quote : token.count == 1 ? .bullets : .numberedList)
+                }
+            }
+            let snapshot = state
+            DispatchQueue.main.async { [weak editor, weak input] in
+                guard let editor, editor.textView === input, editor.selection != snapshot else { return }
+                editor.selection = snapshot
+            }
+        }
+        if sourceMode {
+            let font = NSFont.monospacedSystemFont(ofSize: theme.bodySize, weight: .regular)
+            storage.addAttribute(.font, value: font, range: wholeText)
+            storage.endEditing()
+            (textView.layoutManager as? MarkdownLayoutManager)?.decorations = []
+            textView.typingAttributes = [.font: font, .foregroundColor: NSColor.labelColor]
+            textView.needsDisplay = true
+            return
+        }
+        // Reveal punctuation at the caret and around the selected inline run.
         for marker in Self.markdownDelimiters?.matches(in: source, range: wholeText) ?? [] {
             let range = marker.range
-            guard NSIntersectionRange(range, editingLines).length == 0,
+            guard NSMaxRange(selection) < range.location || selection.location > NSMaxRange(range),
+                  !revealed.contains(range.location), !revealed.contains(NSMaxRange(range)),
                   !parsedText.intersects(integersIn: range.location..<NSMaxRange(range)) else { continue }
             storage.addAttributes([.font: NSFont.systemFont(ofSize: 1), .foregroundColor: NSColor.clear],
                                   range: range)
@@ -200,7 +247,7 @@ struct MarkdownRenderer {
         if inline.contains(.code) && !codeBlock {
             result[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.10)
         }
-        if let link = run.link, ["http", "https", "mailto"].contains(link.scheme?.lowercased() ?? "") {
+        if let link = run.link, MarkdownLink.webURL(link.absoluteString) != nil || (allowsReferences && link.scheme == "gyrus" && link.host == "page") {
             result[.link] = link
         }
         return result

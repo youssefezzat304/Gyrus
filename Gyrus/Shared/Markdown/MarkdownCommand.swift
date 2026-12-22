@@ -3,7 +3,7 @@ import AppKit
 /// Formatting commands edit the Markdown source in the native text editor, so their changes
 /// participate in text undo and remain part of the editable source.
 enum MarkdownCommand: String, CaseIterable, Identifiable {
-    case bold, italic, strikethrough, heading, bullets, numberedList, quote, inlineCode, codeBlock, link
+    case bold, italic, strikethrough, heading, tasks, bullets, numberedList, quote, inlineCode, codeBlock, link
 
     var id: Self { self }
 
@@ -13,6 +13,7 @@ enum MarkdownCommand: String, CaseIterable, Identifiable {
         case .italic: "Italic"
         case .strikethrough: "Strikethrough"
         case .heading: "Heading"
+        case .tasks: "Task List"
         case .bullets: "Bulleted List"
         case .numberedList: "Numbered List"
         case .quote: "Block Quote"
@@ -28,6 +29,7 @@ enum MarkdownCommand: String, CaseIterable, Identifiable {
         case .italic: "italic"
         case .strikethrough: "strikethrough"
         case .heading: "textformat.size"
+        case .tasks: "checklist"
         case .bullets: "list.bullet"
         case .numberedList: "list.number"
         case .quote: "text.quote"
@@ -51,7 +53,7 @@ enum MarkdownCommand: String, CaseIterable, Identifiable {
         case .italic: return wrap("*", in: text, selection: selection)
         case .strikethrough: return wrap("~~", in: text, selection: selection)
         case .inlineCode: return wrap("`", in: text, selection: selection)
-        case .heading, .bullets, .numberedList, .quote:
+        case .heading, .tasks, .bullets, .numberedList, .quote:
             return formatLines(in: text, selection: selection)
         case .codeBlock:
             let selected = text.substring(with: selection)
@@ -110,6 +112,7 @@ enum MarkdownCommand: String, CaseIterable, Identifiable {
     private var lineMarker: String {
         switch self {
         case .heading: #"^#{1,6}[ \t]+"#
+        case .tasks: #"^[-+*] +\[[ xX]\] +"#
         case .bullets: #"^[-+*][ \t]+"#
         case .numberedList: #"^\d+[.)][ \t]+"#
         case .quote: #"^>[ \t]?"#
@@ -120,6 +123,7 @@ enum MarkdownCommand: String, CaseIterable, Identifiable {
     private func linePrefix(_ ordinal: Int) -> String {
         switch self {
         case .heading: "## "
+        case .tasks: "- [ ] "
         case .bullets: "- "
         case .numberedList: "\(ordinal). "
         case .quote: "> "
@@ -147,7 +151,7 @@ enum MarkdownCommand: String, CaseIterable, Identifiable {
             let indentation = String(content.prefix { $0 == " " || $0 == "\t" })
             let body = String(content.dropFirst(indentation.count))
             let existing = body.range(of: lineMarker, options: .regularExpression)
-            let markerRange = existing ?? ((self == .bullets || self == .numberedList)
+            let markerRange = existing ?? ((self == .tasks || self == .bullets || self == .numberedList)
                 ? body.range(of: #"^(?:[-+*]|\d+[.)])[ \t]+"#, options: .regularExpression) : nil)
             let marker = markerRange.map { String(body[$0]) } ?? ""
             let remainder = markerRange.map { String(body[$0.upperBound...]) } ?? body
@@ -172,20 +176,5 @@ enum MarkdownCommand: String, CaseIterable, Identifiable {
             nextSelection = NSRange(location: range.location, length: replacement.utf16.count - (lines.last?.ending.utf16.count ?? 0))
         }
         return Edit(range: range, replacement: replacement, selection: nextSelection)
-    }
-}
-
-final class MarkdownEditorController {
-    weak var textView: NSTextView?
-
-    func apply(_ command: MarkdownCommand) {
-        guard let textView, textView.isEditable else { return }
-        if textView.hasMarkedText() { textView.unmarkText() }
-        guard let edit = command.edit(textView.string, selection: textView.selectedRange()) else { return }
-        textView.window?.makeFirstResponder(textView)
-        textView.insertText(edit.replacement, replacementRange: edit.range)
-        guard NSMaxRange(edit.selection) <= (textView.string as NSString).length else { return }
-        textView.setSelectedRange(edit.selection)
-        textView.scrollRangeToVisible(edit.selection)
     }
 }

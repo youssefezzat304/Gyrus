@@ -299,8 +299,8 @@ struct WorkspaceView: View {
                          onSelectionMenuAnchorChange: { runtime.textSelectionMenuAnchor = $0 },
                          onCommentOpen: openComment,
                          onClickOutsidePDF: { id in
-                             guard runtime.comment?.id == id, case .note = runtime.comment?.content, !tab.hasUnsubmittedComment else { return }
-                             closeComment()
+                             guard runtime.comment?.id == id, case .note = runtime.comment?.content else { return }
+                             finishComment()
                          },
                          onCommentAnchorChange: { runtime.commentPosition = $0 }, currentPage: currentPage,
                          initialViewport: tab.readingState.viewport,
@@ -325,14 +325,14 @@ struct WorkspaceView: View {
                                            dismissTextSelection()
                                            saveAfterComment()
                                        },
-                                       close: closeComment, canEdit: tab.canAnnotate,
-                                       updateNote: updateOpenComment,
+                                       close: finishComment, canEdit: tab.canEditCommentDraft,
+                                       writingFile: tab.writingFile,
                                        deleteNote: { annotation in
                                            guard case .note(let current) = runtime.comment?.content, current === annotation,
                                                  tab.deleteComment(annotation) else { return }
                                            closeComment()
                                        },
-                                       onFrameChange: { runtime.commentCardFrame = $0 }, draft: $runtime.commentDraft)
+                                       onFrameChange: { runtime.commentCardFrame = $0 }, reference: pageReference, draft: commentTextBinding)
                             .id(comment.id)
                     }
                 }
@@ -510,6 +510,17 @@ struct WorkspaceView: View {
 
     private func closeDrawingTextEditor() { runtime.drawing.cancelTextEdit() }
 
+    private var pageReference: MarkdownReference? {
+        guard tab.capabilities.paginated else { return nil }
+        let page = tab.readingState.page
+        return MarkdownReference(title: "Page Reference (Page \(page))", source: "[Page \(page)](gyrus://page/\(page))") { url in
+            guard url.scheme == "gyrus", url.host == "page", let number = Int(url.lastPathComponent),
+                  number > 0, number <= pageCount else { return false }
+            runtime.pageJump = PDFPageJump(target: .page(number))
+            return true
+        }
+    }
+
     private func openComment(_ next: PDFComment) {
         guard isActive, !tab.hasUnsubmittedComment else { return }
         if case .draft = runtime.comment?.content { return }
@@ -536,13 +547,49 @@ struct WorkspaceView: View {
         runtime.emphasizedComment = marker
     }
 
-    private func updateOpenComment(_ text: String) {
-        guard case .note(let annotation) = runtime.comment?.content,
-              tab.updateComment(annotation, text: text) else { return }
-        runtime.commentDraft = text
+    private var commentTextBinding: Binding<String> {
+        Binding(get: { runtime.commentDraft }, set: { text in
+            runtime.commentDraft = text
+            guard case .note = runtime.comment?.content else { return }
+            scheduleCommentSave(closeAfter: false)
+        })
+    }
+
+    private func scheduleCommentSave(closeAfter: Bool) {
+        runtime.commentAutosave?.cancel()
+        guard let id = runtime.comment?.id else { return }
+        runtime.commentAutosave = Task { @MainActor in
+            do {
+                if !closeAfter { try await Task.sleep(for: .milliseconds(500)) }
+                // A write locks the PDF revision, but typing may continue in the draft.
+                while tab.writingFile { try await Task.sleep(for: .milliseconds(100)) }
+            } catch { return }
+            guard !Task.isCancelled, runtime.comment?.id == id else { return }
+            runtime.commentAutosave = nil
+            commitCommentEdit(closeAfter: closeAfter)
+        }
+    }
+
+    private func finishComment() {
+        if tab.writingFile && tab.hasUnsubmittedComment {
+            scheduleCommentSave(closeAfter: true)
+        } else {
+            commitCommentEdit(closeAfter: true)
+        }
+    }
+
+    private func commitCommentEdit(closeAfter: Bool) {
+        if case .note(let annotation) = runtime.comment?.content, tab.hasUnsubmittedComment,
+           !runtime.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard tab.updateComment(annotation, text: runtime.commentDraft) else { return }
+            saveAfterComment()
+        }
+        if closeAfter { closeComment() }
     }
 
     private func closeComment() {
+        runtime.commentAutosave?.cancel()
+        runtime.commentAutosave = nil
         runtime.comment = nil
         runtime.commentPosition = nil
         runtime.commentCardFrame = nil

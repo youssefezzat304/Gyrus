@@ -60,10 +60,11 @@ struct PDFCommentCard: View {
     let submit: (String, PDFCommentDraftTarget) -> Void
     let close: () -> Void
     let canEdit: Bool
-    let updateNote: (String) -> Void
+    let writingFile: Bool
     let deleteNote: (PDFAnnotation) -> Void
     let onFrameChange: (CGRect) -> Void
 
+    let reference: MarkdownReference?
     @Binding var draft: String
     @AppStorage("pdfCommentWidth") private var commentWidth = 280.0
     @AppStorage("pdfCommentHeight") private var commentHeight = 280.0
@@ -74,7 +75,15 @@ struct PDFCommentCard: View {
     @State private var showDeleteConfirmation = false
     @State private var markdownEditor = MarkdownEditorController()
 
-    private let markdownConfiguration = MarkdownConfiguration(accessibilityLabel: "Comment text", autofocus: true)
+    @State private var beganEditing = false
+    private var reading: Bool {
+        if case .note = comment.content, !canEdit || !beganEditing { return true }
+        return markdownEditor.mode == .reading
+    }
+
+    private var markdownConfiguration: MarkdownConfiguration {
+        MarkdownConfiguration(accessibilityLabel: "Comment text", autofocus: true, reference: reference)
+    }
     private let margin: CGFloat = 12
 
     var body: some View {
@@ -95,9 +104,8 @@ struct PDFCommentCard: View {
             .background { dragSurface(moveGesture) }
 
             Group {
-                if case .note(let annotation) = comment.content, !canEdit {
-                    MarkdownView(content: PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? "",
-                                 configuration: markdownConfiguration)
+                if reading {
+                    MarkdownView(content: commentText, configuration: markdownConfiguration)
                 } else {
                     MarkdownEditor(text: $draft, controller: markdownEditor, configuration: markdownConfiguration)
                 }
@@ -114,16 +122,12 @@ struct PDFCommentCard: View {
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                case .note(let annotation):
+                case .note:
                     if canEdit {
                         Button("Delete", role: .destructive) { showDeleteConfirmation = true }
+                            .disabled(writingFile)
                     }
-                    if canEdit && draft != (PDFMarkup.commentText(in: annotation) ?? annotation.contents ?? "") {
-                        Button("Cancel", role: .cancel, action: close)
-                        Button("Apply") { updateNote(draft) }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    } else { Button("Close", action: close) }
+                    Button("Close", action: close)
                 }
             }
             .padding(.leading, 12)
@@ -176,8 +180,19 @@ struct PDFCommentCard: View {
 
     private var header: some View {
         HStack(spacing: 4) {
-            if canEdit { MarkdownToolbar(controller: markdownEditor) }
-            Spacer()
+            if canEdit {
+                if reading {
+                    Button {
+                        beganEditing = true
+                        markdownEditor.mode = .live
+                    } label: { Label("Edit", systemImage: "pencil") }
+                    .buttonStyle(.borderless)
+                } else {
+                    MarkdownToolbar(controller: markdownEditor, reference: reference)
+                }
+            }
+            Spacer(minLength: 0)
+            Divider().frame(height: 16)
             Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(commentText, forType: .string)

@@ -14,4 +14,11 @@ struct MarkdownConfiguration {
     var accessibilityLabel = "Markdown text"
     var autofocus = false
     var textInset = CGSize(width: 2, height: 4)
+    var reference: MarkdownReference?
+}
+
+struct MarkdownReference {
+    let title: String
+    let source: String
+    let open: (URL) -> Bool
 }
